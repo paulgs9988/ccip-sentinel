@@ -244,7 +244,7 @@ Verbatim excerpt, `ccip@96d76175:EVM/libraries/MessageV1Codec.sol:370-397`:
         message.onRampAddress,
         uint8(message.offRampAddress.length),
 ```
-The remaining fields follow in order: `offRampAddress`, `uint8 len + sender`, `uint8 len + receiver`, `uint16 len + destBlob`, `uint16 len + tokenTransfer`, `uint16 len + data`. Fixed header (79 bytes): `u8 version=1 | u64 src | u64 dst | u64 messageNumber | u32 executionGasLimit | u32 ccipReceiveGasLimit | bytes4 finality | bytes32 ccvAndExecutorHash`. The token transfer (0 or 1 of them) is `u8 version=1 | u256 amount | u8+sourcePool | u8+sourceToken | u8+destToken | u8+tokenReceiver | u16+extraData` (`MessageV1Codec.sol:239-252`). `ccvAndExecutorHash = keccak256(0x14 ‖ ccv_1 … ccv_n ‖ executor)` using 20-byte addresses (`MessageV1Codec.sol:186-214`). The decoder rejects a version other than 1.
+The remaining fields follow in order: `offRampAddress`, `uint8 len + sender`, `uint8 len + receiver`, `uint16 len + destBlob`, `uint16 len + tokenTransfer`, `uint16 len + data`. Fixed header (69 bytes; the on-ramp length byte is at offset 69): `u8 version=1 | u64 src | u64 dst | u64 messageNumber | u32 executionGasLimit | u32 ccipReceiveGasLimit | bytes4 finality | bytes32 ccvAndExecutorHash`. The shortest valid message is 79 bytes (`MESSAGE_V1_BASE_SIZE`, `MessageV1Codec.sol:16-19`): the header plus the seven length prefixes. The token transfer (0 or 1 of them) is `u8 version=1 | u256 amount | u8+sourcePool | u8+sourceToken | u8+destToken | u8+tokenReceiver | u16+extraData` (`MessageV1Codec.sol:239-252`). `ccvAndExecutorHash = keccak256(0x14 ‖ ccv_1 … ccv_n ‖ executor)` using 20-byte addresses (`MessageV1Codec.sol:186-214`). The decoder rejects a version other than 1.
 
 ## 4. Details
 
