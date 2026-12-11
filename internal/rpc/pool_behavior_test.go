@@ -25,7 +25,6 @@ func TestPoolConcurrencyLimitUnderParallelCallers(t *testing.T) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(releaseAll)
 	var active, maximum atomic.Int32
 	script := defaultScript(10, poolTestStart)
 	script.handle = func(w http.ResponseWriter, call rpcCall) bool {
@@ -46,6 +45,9 @@ func TestPoolConcurrencyLimitUnderParallelCallers(t *testing.T) {
 		return true
 	}
 	server := testServer(t, script)
+	// Registered after the server so that it runs first: closing the server
+	// waits for handlers, and a failed test would otherwise leave them held.
+	t.Cleanup(releaseAll)
 	pool, err := NewPool(1, PoolConfig{}, []ProviderConfig{{Name: "p", URL: server.URL, RatePerSecond: 1000,
 		Burst: 20, MaxConcurrency: 2}}, nil, clock, seededJitter(1, 2), prometheus.NewRegistry(), "chain")
 	if err != nil {

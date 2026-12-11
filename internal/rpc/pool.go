@@ -324,7 +324,7 @@ func executePool[T any](
 			if lastErr != nil {
 				return zero, lastErr
 			}
-			return zero, &core.Error{Kind: core.KindTransient, Op: req.method, ChainID: pool.chain, Err: core.ErrNoProvider}
+			return zero, pool.noProviderError(req)
 		}
 		if invocations > 0 {
 			pool.metrics.retries.WithLabelValues(pool.chainName, req.method).Inc()
@@ -383,6 +383,26 @@ func executePool[T any](
 		}
 	}
 	return zero, lastErr
+}
+
+// noProviderError is the error of a call that is not pinned and has no
+// provider to go to. When every provider is ruled out by its own standing
+// refusal (it is disabled, the method or the block tag is unavailable there,
+// or the request lies at or below its history floor) the kind is
+// KindUnsupported: no provider of the chain serves this request, and a caller
+// that tried again would only get the same answer. When at least one provider
+// is out for a reason that passes by itself, such as an open circuit, the
+// kind is KindTransient.
+func (p *Pool) noProviderError(req requestRequirement) error {
+	now := p.clock.Now()
+	kind := core.KindUnsupported
+	for _, provider := range p.providers {
+		if !provider.refuses(req, now) {
+			kind = core.KindTransient
+			break
+		}
+	}
+	return &core.Error{Kind: kind, Op: req.method, ChainID: p.chain, Err: core.ErrNoProvider}
 }
 
 func pinnedRetryable(kind core.ErrorKind) bool {

@@ -403,6 +403,24 @@ func (p *provider) usableLocked(req requestRequirement, now time.Time, ignorePau
 	return true
 }
 
+// refuses reports whether the provider is ruled out for the request by a
+// standing refusal of its own, as opposed to a fault or a pause that ends by
+// itself.
+func (p *provider) refuses(req requestRequirement, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.disabled {
+		return true
+	}
+	if req.method != "" && p.methodUnavailableLocked(req.method, now) {
+		return true
+	}
+	if req.tag != "" && p.tagUnavailableLocked(req.tag, now) {
+		return true
+	}
+	return p.requestBelowHistoryFloorLocked(req, now)
+}
+
 func (p *provider) pauseRemaining(req requestRequirement, now time.Time) (time.Duration, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

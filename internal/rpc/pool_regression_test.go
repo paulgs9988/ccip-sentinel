@@ -532,6 +532,56 @@ func TestHistoryFloorDoesNotDegradeOrPreventPinningRecentBlocks(t *testing.T) {
 	}
 }
 
+func TestUnpinnedReadThatNoProviderServesIsUnsupported(t *testing.T) {
+	clock := testkit.NewClock(poolTestStart)
+	scripts := []*scriptedRPC{defaultScript(10_000, poolTestStart), defaultScript(10_000, poolTestStart)}
+	pool := newTestPool(t, clock, PoolConfig{HistoryFloorSlack: 10, MaxAttempts: 3}, scripts...)
+	refusal := &core.Error{Kind: core.KindUnsupported, Err: errAccessRefusal}
+	old := requestRequirement{method: "eth_getBlockByNumber", blockLow: 50, blockHigh: 50, hasBlock: true}
+	for _, p := range pool.providers {
+		p.recordHead(core.Header{Number: 10_000, Time: poolTestStart})
+		p.observe(old.method, 0, refusal)
+		pool.handleRequestSpecificFailure(p, old, refusal)
+	}
+	sentBefore := headerCalls(scripts)
+
+	_, err := pool.HeaderByNumber(context.Background(), 40)
+	if core.KindOf(err) != core.KindUnsupported || !errors.Is(err, core.ErrNoProvider) {
+		t.Fatalf("read below every history floor: kind=%s err=%v", core.KindOf(err), err)
+	}
+	if core.KindOf(err).Retryable() {
+		t.Fatal("a read that no provider serves must not be retryable")
+	}
+	if sent := headerCalls(scripts); sent != sentBefore {
+		t.Fatalf("requests were sent for a block below every floor: before=%d after=%d", sentBefore, sent)
+	}
+	if _, err := pool.HeaderByNumber(context.Background(), 9_999); err != nil {
+		t.Fatalf("read above the floors: %v", err)
+	}
+
+	// One provider with an open circuit may come back and serve the block:
+	// the answer is then to wait, not to give up.
+	first := pool.providers[0]
+	first.mu.Lock()
+	first.method(old.method).historyKnown = false
+	first.openCircuitLocked(clock.Now())
+	first.mu.Unlock()
+	_, err = pool.HeaderByNumber(context.Background(), 40)
+	if core.KindOf(err) != core.KindTransient || !errors.Is(err, core.ErrNoProvider) {
+		t.Fatalf("read with one circuit open: kind=%s err=%v", core.KindOf(err), err)
+	}
+}
+
+func headerCalls(scripts []*scriptedRPC) int {
+	total := 0
+	for _, script := range scripts {
+		script.mu.Lock()
+		total += script.calls["eth_getBlockByNumber"]
+		script.mu.Unlock()
+	}
+	return total
+}
+
 func TestFinalizedTagCooldownAndPinRequirement(t *testing.T) {
 	clock := testkit.NewClock(poolTestStart)
 	script := defaultScript(10, poolTestStart)
@@ -660,15 +710,24 @@ func TestTagRefusalsDoNotMakeHeaderMethodUnavailable(t *testing.T) {
 	}
 	pool := newTestPool(t, clock, PoolConfig{MaxAttempts: 1, MethodFailureThreshold: 2,
 		MethodCooldown: time.Minute}, script)
-	for range pool.config.MethodFailureThreshold {
+	for i := range pool.config.MethodFailureThreshold {
+		if i > 0 {
+			// The tag is in its cooldown after a refusal; step past it so that
+			// the next request reaches the provider and is refused again.
+			clock.Advance(pool.config.MethodCooldown)
+		}
 		if _, err := pool.HeaderByTag(context.Background(), core.TagFinalized); core.KindOf(err) != core.KindUnsupported {
 			t.Fatalf("tag refusal kind=%s err=%v", core.KindOf(err), err)
 		}
-		clock.Advance(pool.config.MethodCooldown)
 	}
-	if _, err := pool.HeaderByNumber(context.Background(), 7); err != nil {
-		t.Fatalf("numbered header after tag refusals: %v", err)
+	script.mu.Lock()
+	sent := script.calls["eth_getBlockByNumber"]
+	script.mu.Unlock()
+	if sent < pool.config.MethodFailureThreshold {
+		t.Fatalf("only %d of %d tag requests reached the provider", sent, pool.config.MethodFailureThreshold)
 	}
+	// Checked before any time passes and before a success could reset the
+	// count: a method cooldown started by the refusals would still be running.
 	p := pool.providers[0]
 	p.mu.Lock()
 	h := p.method("eth_getBlockByNumber")
@@ -676,6 +735,9 @@ func TestTagRefusalsDoNotMakeHeaderMethodUnavailable(t *testing.T) {
 	p.mu.Unlock()
 	if failures != 0 || !unavailableUntil.IsZero() {
 		t.Fatalf("header method failures=%d unavailableUntil=%s", failures, unavailableUntil)
+	}
+	if _, err := pool.HeaderByNumber(context.Background(), 7); err != nil {
+		t.Fatalf("numbered header after tag refusals: %v", err)
 	}
 }
 
@@ -744,8 +806,17 @@ func TestRateLimitRetryAfterPausesSourceWithoutDelayingAlternate(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock.Advance(2 * time.Second)
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	// The deadline only bounds the failing case, in which the call is still
+	// waiting on the clock for the other provider's pause.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the call did not move on to the other provider after the ordinary backoff")
 	}
 	if elapsed := clock.Now().Sub(start); elapsed > 2*time.Second {
 		t.Fatalf("retry delay=%s", elapsed)
