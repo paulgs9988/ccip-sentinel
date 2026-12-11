@@ -1,0 +1,244 @@
+import type { QueryClient, QueryKey } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
+import type { components } from "./schema";
+
+type Schemas = components["schemas"];
+
+/** Event names and payloads from the x-sse-events extension of GET /api/v1/stream. */
+export interface StreamHints {
+  "chain.updated": Schemas["ChainUpdatedEvent"];
+  "provider.updated": Schemas["ProviderUpdatedEvent"];
+  "sync.updated": Schemas["SyncUpdatedEvent"];
+  "reorg.detected": Schemas["ReorgDetectedEvent"];
+  "incident.updated": Schemas["IncidentUpdatedEvent"];
+  "message.updated": Schemas["MessageUpdatedEvent"];
+}
+export type HintName = keyof StreamHints;
+
+/**
+ * Which cached queries each hint makes stale. Hints carry no data: the
+ * dashboard always refetches through the REST endpoints.
+ */
+export const HINT_INVALIDATIONS: { [K in HintName]: (payload: StreamHints[K]) => QueryKey[] } = {
+  "chain.updated": (p) => [["chains", "list"], ["chains", "detail", p.chainSelector], ["stats"], ["meta"]],
+  "provider.updated": () => [["providers"], ["chains"]],
+  "sync.updated": () => [["sync"], ["chains"]],
+  "reorg.detected": (p) => [["reorgs"], ["reconciliations"], ["chains", "list"], ["chains", "detail", p.chainSelector]],
+  "incident.updated": (p) => [["incidents", "list"], ["incidents", "detail", p.incidentId], ["stats"]],
+  "message.updated": (p) => [["messages", "list"], ["messages", "detail", p.messageId], ["stats"], ["lanes"]],
+};
+
+export const HINT_NAMES = Object.keys(HINT_INVALIDATIONS) as HintName[];
+
+/**
+ * connecting: first attempt in progress. open: receiving hints.
+ * reconnecting: the stream dropped and a retry is scheduled.
+ * polling: the stream is unavailable; data is refreshed on an interval while retries continue.
+ */
+export type StreamState = "connecting" | "open" | "reconnecting" | "polling";
+
+/** The subset of EventSource used here, so tests can supply a fake. */
+export interface EventSourceLike {
+  onopen: ((ev: Event) => unknown) | null;
+  onerror: ((ev: Event) => unknown) | null;
+  addEventListener(type: string, listener: (ev: MessageEvent<string>) => void): void;
+  close(): void;
+}
+export type EventSourceFactory = (url: string) => EventSourceLike;
+
+export interface LiveUpdatesOptions {
+  url: string;
+  queryClient: QueryClient;
+  /** null means the environment has no EventSource: poll from the start. */
+  createEventSource: EventSourceFactory | null;
+  /** Random source in [0, 1) for jitter; injectable for deterministic tests. */
+  random?: () => number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  pollIntervalMs?: number;
+  /** Consecutive failed connections before falling back to polling. */
+  failuresBeforePolling?: number;
+  onStateChange?: (state: StreamState) => void;
+}
+
+/** Capped exponential backoff with equal jitter: between half and all of the capped delay. */
+export function backoffDelay(attempt: number, baseMs: number, maxMs: number, random: () => number): number {
+  const capped = Math.min(maxMs, baseMs * 2 ** Math.max(0, attempt - 1));
+  return Math.round(capped / 2 + random() * (capped / 2));
+}
+
+export function defaultEventSourceFactory(): EventSourceFactory | null {
+  if (typeof globalThis.EventSource !== "function") return null;
+  return (url) => new globalThis.EventSource(url) as unknown as EventSourceLike;
+}
+
+export class LiveUpdates {
+  private readonly opts: Required<Omit<LiveUpdatesOptions, "onStateChange" | "createEventSource">> &
+    Pick<LiveUpdatesOptions, "onStateChange" | "createEventSource">;
+  private source: EventSourceLike | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private failures = 0;
+  private hadFailure = false;
+  private stopped = true;
+  private current: StreamState = "connecting";
+
+  constructor(options: LiveUpdatesOptions) {
+    this.opts = {
+      random: Math.random,
+      baseDelayMs: 1_000,
+      maxDelayMs: 30_000,
+      pollIntervalMs: 15_000,
+      failuresBeforePolling: 3,
+      ...options,
+    };
+  }
+
+  get state(): StreamState {
+    return this.current;
+  }
+
+  start(): void {
+    if (!this.stopped) return;
+    this.stopped = false;
+    this.failures = 0;
+    if (!this.opts.createEventSource) {
+      this.startPolling();
+      return;
+    }
+    this.setState("connecting");
+    this.connect();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.closeSource();
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.stopPolling();
+  }
+
+  private setState(next: StreamState): void {
+    if (next === this.current) return;
+    this.current = next;
+    this.opts.onStateChange?.(next);
+  }
+
+  private connect(): void {
+    const factory = this.opts.createEventSource;
+    if (this.stopped || !factory) return;
+    let source: EventSourceLike;
+    try {
+      source = factory(this.opts.url);
+    } catch {
+      this.handleFailure();
+      return;
+    }
+    this.source = source;
+    source.onopen = () => {
+      if (this.source !== source) return;
+      const wasPolling = this.pollTimer !== null;
+      this.failures = 0;
+      this.stopPolling();
+      this.setState("open");
+      // Hints may have been missed while disconnected: refresh what is on screen.
+      if (wasPolling || this.hadFailure) void this.opts.queryClient.invalidateQueries();
+      this.hadFailure = false;
+    };
+    source.onerror = () => {
+      if (this.source !== source) return;
+      this.closeSource();
+      this.handleFailure();
+    };
+    for (const name of HINT_NAMES) {
+      source.addEventListener(name, (ev) => {
+        if (this.source !== source) return;
+        this.applyHint(name, ev.data);
+      });
+    }
+  }
+
+  private handleFailure(): void {
+    if (this.stopped) return;
+    this.failures += 1;
+    this.hadFailure = true;
+    if (this.failures >= this.opts.failuresBeforePolling) {
+      this.startPolling();
+    } else {
+      this.setState("reconnecting");
+    }
+    const delay = backoffDelay(this.failures, this.opts.baseDelayMs, this.opts.maxDelayMs, this.opts.random);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      this.connect();
+    }, delay);
+  }
+
+  private applyHint(name: HintName, raw: string): void {
+    let payload: unknown;
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (typeof payload !== "object" || payload === null) return;
+    const keys = (HINT_INVALIDATIONS[name] as (p: unknown) => QueryKey[])(payload);
+    for (const queryKey of keys) {
+      void this.opts.queryClient.invalidateQueries({ queryKey });
+    }
+  }
+
+  private startPolling(): void {
+    this.setState("polling");
+    if (this.pollTimer) return;
+    this.pollTimer = setInterval(() => {
+      void this.opts.queryClient.invalidateQueries();
+    }, this.opts.pollIntervalMs);
+  }
+
+  private stopPolling(): void {
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    this.pollTimer = null;
+  }
+
+  private closeSource(): void {
+    if (this.source) {
+      this.source.onopen = null;
+      this.source.onerror = null;
+      this.source.close();
+    }
+    this.source = null;
+  }
+}
+
+/**
+ * Subscribes to change hints for as long as the calling component is mounted and
+ * returns the connection state. Pass `enabled: false` to switch it off.
+ * `createEventSource` must be stable across renders; `random` may change freely.
+ */
+export function useLiveUpdates(options: LiveUpdatesOptions & { enabled?: boolean }): StreamState {
+  const { enabled = true, url, queryClient, createEventSource, random, baseDelayMs, maxDelayMs, pollIntervalMs, failuresBeforePolling } =
+    options;
+  const [state, setState] = useState<StreamState>(createEventSource ? "connecting" : "polling");
+  const randomRef = useRef(random);
+  useEffect(() => {
+    randomRef.current = random;
+  }, [random]);
+  useEffect(() => {
+    if (!enabled) return;
+    const live = new LiveUpdates({
+      url,
+      queryClient,
+      createEventSource,
+      onStateChange: setState,
+      random: () => (randomRef.current ?? Math.random)(),
+      ...(baseDelayMs !== undefined ? { baseDelayMs } : {}),
+      ...(maxDelayMs !== undefined ? { maxDelayMs } : {}),
+      ...(pollIntervalMs !== undefined ? { pollIntervalMs } : {}),
+      ...(failuresBeforePolling !== undefined ? { failuresBeforePolling } : {}),
+    });
+    live.start();
+    return () => live.stop();
+  }, [enabled, url, queryClient, createEventSource, baseDelayMs, maxDelayMs, pollIntervalMs, failuresBeforePolling]);
+  return state;
+}
