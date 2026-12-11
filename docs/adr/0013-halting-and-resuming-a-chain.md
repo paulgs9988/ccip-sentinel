@@ -6,9 +6,10 @@ Status: Accepted · Date: 2026-12-10
 The engine never skips a range and never changes data it has declared final (`docs/spec/ARCHITECTURE.md` §7.3, §7.4;
 bare section numbers below refer to that file). Two situations therefore leave it unable to continue on its own:
 
-- **A range that keeps failing** for a reason not known to pass by itself: a constraint violation, a log the sink
-  cannot decode, an unclassified error, a range too heavy for one transaction (§7.3). Some are bugs fixed by a
-  deployment; some disappear when a provider recovers.
+- **A range that keeps failing** for a reason not known to pass by itself: a constraint violation, an unclassified
+  error, a range too heavy for one transaction (§7.3). Some are bugs fixed by a deployment; some disappear when a
+  provider recovers. A log that cannot be decoded is not among them: it is set aside and the range goes on
+  (§20.7, ADR 0016).
 - **A contradiction of a block recorded as final** (`Reorg.BeyondFinality`, §6.3). Its cause is a provider serving a
   non-canonical chain, a finality policy too optimistic for the chain, or a real replacement of a final block (§7.4).
   Only the first is the service's to fix; the others put something already reported as final in doubt.
