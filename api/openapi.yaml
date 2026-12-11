@@ -186,6 +186,7 @@ paths:
                 items:
                   - chainSelector: "5009297550715157269"
                     chainId: 1
+                    dataSource: live
                     name: primary-rpc
                     host: "https://rpc.example.com"
                     state: healthy
@@ -233,6 +234,7 @@ paths:
                 items:
                   - chainSelector: "5009297550715157269"
                     chainId: 1
+                    dataSource: live
                     stream: live
                     kind: live
                     fromBlock: 20990000
@@ -317,6 +319,7 @@ paths:
                   - id: recon-001
                     chainSelector: "5009297550715157269"
                     chainId: 1
+                    dataSource: live
                     fromBlock: 20999000
                     toBlock: 20999999
                     checkedAt: "2026-01-15T12:00:00Z"
@@ -1509,6 +1512,7 @@ components:
       required:
         - chainSelector
         - chainId
+        - dataSource
         - name
         - host
         - state
@@ -1529,6 +1533,8 @@ components:
           type: integer
           format: int64
           description: EVM chain id.
+        dataSource:
+          "$ref": "#/components/schemas/DataSource"
         name:
           type: string
           description: Provider name from configuration.
@@ -1611,6 +1617,7 @@ components:
       required:
         - chainSelector
         - chainId
+        - dataSource
         - stream
         - kind
         - fromBlock
@@ -1629,6 +1636,8 @@ components:
           type: integer
           format: int64
           description: EVM chain id.
+        dataSource:
+          "$ref": "#/components/schemas/DataSource"
         stream:
           type: string
           description: Stream name.
@@ -1768,6 +1777,7 @@ components:
         - id
         - chainSelector
         - chainId
+        - dataSource
         - fromBlock
         - toBlock
         - checkedAt
@@ -1787,6 +1797,8 @@ components:
           type: integer
           format: int64
           description: EVM chain id.
+        dataSource:
+          "$ref": "#/components/schemas/DataSource"
         fromBlock:
           type: integer
           format: int64
