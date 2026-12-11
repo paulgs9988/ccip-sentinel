@@ -20,9 +20,11 @@ without letting one channel's trouble reach another.
 Two stages, both outbox consumers in the `alerts` role, neither needing a lease (§26):
 
 1. **Routing.** A worker claims `incident` messages, reads the incident, and for every channel whose filter accepts
-   it enqueues one message of topic `alert/<channel>`, keyed by the incident message's key, in the transaction that
-   acknowledges the incident message. Enqueue is idempotent on `(topic, key)`, so routing the same transition twice
-   creates nothing new.
+   it enqueues one message of topic `alert/<channel>`, keyed by the incident message's key. The enqueues of one
+   incident message are one transaction. The worker acknowledges the incident message only after that transaction
+   has committed, and the acknowledgement is a transaction of its own (`Outbox.Ack` takes none). A crash between the
+   two routes the message again when its visibility period ends, and because enqueue is idempotent on `(topic, key)`,
+   routing the same transition twice creates nothing new.
 2. **Sending.** A worker per channel claims its own topic and delivers, at least once, with
    `Idempotency-Key: <topic>/<key>`. The incident is read at delivery time, so a retry sends its current state; the
    transition and its time come from the message. Retries use full-jitter backoff and honour `Retry-After`; a

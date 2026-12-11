@@ -62,9 +62,11 @@ Better:
 
 Worse:
 
-- A summary can lack an event until the retry: a message whose execution was quarantined is shown without it, and may
-  be judged late (§25.1) until a fixed decoder is deployed or an operator runs the retry. The open incident is what
-  tells the reader that the picture is incomplete.
+- A summary can lack an event until the retry: a message whose execution was quarantined is shown without it. It is
+  not judged late for that. While a chain holds a quarantined log with the topic of an execution event, its view is
+  incomplete and no message bound for it is judged late, on any lane, until a retry or a reorganisation removes the
+  log (§25.1). One execution that cannot be decoded therefore silences the lateness rules for a whole destination
+  chain; the open incident is what tells the reader why.
 - The automatic retry depends on `ccip.DecoderVersion` being changed with every change to decoding behaviour. A change
   that forgets it leaves earlier failures in quarantine until someone runs `decode retry`.
 - A quarantine caused by the configuration (a send with the wrong source selector) is not fixed by a new decoder; only

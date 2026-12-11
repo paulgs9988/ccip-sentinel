@@ -88,8 +88,9 @@ Worse:
 - The name `source_finalized` covers messages that asked for a block depth or the `safe` block, which are ready before
   their block is final (§20.3, §22.3). The rule and its inputs, reported with the state, are what say which.
 - `source_finalized` is the service's reading of the earliest moment CCIP's default verifier may act, not an
-  observation of CCIP's own decision. Two things are not modelled, and both can only make CCIP later than the service
-  expects: the full finality a verifier waits for after a reorganisation, and further verifiers a message may require
-  (§22.3, `docs/research/message-semantics.md` §3).
+  observation of CCIP's own decision. Two things are not modelled, or not fully, and both can only make CCIP later
+  than the service expects: the full finality a verifier waits for after a reorganisation, which the service applies
+  only to the reorganisations it recorded itself, and further verifiers a message may require (§22.3,
+  `docs/research/message-semantics.md` §3).
 - A `failed` state on a 2.0 lane can be the trace of somebody's incorrect call. The detection rule waits before it
   counts a failure and never counts one for a message whose send was not seen (§25.3).

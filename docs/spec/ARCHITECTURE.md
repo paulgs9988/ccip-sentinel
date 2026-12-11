@@ -624,6 +624,10 @@ Nothing in the engine queues without bound, and every stage waits for the one af
   yet succeeded halves until it does. Requiring `good < s` matters after a failover: a span that worked on the previous
   provider and is refused by the new one is halved, not tried again. A single block that is refused as too large is
   the provider's problem when it is a range limit (5.2) and counts against the range when it is a response limit (7.3).
+- A block is never split. Its logs are stored and projected in one transaction, because a block is what a
+  reorganisation takes back. A block that holds more matching logs than one transaction can process within
+  `coord.TxStatementTimeout` therefore halts the stream as a range that keeps failing (7.3), with that reason. The
+  remedy is a longer timeout, after which the stream resumes at its next retry (7.7). This is a stated limit.
 
 ### 7.7 Status, halting and resuming
 
@@ -1505,14 +1509,16 @@ single state of the chain.
 3. `Router.getOnRamp(selector)` for every candidate destination: the **watched selectors** (the selectors of the other
    configured chains and the chain's configured `remoteSelectors`) and every source selector that step 2 returned,
    since lanes usually exist in both directions. The zero address means that there is no lane.
-4. `typeAndVersion()` of every ramp found, parsed as `<Type> <major>.<minor>.<patch>[-suffix]`:
+4. `typeAndVersion()` of every ramp found, parsed as `<Type> <major>.<minor>.<patch>[-suffix]`. The type is judged
+   for the role in which the Router named the address: `OnRamp` for an address that `getOnRamp` returned, `OffRamp`
+   for one in the list of `getOffRamps`.
 
    | Type and version | Result |
    |---|---|
-   | `OnRamp 1.6.x`, `OffRamp 1.6.x` | supported, family 1.6 (a deployed 1.6 ramp may report `1.6.0` or `1.6.2-dev`) |
-   | `OnRamp 2.0.x`, `OffRamp 2.0.x` | supported, family 2.0 |
-   | `EVM2EVMOnRamp` or `EVM2EVMOffRamp` of any version; `OnRamp` or `OffRamp` below 1.6 | unsupported, reason `older_version` |
-   | any other type or version that parses | unsupported, reason `unknown_version` |
+   | the role's type, `1.6.x` | supported, family 1.6 (a deployed 1.6 ramp may report `1.6.0` or `1.6.2-dev`) |
+   | the role's type, `2.0.x` | supported, family 2.0 |
+   | the role's type, or the same with the prefix `EVM2EVM`, in a version below 1.6 | unsupported, reason `older_version` |
+   | any other type or version that parses, the other role's type included | unsupported, reason `unknown_version` |
    | a revert, or an answer that does not parse | unsupported, reason `unreadable` |
 
 5. `getStaticConfig()` of every supported ramp. Its first field, the ramp's own chain selector, must equal the selector
@@ -1520,9 +1526,10 @@ single state of the chain.
    and the chain disagree about which chain this is. The field `rmnRemote` is kept: it is the contract this ramp asks
    about curses (21.3).
 6. `getDynamicConfig()` of every supported OnRamp. Its first field is the FeeQuoter the ramp asks for the fee of a
-   send, in both families. `typeAndVersion()` of each distinct FeeQuoter must read `FeeQuoter 1.6.x` or `FeeQuoter
-   2.0.x`; the address is then kept on the OnRamp's row. In every other case it is left empty and the FeeQuoter's
-   answer in 21.3 is unknown.
+   send, in both families. `typeAndVersion()` of the FeeQuoter must name one the ramp can call: `FeeQuoter 2.0.x` for
+   a 2.0 OnRamp, which calls `quoteGasForExec`, a function the 1.6 FeeQuoter does not have; `FeeQuoter 1.6.x` or
+   `FeeQuoter 2.0.x` for a 1.6 OnRamp, whose `getValidatedFee` both have. The address is then kept on the OnRamp's
+   row. In every other case it is left empty and the FeeQuoter's answer in 21.3 is unknown.
 7. `Router.getArmProxy()`: the contract the Router itself asks about a global curse. It is kept on the Router's row;
    a failed call leaves it empty.
 
@@ -1534,7 +1541,9 @@ An unsupported contract is recorded with its reason and is not indexed. A ramp o
 (`older_version`) is the expected case, and nothing more happens: it carries messages of another format, which the
 service does not follow, and it cannot execute a message the service does follow. In 1.5 every lane has an OnRamp and
 an OffRamp of its own, and the OffRamp accepts a message only if its id equals a hash that includes that OnRamp's
-address (`docs/research/chainlink-ccip.md`, claims 11 and 32). Any other reason opens the incident
+address (`docs/research/chainlink-ccip.md`, claims 11 and 32; claim 32 was read from the 1.5 release at its tag, which
+is not among the checkouts the research pins, and the 1.5 bindings that are pinned show only that an OffRamp's static
+configuration names one OnRamp). Any other reason opens the incident
 `unsupported_contract`, which resolves when a later discovery no longer finds the contract. An OffRamp of a kind the
 service does not know may well execute messages it follows, where it cannot see them: while the Router names one, the
 messages of its lanes are not judged late (25.1).
@@ -1546,11 +1555,14 @@ and its ramp is not followed yet. A pair becomes confirmed, for good, in one of 
 
 - the Router names it at a final block. Right after a discovery that left a pair unconfirmed, and then every
   `registry.StatusInterval`, the registry asks `core.ChainView` what the chain's final block is (6.3; it does not
-  depend on an engine having run) and repeats steps 2 and 3 at that block for the selectors of the unconfirmed pairs.
-  A provider that no longer has the state of that block cannot answer, and that is not an error: the second way
-  remains;
+  depend on an engine having run) and repeats steps 2 and 3 at that block for the selectors of the unconfirmed pairs,
+  and steps 4 to 6 for the ramps of the pairs it finds there. What those calls answer at the final block replaces
+  what the discovery kept, so that a ramp is classified, and its static configuration and FeeQuoter are taken, from
+  a block that cannot be replaced. A provider that no longer has the state of that block cannot answer, and that is
+  not an error: the second way remains;
 - the block of the read that found it has become final: it is at or below the chain's final block and the header the
-  provider serves at that height has the recorded hash.
+  provider serves at that height has the recorded hash. Every call of that discovery was made at that block, so what
+  it kept about the ramp is confirmed with the pair.
 
 When that header has another hash, the read was made on a block that was replaced. If the newest discovery names the
 pair, the pair stays unconfirmed with the block of that discovery. If it does not, the Router named the pair on an
@@ -1568,9 +1580,19 @@ the service has seen a chain therefore depends on when it last read the Router's
 at the block of the status check (21.3), the registry repeats step 2. If the answer names a pair that is not on
 record, it runs a discovery at once. Whenever a read of the list ends with every pair it named on record, whether
 they were there already or the discovery has just stored them, the registry records on the Router's row the block of
-the read, that block's time and its own clock (`ramps_read_block_number`, `ramps_read_block_time`, `ramps_read_at`).
-An OffRamp that the Router named and removed again between two reads is never seen; with reads a minute apart that is
-stated as a limitation, not handled.
+the read, that block's time, and its own clock as it stood before the read began (`ramps_read_block_number`,
+`ramps_read_block_time`, `ramps_read_at`).
+
+The read was made at the newest block, which can be replaced. The record is therefore **void** from the moment a
+reorganisation of the chain is recorded after it whose common ancestor lies below the block of the read: a row of
+`reorgs` with `detected_at >= ramps_read_at` and `ancestor_number < ramps_read_block_number`. The list may have been
+read on the blocks that were replaced, and may differ on the ones that replaced them. A void record counts as no
+record (25.1) until the registry's next read, at most `StatusInterval` later.
+
+Two things remain, and both are stated as limitations, not handled. An OffRamp that the Router named and removed
+again between two reads is never seen. And a provider that still serves the abandoned blocks after the service has
+recorded the reorganisation can answer a read from them; that record stands until the next read, and it matters only
+if the Router's list differs between the two forks.
 
 An operator can add ramps by hand (`extraContracts`, each with its role and family) for a ramp the Router no longer
 names. They are treated as discovered and confirmed, except that steps 4 and 5 only warn.
@@ -1584,6 +1606,15 @@ stopped naming it.
 When the set changes, the chain's engine run ends and the next one starts with the new filter (7.5), which back-fills
 the history of the new addresses. While the set is empty the chain has no engine: its status stays `unknown`, with
 the reason.
+
+The history of a new address is read from the first block of the live stream, which can lie before the block in
+which the Router first named the ramp. What the address emitted then is read as what it emits now: the service takes
+the Router's word for the contract, not for a period. For a ramp that is right. A ramp accepts sends from whichever
+router its own configuration names (21.3), which need not be the one the service was given, and what it carried
+before the Router named it are messages like any other. It is wrong for an address that was something else before,
+such as a proxy whose implementation was replaced: earlier logs of it that carry one of the five signatures and
+decode are stored as CCIP events. The service has no means to tell, and this is a stated limitation. A message
+stored that way is not judged late unless it was sent after the destination's coverage began (25.1).
 
 If the Router cannot be validated (step 1), the chain does not start either: its status stays `unknown` with the
 reason, and discovery is retried with backoff. If a later discovery fails, the stored set stays in use, and the
@@ -1779,15 +1810,24 @@ the earliest moment at which the commit process may include it.
 | Finalized (the default, and every 1.6 message) | the send is final |
 | Safe | the recorded safe block is at or above the send's block, or the send is final. Where no safe block is recorded, because no provider of the chain serves the tag: the send is final. |
 | A depth of `N` blocks | the recorded head is at least `N` blocks above the send's block (`head - block >= N`), or the send is final |
+| Safe or a depth, when a send with the same sequence number on the lane was reorganised away | the send is final |
 
 `ready_by` names the condition that was met: the one the message asked for when it holds, `finalized` otherwise.
 
-These are the conditions the Committee Verifier applies (`docs/research/message-semantics.md` section 3). Two things
-are not modelled, and both can only make CCIP later than the service expects, never earlier:
+The last row is the verifier's own rule after a reorganisation, applied to the reorganisations the service recorded:
+it holds for a send while `message_sends` has a row of the same chain, the same destination and the same sequence
+number that is not canonical. Such a row is what a reorganisation leaves behind when it moves a send to another
+block, or replaces it by another message with its number.
 
-- after a reorganisation the verifier waits for full finality for the sequence numbers the reorganisation touched,
-  whatever those messages asked for. A message sent with a depth on a lane that has just been reorganised can be
-  reported ready earlier than CCIP treats it so;
+These are the conditions the Committee Verifier applies (`docs/research/message-semantics.md` section 3). Two things
+are not modelled, or not fully, and both can only make CCIP later than the service expects, never earlier:
+
+- after a reorganisation the verifier waits for full finality for every sequence number whose send it saw move to
+  another block or disappear, whatever the message asked for. The service applies the rule to the reorganisations it
+  recorded itself, and the two need not have seen the same ones. Where the verifier saw one that the service did not,
+  a message that asked for less than finality can be reported ready earlier than CCIP treats it so, by at most the
+  chain's finality delay. In the opposite case the message is simply executed before the service calls it ready,
+  which costs nothing;
 - a 2.0 message can require further verifiers, and each decides for itself when it attests. Their rules are not
   public state. A message that needs one can be ready here and still be waiting there, and the service cannot tell.
 
@@ -1956,8 +1996,10 @@ Five things about the table are deliberate.
   message is a leaf of that root follows from how CCIP builds reports, and the service does not verify it: it has no
   Merkle proof before execution.
 - **`failed` claims exactly what was recorded.** In 1.6 only the DON's execution or, after the waiting period, a
-  manual one reaches the OffRamp, both with a proof against a committed root, so a recorded failure is a failure of
-  the message's own execution. In 2.0 `execute` is open to anyone, and the contract's own comments say that the
+  manual one reaches the OffRamp, both with a proof against a committed root, so a recorded failure is a failed
+  attempt to execute a message that was committed. It need not be the message's fault: a manual caller supplies the
+  attempt's off-chain token data, which the root does not commit to, and wrong data fails the attempt as well. In 2.0
+  `execute` is open to anyone, and the contract's own comments say that the
   recorded state `FAILURE` "cannot be relied upon to mean that the message execution failed due to an error in the
   message processing": a call with wrong verifier data is recorded as a failure too (`OffRamp.sol` at the 2.0 commit
   of `docs/research/SOURCES.md`, the comments on `getExecutionState` and `execute`). The state says that the OffRamp
@@ -1984,7 +2026,7 @@ it saw it happen.
 | `sent` | `source_finalized` | The send is recorded ready (22.3). |
 | `sent`, `source_finalized` | `committed` | A root covering the message is stored (1.6). |
 | `sent`, `source_finalized`, `committed` | `failed` | A failed attempt is stored. |
-| any but `executed` | `executed` | A successful execution is stored. From `failed` this is a retry: by the DON or by hand in 1.6, by anyone in 2.0. |
+| any but `executed` | `executed` | A successful execution is stored. From `failed` this is a retry: by hand in 1.6, where the DON does not execute a message that was attempted before, and by anyone in 2.0. |
 | any | a lower state | The block of the evidence that decided the state stops being canonical. The state is whatever the remaining evidence supports. |
 | any | `orphaned` | The last canonical row of the message stops being canonical. |
 | `orphaned` | any | An event of the message is seen on the canonical chain again. |
@@ -2060,8 +2102,9 @@ synthetic and says nothing about any network.
 | Avalanche Fuji | `avalanche-fuji` | 43113 | 14767482510784806043 | `tag`, offset 2 | the same |
 | Local development chain | none | configured | configured | `tag` | none: the development node derives both tags from the head |
 
-**The safe tag.** Every preset asks for the `safe` block (`SafeTag = true`), as the node's configuration does: its
-fallback and every chain file that was read set `SafeTagSupported = true`. Whether the tag is served is a property of
+**The safe tag.** Every preset asks for the `safe` block (`SafeTag = true`), as the node's configuration does in
+effect: its fallback sets `SafeTagSupported = true`, and no chain file that was read overrides it. Whether the tag is
+served is a property of
 the provider, not of the policy. A provider that refuses it costs nothing: the observation simply has no safe block
 (6.3), and a message that asks for `safe` is then judged by finality (22.3). Polygon's public endpoints refused the
 tag when they were measured on 2026-12-11 (`docs/research/official-docs.md` section 7). No message asks for `safe`
@@ -2145,7 +2188,7 @@ function.
 | the recorded head: `HeadKnown`, `HeadNumber`, `HeadTime`, `HeadObservedAt` | `chain_state.head_number`, `head_time`, `head_observed_at` |
 | the live stream: `LiveKnown`, `LiveNextBlock`, `LiveFromBlock`, `LiveFromTime` | the chain's live cursor: `next_block`, `from_block`, `from_block_time` |
 | `Unfinished` | the chain's backfill cursors that are not `complete`: `to_block`, `created_head_time` |
-| `RampsReadTime`, `RampsReadAt` | the Router's row in `contracts`: `ramps_read_block_time`, `ramps_read_at` (21.1) |
+| `RampsReadTime`, `RampsReadAt` | the Router's row in `contracts`: `ramps_read_block_time`, `ramps_read_at`; both absent while the record is void (21.1) |
 | `UnfollowedOffRamp` | a row of `lane_contracts` with role `offramp` for the lane's source selector whose contract is supported and whose address is not among the `addresses` of the live cursor's `filter` (7.5) |
 | `UnreadableOffRamp` | an active row of `lane_contracts` with role `offramp` for the lane's source selector whose contract is unsupported for another reason than `older_version` (21.1) |
 | `QuarantinedExecution` | a row of `decode_failures` for the chain whose `topic0` is that of an execution event (20.1, 20.7) |
@@ -2289,9 +2332,11 @@ lanes whose destination chain is indexed, with the destination view of 25.1, whi
 
 - A key is **unknown** when its destination cannot be judged at all: the status is not `live`, `SeenUntil` is absent,
   the view is incomplete, or `LiveFrom` or the coverage time is unknown.
-- Otherwise the rule selects **candidates** in SQL, by the same comparisons `core.AssessMessage` makes, on stored
-  columns and through an index, oldest first, at most `alert.ScanLimit` rows. `core.AssessMessage` is then applied to
-  each candidate and is what decides; the SQL only keeps the work small.
+- Otherwise the rule selects **candidates** in SQL, on stored columns and through an index, oldest first, at most
+  `alert.ScanLimit` rows. For `messages_delayed` the conditions are the comparisons `core.AssessMessage` makes; the
+  function is then applied to each candidate and is what decides, and the SQL only keeps the work small. For
+  `executions_failed` and `commit_unexecuted` the conditions given below and in 25.4 are the rule itself: every row
+  the query returns is a finding. `core.AssessMessage` judges lateness and nothing else.
 - A key with a finding among its candidates is a finding. When the limit was reached, the evidence says that its count
   is a lower bound.
 - A key without one is **clear**, unless the chain is catching up or the limit was reached, in which case it is
@@ -2486,7 +2531,7 @@ express: what the values mean, where they come from, and how the server behaves.
 | `txHash` | The message was sent, committed or executed in this transaction. |
 | `sentAfter`, `sentBefore` | Bounds on `orderingTime`. |
 | `q` | 32 bytes of hex: a message id or a transaction hash. 20 bytes: a sender or receiver. Anything else is `400`. |
-| `sort` | `sentAt_desc` (default), `sentAt_asc`: by `(orderingTime, messageId)`. `updatedAt_desc`: by `(updatedAt, messageId)`. |
+| `sort` | `sentAt_desc` (default), `sentAt_asc`: by `(orderingTime, messageId)`. `updatedAt_desc`: by `(updatedAt, messageId)`; it exists to follow changes (28.1) and takes no other filter: with one, the answer is `400`, because no index serves the combination. |
 
 A summary in the list carries its `flags` and a short `assessment`: the rule id and the reason of 25.1. Both are
 computed when the request is served, by `core.AssessMessage` with the lane's thresholds and the destination view of
@@ -2515,8 +2560,9 @@ been examined in this request. The cursor then names the last candidate examined
   index, contract, event name, and the flags `canonical` and `final`;
 - **expectations** (25.1, rule `execution-delay/v1`), always labelled inferred: the reason; and when the reason is
   `assessed`, `base`, `baseWitnessed`, `executionDue` and `stalledAt`. In every case the inputs that are not facts of
-  the message: the lane's two thresholds and the destination view (`status`, `seenUntil`, `seenAt`, `liveFrom`,
-  `coverageFrom`, `catchingUp`, `incomplete`);
+  the message: the lane's two thresholds, the destination view (`indexed`, `status`, `seenUntil`, `seenAt`,
+  `liveFrom`, `coverageFrom`, `catchingUp`, `incomplete`) and, for a 1.6 message, the OffRamp's manual-execution
+  threshold as the registry last read it (`manualExecutionThresholdSeconds`, `null` when it is not known);
 - **latency**, in whole seconds, each present only when both of its ends are known:
 
   | Latency | Definition | Provenance |
@@ -2763,6 +2809,10 @@ Validation reports every problem it finds, not the first.
 - `networkType: local` requires `dataSource: simulated`, and `mainnet` and `testnet` require `live` (section 31).
 - A finality policy has a `depth`, of at least one, under `mode: depth` only, and a `tagOffset` under `mode: tag`
   only (6.1).
+- Every interval, timeout, period, lookback and threshold is a duration above zero, and every limit, batch size,
+  span, count of workers or attempts, rate, burst and concurrency is at least one. A zero would stop the work the
+  value bounds, not bound it. The two exceptions are values for which zero has a meaning: `headStallAfter` (zero
+  switches the rule off) and `tagOffset`. `ingest.initialSpan` is at most `ingest.maxSpan`.
 - A chain needs at least one provider that is not optional, or one optional provider whose variable is set.
 - For every lane, `delayedAfter` is at least one minute and at most `stalledAfter`. `alert.delayedLookback` is longer
   than every `stalledAfter`, `alert.failedLookback` longer than `alert.failedAfter`, and `alert.commitLookback` longer
@@ -2848,11 +2898,17 @@ with the real selectors and return layouts:
 
 | Contract | Stands in for | Behaviour |
 |---|---|---|
-| `SimRouter` | Router | `typeAndVersion`, `getOnRamp`, `getOffRamps`, `ccipSend`; an owner sets and removes ramps. |
+| `SimRouter` | Router | `typeAndVersion`, `getOnRamp`, `getOffRamps`, `getArmProxy`, `ccipSend`; an owner sets and removes ramps. |
 | `SimOnRamp20`, `SimOffRamp20` | 2.0 ramps | The OnRamp builds the packed message of 20.2 on chain, numbers it, and emits `CCIPMessageSent` with `messageId = keccak256(encodedMessage)`. The OffRamp's `execute` has the real selector, calls the receiver, keeps the per-message state and follows the rules of 20.4: one failure at most, a failed retry reverts, a second success reverts. |
 | `SimOnRamp16`, `SimOffRamp16` | 1.6 ramps | 1.6 sends, commit reports with one or more roots, executions with the 1.6 event; the calls that stand for `execute` and `manuallyExecute` carry the real selectors. |
-| `SimRMN` | RMN remote | `isCursed(bytes16)`, `isCursed()`, and an owner who curses and lifts. |
+| `SimFeeQuoter` | FeeQuoter | `typeAndVersion`, with the version chosen at deployment, and `getDestChainConfig`, whose first field an owner switches. |
+| `SimRMN` | RMN remote, and the Router's ARM proxy | `isCursed(bytes16)`, `isCursed()`, and an owner who curses and lifts. One instance is the ramps' `rmnRemote` and another is what `SimRouter.getArmProxy()` returns, so that the curses of 21.3 can differ. |
 | `SimReceiver` | a receiving application | Succeeds, or reverts on request, so that failed executions and retries can be produced. |
+
+Every ramp answers `typeAndVersion`, `getStaticConfig` and, for its remote chains, `getDestChainConfig` or
+`getSourceChainConfig`. The OnRamps answer `getDynamicConfig` with their FeeQuoter, and `SimOffRamp16` answers it
+with its manual-execution threshold. An owner can change what each of them answers, so that a lane can be disabled
+and a ramp can be made to look like one the service does not support.
 
 The contracts are written for this project and contain no code of Chainlink's. That is a choice, not a claim about
 what the law requires. Chainlink's ramps, Router and FeeQuoter are published under the Business Source License 1.1,

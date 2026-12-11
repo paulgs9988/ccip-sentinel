@@ -27,16 +27,17 @@ An operator configures one address per chain, the Router; presets supply it for 
   other reason opens an incident;
 - a ramp whose static configuration names another chain selector than the configured one is unsupported.
 
-**A ramp is followed only once its discovery is final.** The latest block can be replaced. A pair that the Router
-named is therefore recorded unconfirmed, with the block of the read, and becomes confirmed when the Router names it
-at the chain's final block, or when the block of the read has itself become final. A pair found only on a block that
-was abandoned is deleted; nothing was read from its ramp. The log filter holds the ramps of confirmed pairs, so a
-chain without one has no engine yet (§21.2).
+**A ramp is followed only once its discovery is final.** The latest block can be replaced. A pair that the Router named
+is therefore recorded unconfirmed, with the block of the read, and becomes confirmed when the Router names it at the
+chain's final block, where the ramp is classified again, or when the block of the read has itself become final. A pair
+found only on a block that was abandoned is deleted; nothing was read from its ramp. The log filter holds the ramps of
+confirmed pairs, so a chain without one has no engine yet (§21.2).
 
 **The Router's list of OffRamps is read again every `registry.StatusInterval`**, and the block and time of that read
 are recorded. An execution on an OffRamp the service has not heard of is in no log it asks for, so how far the service
 has seen a chain is bounded by when it last knew the chain's OffRamps (§25.1). A read that names a pair not on record
-starts a discovery at once.
+starts a discovery at once. The record of a read is void once a reorganisation is recorded that reaches below its
+block.
 
 The filter is every supported ramp with a confirmed pair, active or not; addresses are never removed (§21.2). A
 change to the set restarts the engine and back-fills the new addresses (§7.5). `extraContracts` lets an operator add
@@ -106,7 +107,12 @@ Worse:
   with one that does not. The chain's status says why it is waiting.
 - The filter never shrinks, so every replaced ramp stays in every `eth_getLogs` request for the chain.
 - An OffRamp that the Router names and removes again between two reads of its list is never seen (§25.1). The
-  limitation is stated, not handled.
+  limitation is stated, not handled. So is a read answered from abandoned blocks by a provider that still serves them
+  after the service recorded the reorganisation; it lasts until the next read (§21.1).
+- The history of a new ramp is read from the first block of the live stream, which can lie before the block in which
+  the Router first named it. The service takes the Router's word for the contract, not for a period: logs that
+  another contract emitted at the same address before, with the same signatures, would be read as CCIP events
+  (§21.2).
 - While the Router names an OffRamp of a kind the service does not know, the messages from that source are not judged
   late at all: they may be executed where the service cannot look.
 - Lane status is read only for watched lanes; other lanes are listed without one, because reading it for every lane of

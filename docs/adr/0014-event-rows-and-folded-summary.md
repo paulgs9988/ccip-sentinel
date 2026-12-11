@@ -23,8 +23,9 @@ Two kinds of rows (§22).
 - **Event rows** (`message_sends`, `message_executions`, `commit_roots`, §22.1): one per decoded log per fork, keyed by
   the identity of the raw log plus the index of the root within its log. Storing the same log twice changes nothing;
   a reorganisation flips `canonical` and keeps the row, as for `raw_logs` (ADR 0002). Facts that depend on how far a
-  chain has come (`final`, `ready`) are recorded on the row, with a time only when the service watched them become true
-  (§22.3).
+  chain has come (`final`, `ready`) are recorded on the row. Readiness always comes with the two times at which the
+  service recorded it and with whether the service watched the send become ready (`ready_witnessed`); where it did
+  not, the times are upper bounds (§22.3).
 - **One summary per message** (`messages`, §22.2): every column but two timestamps is `lifecycle.Fold` of the message's
   event rows. `Fold` is a pure function: no clock, no configuration, no database. It is rewritten under a row lock,
   inside the ingestion transaction, whenever the transaction touched an event of the message (§22.4).

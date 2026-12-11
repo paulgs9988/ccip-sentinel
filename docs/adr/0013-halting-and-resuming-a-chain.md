@@ -40,9 +40,11 @@ provider is left (`ErrNoProvider`), the engine changes no data: in one transacti
 A wrong dismissal is bounded. If it was the second provider that was wrong, the contradiction returns as soon as it
 catches up, and the engine halts then; until that moment it has stored only data that agrees with the record (§7.4).
 
-**Operator resume** (§4, §7.7). `sentinel chain resume --chain <name>` runs one transaction that locks the cursor,
-refuses a stream that is not halted, re-activates it, resolves the incident and calls `LeaseManager.Revoke` on the
-chain's lease. Alone it fits a provider that has since been removed or repaired. `--rewind-to <block>` is the recovery
+**Operator resume** (§4, §7.7). `sentinel chain resume --chain <name>` runs one transaction that calls
+`LeaseManager.Revoke` on the chain's lease, then locks the cursor, refuses a stream that is not halted (which rolls
+the revocation back with everything else), re-activates it and resolves the incident. The lease row comes first
+because an engine holds it before it asks for the cursor (§7.3); the other order could deadlock with a running
+engine. Alone it fits a provider that has since been removed or repaired. `--rewind-to <block>` is the recovery
 when the finality policy was wrong and has been corrected in configuration. The block must be below the recorded
 finalized block (the one in doubt), and naming it is the operator's statement that the chain up to and including it is
 still final: what was derived at or below it stands. The command runs the rollback of §7.4 with that block as the

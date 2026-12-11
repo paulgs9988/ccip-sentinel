@@ -59,9 +59,11 @@ CREATE TABLE contracts (
     arm_proxy          BYTEA       CHECK (octet_length(arm_proxy) = 20),
     -- Router: the last read of its list of OffRamps (getOffRamps()) after
     -- which every pair it named was on record: the block the read was made
-    -- at, that block's time, and the service's clock. The service knows
-    -- nothing of an OffRamp the Router has named since, so it has seen the
-    -- chain's executions only up to here. NULL: no such read yet.
+    -- at, that block's time, and the service's clock before the read began.
+    -- The service knows nothing of an OffRamp the Router has named since, so
+    -- it has seen the chain's executions only up to here. The record is void
+    -- once reorgs holds a row detected at or after ramps_read_at whose
+    -- ancestor lies below ramps_read_block_number. NULL: no such read yet.
     ramps_read_block_number BIGINT      CHECK (ramps_read_block_number >= 0),
     ramps_read_block_time   TIMESTAMPTZ,
     ramps_read_at           TIMESTAMPTZ,
@@ -245,6 +247,10 @@ CREATE INDEX message_sends_tx ON message_sends (tx_hash);
 CREATE INDEX message_sends_not_final ON message_sends (chain_id, block_number) WHERE canonical AND NOT final;
 CREATE INDEX message_sends_not_ready ON message_sends (chain_id, block_number) WHERE canonical AND NOT ready;
 CREATE INDEX message_sends_orphaned ON message_sends (orphaned_at) WHERE NOT canonical;
+-- Sequence numbers a reorganisation took a send away from: a later send with
+-- one of them is ready only when it is final, whatever it asked for.
+CREATE INDEX message_sends_orphaned_sequence ON message_sends (chain_id, dest_selector, sequence_number)
+    WHERE NOT canonical;
 
 -- ExecutionStateChanged, on the destination chain: one row per attempt that
 -- left a log.
@@ -469,6 +475,8 @@ CREATE INDEX messages_receiver_order ON messages (receiver, ordering_time, messa
 CREATE INDEX messages_state_order ON messages (state, ordering_time, message_id);
 CREATE INDEX messages_version_order ON messages (version, ordering_time, message_id);
 CREATE INDEX messages_updated ON messages (updated_at, message_id);
+-- The few messages a reorganisation touched, for the filter on that flag.
+CREATE INDEX messages_reorged ON messages (ordering_time, message_id) WHERE reorged;
 -- Messages seen on the canonical chain and not yet executed, oldest first per
 -- lane: what the lateness filters read.
 CREATE INDEX messages_pending ON messages (dest_selector, source_selector, ordering_time, message_id)

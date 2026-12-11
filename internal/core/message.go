@@ -315,7 +315,9 @@ type DestinationFacts struct {
 	// read from the chain's Router with every pair it named on record: the
 	// time of the block the read was made at, and the service's clock. An
 	// OffRamp the Router has named since is one the service knows nothing
-	// of. Both are zero when no such read is recorded.
+	// of. Both are zero when no such read is recorded, and when the record
+	// is void: a reorganisation recorded after the read reaches below its
+	// block, so the list may have been read on blocks that were replaced.
 	RampsReadTime time.Time
 	RampsReadAt   time.Time
 	// UnfollowedOffRamp says that an OffRamp of a supported kind is on record
