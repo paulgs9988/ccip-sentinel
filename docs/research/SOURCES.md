@@ -27,6 +27,7 @@ is not evidence that the code at that commit runs in production; each research n
 | [chainlink-local.md](chainlink-local.md) | What the local simulator models and what it does not; options for a local test harness |
 | [official-docs.md](official-docs.md) | Supported lanes and versions, selectors and addresses, documented finality, public APIs and their terms, public RPC behaviour, sample transactions |
 | [contract-views.md](contract-views.md) | View functions for contract discovery and lane status, curse checks by version and what a curse leaves on chain, lane configuration events |
+| [message-semantics.md](message-semantics.md) | Meaning of the send and execution event fields, which execution outcomes leave an event, retry and manual-execution rules, the source-chain readiness rule |
 
 ## Reproducing a citation
 
