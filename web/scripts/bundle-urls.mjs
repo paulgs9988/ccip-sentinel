@@ -2,22 +2,23 @@
 // so dist/ may contain no http(s) URL except the inert strings listed here.
 
 /**
- * Strings that dependencies embed and never fetch. Each entry matches one exact
- * origin and either one exact path or one path prefix.
+ * Strings that dependencies embed and never fetch. Each entry is the exact
+ * origin and exact path of one shipped string: no prefixes, no queries.
  */
 export const ALLOWED_URLS = [
-  // React: base of the decoder link in minified error messages.
-  { origin: "https://react.dev", path: "/errors/", match: "prefix" },
+  // React: base of the error-decoder link; the code is appended at runtime only
+  // when an error is thrown, so the bundle holds just this base.
+  { origin: "https://react.dev", path: "/errors/" },
   // React Router: documentation hints inside error messages.
-  { origin: "https://reactrouter.com", path: "/en/main/routers/picking-a-router", match: "exact" },
-  { origin: "https://github.com", path: "/ungap/url-search-params", match: "exact" },
+  { origin: "https://reactrouter.com", path: "/en/main/routers/picking-a-router" },
+  { origin: "https://github.com", path: "/ungap/url-search-params" },
   // React Router: placeholder base for parsing relative URLs.
-  { origin: "http://localhost", path: "/", match: "exact" },
+  { origin: "http://localhost", path: "/" },
   // React DOM: XML namespace identifiers for SVG and MathML elements.
-  { origin: "http://www.w3.org", path: "/2000/svg", match: "exact" },
-  { origin: "http://www.w3.org", path: "/1999/xlink", match: "exact" },
-  { origin: "http://www.w3.org", path: "/1998/Math/MathML", match: "exact" },
-  { origin: "http://www.w3.org", path: "/XML/1998/namespace", match: "exact" },
+  { origin: "http://www.w3.org", path: "/2000/svg" },
+  { origin: "http://www.w3.org", path: "/1999/xlink" },
+  { origin: "http://www.w3.org", path: "/1998/Math/MathML" },
+  { origin: "http://www.w3.org", path: "/XML/1998/namespace" },
 ];
 
 const URL_PATTERN = /https?:\/\/[^\s"'`)<>\\]+/g;
@@ -32,9 +33,7 @@ export function isAllowedUrl(raw) {
     return false;
   }
   if (url.search || url.hash || url.username || url.password) return false;
-  return ALLOWED_URLS.some((entry) =>
-    url.origin === entry.origin && (entry.match === "exact" ? url.pathname === entry.path : url.pathname.startsWith(entry.path)),
-  );
+  return ALLOWED_URLS.some((entry) => url.origin === entry.origin && url.pathname === entry.path);
 }
 
 /** Every http(s) URL in `text` that is not on the allow-list. */
