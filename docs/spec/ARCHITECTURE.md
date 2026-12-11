@@ -236,6 +236,12 @@ differently a moment later: `KindTransient`, `KindRateLimited`, `KindUnknown` an
 (the provider is behind), an open circuit and an unavailable method are returned to the caller at once; a few backoffs
 would not change them, and the caller is the one who can choose another provider.
 
+A call that is not pinned and has no provider to go to, none of them merely paused, fails with `ErrNoProvider`. Its
+kind says whether waiting can help. When every provider is ruled out by a standing refusal of its own (it is disabled,
+the method or the tag is unavailable there, or the request lies at or below its history floor), the kind is
+`KindUnsupported`: no provider of the chain serves this request, and trying again would repeat the answer. When at
+least one provider is out for a reason that passes by itself, such as an open circuit, the kind is `KindTransient`.
+
 **Circuit breaker.** Per provider. Closed: requests flow. After `FailureThreshold` consecutive provider faults it opens:
 no requests for `OpenFor`, doubling on each consecutive trip up to `MaxOpenFor`. Then half-open: the next health probe
 is let through, preceded by the chain-id check, and nothing else; success closes the circuit, failure opens it again.
@@ -809,7 +815,8 @@ message projector meets them.
 | The API's listening connection drops, or a client reads too slowly | Hints are lost; affected clients are told to fetch again. | The stream carries hints, never data (28.6). |
 | An alert webhook is down | Deliveries are retried with backoff and buried after `OutboxMaxAttempts`; other channels are unaffected. | One outbox topic per channel (section 26). |
 | A provider serves a chain that contradicts a final block | A second provider is asked. If it confirms the record, the first is set aside and nothing halts; otherwise the chain halts for an operator. | 7.4, 7.7. |
-| A provider cannot serve one method, or history below some depth | The method is marked unavailable on that provider for a cooldown and the provider is not pinned; requests go elsewhere. | 5.2. |
+| A provider cannot serve one method | The method is marked unavailable on that provider for a cooldown; requests for it go elsewhere, and the provider is not pinned when the method is one that following the chain needs. | 5.2. |
+| A provider serves no history below some depth | The depth is remembered as that provider's history floor. It stays pinnable for the blocks above; a read at or below the floor goes to another provider, and fails as unsupported when no provider serves it. | 5.2. |
 | PostgreSQL loses acknowledged commits (failover to a replica that was behind) | All state moves back to the same earlier point together and ingestion repeats from there. A fencing token may be issued twice. Alerts already delivered may be delivered again. | Data, cursors and leases are in one database; the fence check compares the holder as well as the token (9.1); delivery is at-least-once (9.2). |
 | Delivery worker crashes after sending an alert | The alert is sent again after the visibility period. | At-least-once with an idempotency key (9.2). |
 | One provider returns a wrong answer for a final range | The second read disagrees; the pass is inconclusive and nothing changes. | Section 8, step 5. |
@@ -2072,8 +2079,10 @@ when a client's buffer (256 events) overflowed, in which case the buffer is drop
 `Last-Event-ID` is ignored. A comment line is sent every 15 seconds as a heartbeat. At most `api.StreamMaxClients`
 streams are open per process; beyond that the answer is `503` with `Retry-After`.
 
-Notifications cost one thing worth knowing: PostgreSQL serialises the commits of transactions that notify. At the
-transaction rates of this service that is not measurable; it is recorded as a limit in ADR 0019.
+Notifications cost one thing worth knowing: PostgreSQL serialises the commits of transactions that notify, and most
+ingestion transactions do, because a moved cursor or a new head sends a hint. The service commits a few transactions
+per chain per second, so the cost is expected to be small; it has not been measured in isolation. The benchmark
+(section 33) runs with the triggers in place, so its figures include it. ADR 0019 records this as a limit.
 
 ## 29. The configuration file
 
