@@ -12,3 +12,11 @@ paths = [
   '''^node_modules/''',
   '''^bin/''',
 ]
+
+[[allowlists]]
+description = "Golden fixtures are public on-chain data. A quoted hex or decimal value there is an address, a hash or an amount, whatever its field is called."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^fixtures/golden/''']
+regexTarget = "line"
+regexes = ['''^\s*"[A-Za-z0-9_]+"\s*:\s*"(0x[0-9a-fA-F]*|[0-9]+)",?\s*$''']
