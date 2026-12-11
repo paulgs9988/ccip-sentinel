@@ -285,8 +285,11 @@ type BlockWindowWriter interface {
 	// reorganisations.
 	Prune(ctx context.Context, tx pgx.Tx, chain ChainID, through uint64) (int64, error)
 	// SetPosition records the head, safe and finalized blocks of an
-	// observation. Moving the finalized block backwards, or changing its hash
-	// at the same height, is an error.
+	// observation. A nil Safe leaves the recorded safe block as it is, raised
+	// to the finalized block when that has passed it. Moving the finalized
+	// block backwards, or changing its hash at the same height, is a
+	// KindInvalidRequest error and nothing is recorded: the caller applies
+	// monotonicity and stops on a finality violation before it gets here.
 	SetPosition(ctx context.Context, tx pgx.Tx, update PositionUpdate) error
 	// SetStatus records the ingestion status of a chain.
 	SetStatus(ctx context.Context, tx pgx.Tx, chain ChainID, status ChainStatus, reason string, at time.Time) error

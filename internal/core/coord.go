@@ -64,6 +64,26 @@ type LeaseManager interface {
 	Revoke(ctx context.Context, tx pgx.Tx, name string, at time.Time) error
 }
 
+// LeaseRunner runs a function for as long as this process holds a lease. It
+// is the one place where the acquire, renew and give-up logic lives, so that
+// every leased role (the ingestion of a chain, the alert evaluator, the
+// retention job) behaves the same way when a lease is lost.
+type LeaseRunner interface {
+	// Run waits until the named lease can be acquired, then calls fn with the
+	// lease and a context that ends as soon as the lease is known to be lost,
+	// or could not be renewed before the holder's own clock reached its
+	// expiry. The lease is renewed in the background while fn runs and is
+	// released when fn returns.
+	//
+	// If fn returns while the lease is still held, with nil or with an error
+	// other than ErrFenced and ErrLeaseLost, Run returns that result.
+	// Otherwise (the lease was lost, or fn reported ErrFenced or
+	// ErrLeaseLost) Run starts over: it waits, acquires the lease again with
+	// a new token and calls fn again. When ctx ends, Run waits for fn to
+	// return and returns ctx.Err().
+	Run(ctx context.Context, name string, fn func(ctx context.Context, lease Lease) error) error
+}
+
 // OutboxMessage is a side effect waiting to be delivered.
 type OutboxMessage struct {
 	ID    int64

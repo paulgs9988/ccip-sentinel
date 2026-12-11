@@ -59,6 +59,31 @@ const (
 	IncidentMessageDelayed         IncidentKind = "message_delayed"
 )
 
+// OutboxTopicIncident is the outbox topic on which incident transitions are
+// announced. The key of a message is "<incident id>/opened",
+// "<incident id>/resolved" or "<incident id>/escalated/<severity>".
+const OutboxTopicIncident = "incident"
+
+// IncidentTransition names what happened to an incident.
+type IncidentTransition string
+
+const (
+	IncidentOpened   IncidentTransition = "opened"
+	IncidentResolved IncidentTransition = "resolved"
+	// IncidentEscalated: a refresh raised the severity of an open incident.
+	IncidentEscalated IncidentTransition = "escalated"
+)
+
+// IncidentEvent is the payload of an incident outbox message. It names the
+// incident and the transition; the consumer reads the incident itself, so
+// what it delivers is current.
+type IncidentEvent struct {
+	IncidentID int64              `json:"incidentId"`
+	Transition IncidentTransition `json:"transition"`
+	// Severity is the incident's severity when the transition happened.
+	Severity Severity `json:"severity"`
+}
+
 // Evidence is one labelled fact supporting an incident or an inference.
 type Evidence struct {
 	Label string `json:"label"`
@@ -90,7 +115,9 @@ type Incident struct {
 // that alert delivery follows from the same transaction.
 type IncidentStore interface {
 	// Open opens an incident, or refreshes the incident already open for the
-	// same (Kind, Key). It reports whether a new incident was opened.
+	// same (Kind, Key): a refresh replaces its severity, title, summary and
+	// evidence, and announces an escalation when the severity rose. It
+	// reports whether a new incident was opened.
 	Open(ctx context.Context, tx pgx.Tx, incident Incident) (id int64, opened bool, err error)
 	// Resolve closes the open incident for (kind, key), if there is one, and
 	// reports whether it did.

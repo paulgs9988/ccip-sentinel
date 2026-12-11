@@ -255,6 +255,9 @@ Each chain has a `core.FinalityPolicy`, set in configuration with the source tha
 - `depth`: the final block is the head minus `Depth` blocks. Used where the node's tag does not express the guarantee
   that matters (the configured policy for each chain is listed in the protocol part of this document).
 
+On a chain shorter than the distance to subtract (`Depth` or `TagOffset` exceeds the height it is taken from), the final
+block is block 0.
+
 The finalized block never moves backwards. An upstream that reports an older final block than the recorded one is
 lagging, and the recorded block stands.
 
@@ -296,10 +299,16 @@ Invariants:
 1. Read the head (`latest`), the finalized block per policy, and the safe block when the policy says the chain has one.
    The three answers can come from different backends of one provider and need not agree. If the finalized or the safe
    block is above the reported head, the head was the stale answer, and the highest of the three is used as the head. A
-   safe block below the finalized block is raised to it.
-2. Apply monotonicity: if a finalized block `R` is recorded and the upstream's is lower, use `R`.
-3. If the upstream reports a block at `R`'s height with a different hash, or (when the window is empty) the block at
-   `R`'s height no longer has `R`'s hash, the finalized block was replaced: return a `Reorg` with `BeyondFinality`.
+   safe block below the finalized block is raised to it. An upstream that refuses the `safe` tag (`KindUnsupported`)
+   yields an observation without a safe block; any other failure of these reads is returned.
+2. Apply monotonicity: if a finalized block `R` is recorded and the upstream's is lower, use `R`, with the recorded
+   hash and time.
+3. Check `R` where nothing else covers it. If the upstream's finalized block is at `R`'s height and has another hash,
+   the finalized block was replaced. If the window is empty and the upstream's finalized block is above `R`, read the
+   upstream's block at `R`'s height (one more request): another hash there means the same. In both cases return a
+   `Reorg` with `BeyondFinality`. With a non-empty window no extra read is needed, because the stored tip descends
+   from `R` and steps 5 to 7 compare it. An upstream whose head is below `R` cannot be asked at all: `R` stands, and
+   the caller sees a head below its own position.
 4. If the window is empty, there is nothing more to check.
 5. If the head is below the stored tip, the upstream is behind. Compare the newest stored block at or below the head: a
    match means "no reorganisation visible from here", and the observation is returned as it is (the caller treats it as
@@ -574,7 +583,11 @@ The holder is compared as well because the token is only unique while the databa
 to a replica that lacks the latest commits, a token can be issued a second time; the holder name differs.
 
 A holder renews at a third of the lease duration. If it cannot renew before its own clock says the lease expired, it
-stops starting new work without waiting to be fenced.
+stops starting new work without waiting to be fenced. `core.LeaseRunner`, implemented in `internal/coord`, is that loop,
+and every leased role runs under it, so that all of them behave alike when a lease is lost: it waits for the lease,
+trying every `StandbyInterval`; runs the role with a context that ends when the lease is lost or could not be renewed in
+time; releases the lease when the role returns; and starts over, with a new token, after a loss or after the role
+reports `ErrFenced`.
 
 The share lock has a cost: `Renew` updates the lease row and waits behind every protected transaction that is open.
 Protected transactions are therefore kept short. Batch limits (7.6) keep them well under a second in normal operation,
@@ -605,6 +618,12 @@ opens) is written as a row in the same transaction as the change. A delivery wor
 `(kind, key)`; a partial unique index guarantees there is only one. `Resolve` closes it. Both run in the caller's
 transaction and enqueue an outbox message when the incident changes state, so an alert is sent if and only if the
 incident transition committed.
+
+A refresh replaces the severity, title, summary and evidence of the open incident. The messages have topic `incident`
+and key `<incident id>/opened`, `<incident id>/resolved`, or `<incident id>/escalated/<severity>` when a refresh raises
+the severity; a refresh that does not raise it enqueues nothing. The payload is a `core.IncidentEvent` (the id, the
+transition and the severity at that moment). The consumer reads the incident itself, so what it delivers is current. An
+incident that opens again after it was resolved is a new incident with a new id.
 
 ### 9.4 Retention
 
@@ -746,6 +765,16 @@ func (p *Pinner) Use(index int)
 func (p *Pinner) Distrusted() []int                          // indices passed to Distrust, in order
 func (p *Pinner) PinsTaken() int                             // pins handed out so far
 func (p *Pinner) PinsActive() int                            // pins not yet released
+
+// Supporting declarations.
+type ChainOption func(*chainConfig)
+func WithGenesisTime(t time.Time) ChainOption
+func WithBlockTime(d time.Duration) ChainOption
+func WithSeed(seed any) ChainOption                          // a string or an integer; another seed gives other hashes
+type ChainSeed struct{ ... }                                 // the columns of a chains row; zero values take defaults
+type CallHandler func(ctx context.Context, data []byte, at core.BlockRef) ([]byte, error)
+type Method string                                           // names a core.ChainClient method (MethodLogs, MethodCall, ...)
+type Call struct{ Method Method; ... }                       // one call an Upstream received, with its arguments
 ```
 
 What the kit guarantees, because tests in every package lean on it:
@@ -754,20 +783,25 @@ What the kit guarantees, because tests in every package lean on it:
   sees the time after the jump. A pending wait is a goroutine blocked in `Sleep` or a timer that is armed; nothing else
   is counted. `Run` is for code that waits on the clock again each time it wakes (a renewal loop, a poller): it waits
   until `waiters` waits are pending, jumps to the earliest deadline or to the end of `d`, whichever comes first, and
-  repeats, so such a loop runs as often as it would in real time. Timers follow `core.Timer` exactly.
+  repeats, so such a loop runs as often as it would in real time. Timers follow `core.Timer` exactly, including one
+  created or reset with a duration of zero or less, which fires at once, as it does on the system clock.
 - **Chain.** A block's hash is a function of the script: chain id, seed, height, parent, timestamp and contents. A
   labelled transaction's hash is a function of chain id, seed and label, not of its block, so the same label mined
-  again after a reorganisation is the same transaction in a new block; an unlabelled log is its own transaction. The chain keeps `finalized <= safe <= head`. `Reorg` fails the test when it
+  again after a reorganisation is the same transaction in a new block; an unlabelled log is its own transaction, whose
+  hash depends on where it was mined. A label is used once on the canonical chain: mining it a second time without a
+  reorganisation in between fails the test. The chain keeps `finalized <= safe <= head`. `Reorg` fails the test when it
   would replace the finalized block; a test that means to violate finality says so with `ReorgFinalized`, which keeps
   the finalized height, so the block at that height changes.
 - **Upstream.** Every answer of one call comes from one view of the chain. A call that arrives with a context that has
   already ended fails with that context's error and consumes nothing that was scripted. Returned values are copies.
   Reading a chain costs time in proportion to what is returned, not to the length of the chain.
 
-`internal/testkit/rpcserver` serves a `*testkit.Chain` as JSON-RPC over HTTP on `127.0.0.1:0`, including batches, and
-can be told to answer with HTTP errors, `Retry-After`, provider-style range errors, slow or truncated bodies, malformed
-JSON, or no batch support. `internal/testkit/faultproxy` is a TCP proxy for any backend (PostgreSQL in particular) that
-can cut established connections, refuse new ones, and restore service.
+`internal/testkit/rpcserver` serves a `*testkit.Upstream`, one node's view of a scripted chain, as JSON-RPC over HTTP
+on `127.0.0.1:0`, including batches, EIP-1898 block parameters and `eth_call`. It can be told to answer with HTTP
+errors, `Retry-After`, provider-style range and rate errors, held or truncated bodies, malformed JSON, a refusal of
+batches or of the EIP-1898 form, or another chain id, and it records the requests it received.
+`internal/testkit/faultproxy` is a TCP proxy for any backend (PostgreSQL in particular) that can cut established
+connections, refuse new ones, hold traffic without closing the connection, and restore service.
 
 ## 15. Build and verification
 
@@ -786,6 +820,7 @@ run without a system-wide install.
 | `make security` | Vulnerability scan of dependencies; secret scan of the working tree and of the git history. |
 | `make generate`, `make generate-check` | Regenerate code from `api/openapi.yaml`; fail if the committed output is stale. |
 | `make web-verify` | Dashboard: generated-client check, lint, type check, tests, build. |
+| `make verify-all` | Both gates: `verify` and `web-verify`. |
 | `make up`, `make down` | The local stack with Docker Compose. |
 
 ## 16. Metrics
@@ -866,6 +901,7 @@ Defaults for the parameters named in this document. Each is a field of the ownin
 | `ingest.DegradedAfter`, `ingest.HeadStallAfter` | 1m, per chain | Status thresholds. |
 | `ingest.ReconcileInterval` | 30s | Delay between reconciliation passes when there is nothing to do. |
 | `coord.LeaseTTL` | 30s | Renewed every third of it. |
+| `coord.StandbyInterval` | 5s | How often a process that does not hold a lease tries to acquire it; jittered by ±10%. |
 | `coord.TxStatementTimeout` | 10s | Statement timeout inside a protected transaction. |
 | `coord.OutboxVisibility` | 60s | How long a claimed message is hidden. |
 | `coord.DeliveryTimeout` | 20s | A delivery is abandoned after this; at most half the visibility period. |
