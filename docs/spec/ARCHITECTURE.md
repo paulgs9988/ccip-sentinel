@@ -1461,11 +1461,12 @@ returns is marked inactive and kept.
 
 An unsupported contract is recorded with its reason and is not indexed. A ramp of CCIP 1.5 or earlier
 (`older_version`) is the expected case, and nothing more happens: it carries messages of another format, which the
-service does not follow, and a 1.5 OffRamp executes only the messages of the one 1.5 OnRamp it was deployed for
-(`docs/research/chainlink-ccip.md`, claims 8 and 32). Any other reason opens the incident `unsupported_contract`,
-which resolves when a later discovery no longer finds the contract. An OffRamp of a kind the service does not know may
-well execute messages it follows, where it cannot see them: while the Router names one, the messages of its lanes are
-not judged late (25.1).
+service does not follow, and it cannot execute a message the service does follow. In 1.5 every lane has an OnRamp and
+an OffRamp of its own, and the OffRamp accepts a message only if its id equals a hash that includes that OnRamp's
+address (`docs/research/chainlink-ccip.md`, claims 11 and 32). Any other reason opens the incident
+`unsupported_contract`, which resolves when a later discovery no longer finds the contract. An OffRamp of a kind the
+service does not know may well execute messages it follows, where it cannot see them: while the Router names one, the
+messages of its lanes are not judged late (25.1).
 
 **Confirmation.** The newest block can still be replaced, and with it what the Router said there. A contract that the
 Router named only on a block that was later abandoned is not a CCIP contract, and its logs must never be read as CCIP
