@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -419,45 +420,53 @@ func TestAllPausedWaitsForShortestPauseAndCancellation(t *testing.T) {
 
 func TestProbesOfDifferentProvidersRunConcurrently(t *testing.T) {
 	clock := testkit.NewClock(poolTestStart)
-	entered := make(chan struct{}, 2)
-	release := make(chan struct{})
+	allEntered := make(chan struct{})
+	var entered atomic.Int32
+	var release sync.Once
 	scripts := []*scriptedRPC{defaultScript(1, poolTestStart), defaultScript(1, poolTestStart)}
 	for _, script := range scripts {
-		script.handle = func(w http.ResponseWriter, call rpcCall) bool {
+		script.handle = func(_ http.ResponseWriter, call rpcCall) bool {
 			if call.Method != "eth_getBlockByNumber" {
 				return false
 			}
-			entered <- struct{}{}
-			<-release
-			_ = json.NewEncoder(w).Encode(response(call.ID, headerAt(1, poolTestStart)))
+			if entered.Add(1) == 2 {
+				release.Do(func() { close(allEntered) })
+			}
+			<-allEntered
 			return true
 		}
 	}
 	pool := newTestPool(t, clock, PoolConfig{}, scripts...)
-	done := make(chan struct{})
-	go func() { pool.probeDue(context.Background()); close(done) }()
-	<-entered
-	<-entered
-	close(release)
-	<-done
+	// The deadline only bounds the failing case: probes that run one after the
+	// other never meet, and the test must not wait for the HTTP timeout to say
+	// so. It is generous so that a loaded machine does not fail the passing one.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	stopUnblock := context.AfterFunc(ctx, func() { release.Do(func() { close(allEntered) }) })
+	defer stopUnblock()
+	pool.probeDue(ctx)
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("concurrent probes did not rendezvous before the test deadline: %v", err)
+	}
+	if got := entered.Load(); got != 2 {
+		t.Fatalf("probes arrived=%d", got)
+	}
 }
 
 func TestHeadLagSubtractsObservationTimeDifference(t *testing.T) {
 	clock := testkit.NewClock(poolTestStart)
 	pool := newTestPool(t, clock, PoolConfig{MaxHeadLag: 30 * time.Second},
-		defaultScript(1, poolTestStart), defaultScript(1, poolTestStart))
-	standby, newest := pool.providers[0], pool.providers[1]
-	standby.recordHead(core.Header{Number: 90, Time: poolTestStart})
+		defaultScript(1, poolTestStart), defaultScript(1, poolTestStart), defaultScript(1, poolTestStart))
+	standby, newest, rival := pool.providers[0], pool.providers[1], pool.providers[2]
+	standby.recordHead(core.Header{Number: 100, Time: poolTestStart})
 	clock.Advance(25 * time.Second)
-	newest.recordHead(core.Header{Number: 100, Time: poolTestStart.Add(50 * time.Second)})
-	if selected := pool.selectProvider(requestRequirement{}, nil); selected != newest {
-		t.Fatalf("selection=%s", selected.name)
-	}
+	newest.recordHead(core.Header{Number: 110, Time: poolTestStart.Add(50 * time.Second)})
+	rival.recordHead(core.Header{Number: 90, Time: poolTestStart.Add(30 * time.Second)})
 	newest.mu.Lock()
 	newest.openCircuitLocked(clock.Now())
 	newest.mu.Unlock()
 	if selected := pool.selectProvider(requestRequirement{}, nil); selected != standby {
-		t.Fatalf("standby was incorrectly lagging: %v", selected)
+		t.Fatalf("selected %v; observation-time subtraction should retain the higher standby over %s", selected, rival.name)
 	}
 }
 
@@ -480,6 +489,46 @@ func TestHistoryFloorsArePerProviderAndMethodForNamedBlocks(t *testing.T) {
 		if p.usable(req, pool.clock.Now()) {
 			t.Fatalf("method=%s old block remained usable", req.method)
 		}
+	}
+}
+
+func TestHistoryFloorDoesNotDegradeOrPreventPinningRecentBlocks(t *testing.T) {
+	clock := testkit.NewClock(poolTestStart)
+	script := defaultScript(10_000, poolTestStart)
+	pool := newTestPool(t, clock, PoolConfig{HistoryFloorSlack: 10, MaxAttempts: 1}, script)
+	p := pool.providers[0]
+	p.recordHead(core.Header{Number: 10_000, Time: poolTestStart})
+	refusal := &core.Error{Kind: core.KindUnsupported, Err: errAccessRefusal}
+	p.observe("eth_getLogs", 0, refusal)
+	pool.handleRequestSpecificFailure(p, requestRequirement{method: "eth_getLogs", from: 1, to: 50, hasRange: true}, refusal)
+
+	client, release, err := pool.Pin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if got := pool.ProviderStatuses()[0].State; got != core.ProviderHealthy {
+		t.Fatalf("state=%s", got)
+	}
+	address, err := core.ParseAddress(addressHex(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	filter := core.LogFilter{Addresses: []core.Address{address}}
+	if _, _, err := client.Logs(context.Background(), filter, 9_990, 10_000); err != nil {
+		t.Fatalf("recent range: %v", err)
+	}
+	script.mu.Lock()
+	before := script.calls["eth_getLogs"]
+	script.mu.Unlock()
+	if _, _, err := client.Logs(context.Background(), filter, 40, 40); core.KindOf(err) != core.KindUnsupported {
+		t.Fatalf("old pinned range kind=%s err=%v", core.KindOf(err), err)
+	}
+	script.mu.Lock()
+	after := script.calls["eth_getLogs"]
+	script.mu.Unlock()
+	if after != before {
+		t.Fatalf("old pinned range was sent: before=%d after=%d", before, after)
 	}
 }
 
@@ -524,6 +573,112 @@ func TestFinalizedTagCooldownAndPinRequirement(t *testing.T) {
 	release()
 }
 
+func TestTagCooldownDoesNotExtendWithoutProviderRequest(t *testing.T) {
+	clock := testkit.NewClock(poolTestStart)
+	script := defaultScript(10, poolTestStart)
+	script.handle = func(w http.ResponseWriter, call rpcCall) bool {
+		if call.Method != "eth_getBlockByNumber" {
+			return false
+		}
+		params := call.Params.([]any)
+		if params[0] != string(core.TagFinalized) {
+			return false
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID,
+			"error": map[string]any{"code": -32602, "message": "unsupported block tag"}})
+		return true
+	}
+	pool := newTestPool(t, clock, PoolConfig{MaxAttempts: 1, MethodCooldown: time.Minute,
+		MaxMethodCooldown: 32 * time.Minute}, script)
+	client, release, err := pool.Pin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if _, err := client.HeaderByTag(context.Background(), core.TagFinalized); core.KindOf(err) != core.KindUnsupported {
+		t.Fatalf("first refusal kind=%s err=%v", core.KindOf(err), err)
+	}
+	p := pool.providers[0]
+	p.mu.Lock()
+	firstUntil := p.tag(core.TagFinalized).unavailableUntil
+	firstTrips := p.tag(core.TagFinalized).cooldownTrips
+	p.mu.Unlock()
+	for range 5 {
+		if _, err := client.HeaderByTag(context.Background(), core.TagFinalized); core.KindOf(err) != core.KindUnsupported {
+			t.Fatalf("local refusal kind=%s err=%v", core.KindOf(err), err)
+		}
+	}
+	p.mu.Lock()
+	h := p.tag(core.TagFinalized)
+	until, trips := h.unavailableUntil, h.cooldownTrips
+	p.mu.Unlock()
+	if until != firstUntil || trips != firstTrips {
+		t.Fatalf("local refusals changed cooldown: until=%s trips=%d; want until=%s trips=%d", until, trips, firstUntil, firstTrips)
+	}
+	script.mu.Lock()
+	headCalls := script.calls["eth_getBlockByNumber"]
+	script.mu.Unlock()
+	if headCalls != 1 {
+		t.Fatalf("provider tag requests=%d", headCalls)
+	}
+}
+
+func TestLatestTagIsNeverMarkedUnavailableByLocalMethodFailure(t *testing.T) {
+	pool := newTestPool(t, testkit.NewClock(poolTestStart), PoolConfig{MaxAttempts: 1}, defaultScript(10, poolTestStart))
+	client, release, err := pool.Pin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	p := pool.providers[0]
+	p.makeMethodUnavailable("eth_getBlockByNumber")
+	if _, err := client.HeaderByTag(context.Background(), core.TagLatest); core.KindOf(err) != core.KindUnsupported {
+		t.Fatalf("kind=%s err=%v", core.KindOf(err), err)
+	}
+	p.mu.Lock()
+	latest, exists := p.tags[core.TagLatest]
+	p.mu.Unlock()
+	if exists && (!latest.unavailableUntil.IsZero() || latest.cooldownTrips != 0) {
+		t.Fatalf("latest tag health=%+v", latest)
+	}
+}
+
+func TestTagRefusalsDoNotMakeHeaderMethodUnavailable(t *testing.T) {
+	clock := testkit.NewClock(poolTestStart)
+	script := defaultScript(10, poolTestStart)
+	script.handle = func(w http.ResponseWriter, call rpcCall) bool {
+		if call.Method != "eth_getBlockByNumber" {
+			return false
+		}
+		params := call.Params.([]any)
+		if params[0] != string(core.TagFinalized) {
+			return false
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID,
+			"error": map[string]any{"code": -32602, "message": "unsupported block tag"}})
+		return true
+	}
+	pool := newTestPool(t, clock, PoolConfig{MaxAttempts: 1, MethodFailureThreshold: 2,
+		MethodCooldown: time.Minute}, script)
+	for range pool.config.MethodFailureThreshold {
+		if _, err := pool.HeaderByTag(context.Background(), core.TagFinalized); core.KindOf(err) != core.KindUnsupported {
+			t.Fatalf("tag refusal kind=%s err=%v", core.KindOf(err), err)
+		}
+		clock.Advance(pool.config.MethodCooldown)
+	}
+	if _, err := pool.HeaderByNumber(context.Background(), 7); err != nil {
+		t.Fatalf("numbered header after tag refusals: %v", err)
+	}
+	p := pool.providers[0]
+	p.mu.Lock()
+	h := p.method("eth_getBlockByNumber")
+	failures, unavailableUntil := h.failures, h.unavailableUntil
+	p.mu.Unlock()
+	if failures != 0 || !unavailableUntil.IsZero() {
+		t.Fatalf("header method failures=%d unavailableUntil=%s", failures, unavailableUntil)
+	}
+}
+
 func TestBlockTagCooldownIsPerTagAndDoubles(t *testing.T) {
 	clock := testkit.NewClock(poolTestStart)
 	pool := newTestPool(t, clock, PoolConfig{MethodCooldown: time.Minute, MaxMethodCooldown: 2 * time.Minute},
@@ -566,33 +721,37 @@ func TestRateLimitPauseWithoutRetryAfterAndFinalRemainingDelay(t *testing.T) {
 	}
 }
 
-func TestRateLimitSwitchHonorsCappedRetryAfter(t *testing.T) {
+func TestRateLimitRetryAfterPausesSourceWithoutDelayingAlternate(t *testing.T) {
 	clock := testkit.NewClock(poolTestStart)
-	pool := newTestPool(t, clock, PoolConfig{MaxAttempts: 2, MaxRetryAfter: 5 * time.Second, MethodFailureThreshold: 10},
-		defaultScript(1, poolTestStart), defaultScript(1, poolTestStart))
+	limited := defaultScript(1, poolTestStart)
+	limited.handle = func(w http.ResponseWriter, call rpcCall) bool {
+		if call.Method != "eth_getBlockByNumber" {
+			return false
+		}
+		w.Header().Set("Retry-After", "20")
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
+	}
+	pool := newTestPool(t, clock, PoolConfig{MaxAttempts: 2, BaseBackoff: time.Second, MaxBackoff: 2 * time.Second,
+		MaxRetryAfter: 30 * time.Second, MethodFailureThreshold: 10}, limited, defaultScript(1, poolTestStart))
 	start := clock.Now()
 	done := make(chan error, 1)
 	go func() {
-		_, err := executePool(context.Background(), pool, requestRequirement{method: "eth_call"}, nil,
-			func(_ context.Context, endpoint *Endpoint) (struct{}, error) {
-				if endpoint == pool.providers[0].endpoint {
-					err := &core.Error{Kind: core.KindRateLimited, RetryAfter: time.Minute}
-					pool.providers[0].observe("eth_call", 0, err)
-					return struct{}{}, err
-				}
-				return struct{}{}, nil
-			})
+		_, err := pool.HeaderByNumber(context.Background(), 1)
 		done <- err
 	}()
 	if err := clock.AwaitWaiters(context.Background(), 1); err != nil {
 		t.Fatal(err)
 	}
-	clock.Advance(5 * time.Second)
+	clock.Advance(2 * time.Second)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if elapsed := clock.Now().Sub(start); elapsed != 5*time.Second {
+	if elapsed := clock.Now().Sub(start); elapsed > 2*time.Second {
 		t.Fatalf("retry delay=%s", elapsed)
+	}
+	if pausedUntil := pool.providers[0].pausedUntil; !pausedUntil.Equal(start.Add(20 * time.Second)) {
+		t.Fatalf("limited provider paused until %s, want %s", pausedUntil, start.Add(20*time.Second))
 	}
 }
 
@@ -660,17 +819,29 @@ func TestProviderHealthyRefreshesWhenPauseAndCooldownEnd(t *testing.T) {
 	clock := testkit.NewClock(poolTestStart)
 	registry := prometheus.NewRegistry()
 	server := testServer(t, defaultScript(1, poolTestStart))
-	pool, err := NewPool(1, PoolConfig{MethodCooldown: time.Minute}, []ProviderConfig{{Name: "provider", URL: server.URL,
+	pool, err := NewPool(1, PoolConfig{FailureThreshold: 1, OpenFor: time.Minute, MethodCooldown: time.Minute}, []ProviderConfig{{Name: "provider", URL: server.URL,
 		RatePerSecond: 1000, Burst: 20, MaxConcurrency: 2}}, nil, clock, seededJitter(1, 2), registry, "chain")
 	if err != nil {
 		t.Fatal(err)
 	}
 	p := pool.providers[0]
 	p.observe("eth_call", 0, nil)
+	labels := map[string]string{"chain": "chain", "provider": "provider"}
+	p.observe("eth_call", 0, &core.Error{Kind: core.KindTransient})
+	if got := metricValue(t, registry, "sentinel_rpc_provider_healthy", labels); got != 0 {
+		t.Fatalf("healthy while open=%v", got)
+	}
+	clock.Advance(time.Minute)
+	if !p.transitionHalfOpen(clock.Now()) {
+		t.Fatal("provider did not half-open")
+	}
+	p.finishHalfOpen(true)
+	if got := metricValue(t, registry, "sentinel_rpc_provider_healthy", labels); got != 1 {
+		t.Fatalf("healthy after half-open probe=%v", got)
+	}
 	p.observe("eth_call", 0, &core.Error{Kind: core.KindRateLimited, RetryAfter: time.Minute})
 	clock.Advance(time.Minute)
 	_ = pool.ProviderStatuses()
-	labels := map[string]string{"chain": "chain", "provider": "provider"}
 	if got := metricValue(t, registry, "sentinel_rpc_provider_healthy", labels); got != 1 {
 		t.Fatalf("healthy after pause=%v", got)
 	}

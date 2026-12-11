@@ -387,8 +387,8 @@ func TestPoolRateLimitRetryAfterCapped(t *testing.T) {
 	if got := p.pausedUntil.Sub(clock.Now()); got != 5*time.Second {
 		t.Fatalf("pause=%s", got)
 	}
-	if got := pool.retryDelay(1, err); got != 5*time.Second {
-		t.Fatalf("retry delay=%s", got)
+	if got := pool.retryDelay(1, err); got > 2*pool.config.BaseBackoff {
+		t.Fatalf("retry delay=%s exceeds ordinary jitter bound", got)
 	}
 }
 

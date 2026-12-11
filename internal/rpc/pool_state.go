@@ -46,6 +46,7 @@ type provider struct {
 	rate               float64
 	burst              float64
 	concurrency        chan struct{}
+	onConcurrencyWait  func()
 	batchConfiguredOff bool
 
 	verifyMu  sync.Mutex
@@ -124,6 +125,17 @@ func (p *provider) acquireTokens(ctx context.Context, calls int) error {
 }
 
 func (p *provider) acquireConcurrency(ctx context.Context, method string) (func(), error) {
+	select {
+	case <-ctx.Done():
+		return nil, p.localError(core.KindCanceled, method, ctx.Err())
+	case <-p.concurrency:
+		var once sync.Once
+		return func() { once.Do(func() { p.concurrency <- struct{}{} }) }, nil
+	default:
+	}
+	if p.onConcurrencyWait != nil {
+		p.onConcurrencyWait()
+	}
 	select {
 	case <-ctx.Done():
 		return nil, p.localError(core.KindCanceled, method, ctx.Err())
@@ -371,7 +383,7 @@ func (p *provider) usableLocked(req requestRequirement, now time.Time, ignorePau
 	}
 	if req.forPin {
 		for _, method := range []string{"eth_getLogs", "eth_getBlockByNumber"} {
-			if p.methodUnavailableLocked(method, now) || p.historyUnavailableLocked(method, now) {
+			if p.methodUnavailableLocked(method, now) {
 				return false
 			}
 		}
@@ -385,31 +397,10 @@ func (p *provider) usableLocked(req requestRequirement, now time.Time, ignorePau
 	if req.tag != "" && p.tagUnavailableLocked(req.tag, now) {
 		return false
 	}
-	if req.hasBlock || req.hasRange {
-		h := p.method(req.method)
-		low := req.blockLow
-		if !req.hasBlock {
-			low = req.from
-		}
-		if h.historyKnown && now.Before(h.historyUntil) && low <= h.historyFloor {
-			return false
-		}
-	}
-	return true
-}
-
-func (p *provider) historyUnavailableLocked(method string, now time.Time) bool {
-	h := p.method(method)
-	if !h.historyKnown {
+	if p.requestBelowHistoryFloorLocked(req, now) {
 		return false
 	}
-	if now.Before(h.historyUntil) {
-		return true
-	}
-	h.historyKnown = false
-	h.historyFloor = 0
-	h.historyUntil = time.Time{}
-	return false
+	return true
 }
 
 func (p *provider) pauseRemaining(req requestRequirement, now time.Time) (time.Duration, bool) {
@@ -478,6 +469,12 @@ func (p *provider) requestBelowHistoryFloorLocked(req requestRequirement, now ti
 		low = req.from
 	}
 	h := p.method(req.method)
+	if h.historyKnown && !now.Before(h.historyUntil) {
+		h.historyKnown = false
+		h.historyFloor = 0
+		h.historyUntil = time.Time{}
+		return false
+	}
 	return h.historyKnown && now.Before(h.historyUntil) && low <= h.historyFloor
 }
 
@@ -546,7 +543,7 @@ func (p *provider) stateLocked(now time.Time) core.ProviderState {
 		return core.ProviderUnknown
 	}
 	for method := range p.methods {
-		if p.methodUnavailableLocked(method, now) || p.historyUnavailableLocked(method, now) {
+		if p.methodUnavailableLocked(method, now) {
 			return core.ProviderDegraded
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,9 +19,13 @@ import (
 func TestPoolConcurrencyLimitUnderParallelCallers(t *testing.T) {
 	clock := testkit.NewClock(poolTestStart)
 	entered := make(chan struct{}, 4)
+	waiting := make(chan struct{}, 2)
 	ready := make(chan struct{}, 4)
 	start := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseAll)
 	var active, maximum atomic.Int32
 	script := defaultScript(10, poolTestStart)
 	script.handle = func(w http.ResponseWriter, call rpcCall) bool {
@@ -49,6 +54,7 @@ func TestPoolConcurrencyLimitUnderParallelCallers(t *testing.T) {
 	if err := pool.providers[0].ensureVerified(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	pool.providers[0].onConcurrencyWait = func() { waiting <- struct{}{} }
 	done := make(chan error, 4)
 	for range 4 {
 		go func() {
@@ -64,12 +70,17 @@ func TestPoolConcurrencyLimitUnderParallelCallers(t *testing.T) {
 	close(start)
 	<-entered
 	<-entered
-	release <- struct{}{}
-	release <- struct{}{}
-	<-entered
-	<-entered
-	release <- struct{}{}
-	release <- struct{}{}
+	for range 2 {
+		select {
+		case <-waiting:
+		case <-entered:
+			t.Fatal("server admitted a caller beyond the concurrency limit")
+		}
+	}
+	if got := maximum.Load(); got != 2 {
+		t.Fatalf("maximum concurrency before release=%d", got)
+	}
+	releaseAll()
 	for range 4 {
 		if callErr := <-done; callErr != nil {
 			t.Fatal(callErr)

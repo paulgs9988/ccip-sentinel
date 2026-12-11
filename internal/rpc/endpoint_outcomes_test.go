@@ -301,3 +301,37 @@ func TestWholeBatchHTTP413ClassifiesAnchoredPrimaryOnly(t *testing.T) {
 		t.Fatalf("observations=%v", observed)
 	}
 }
+
+func TestCallByNumberWholeBatchFailureDoesNotObserveAnchor(t *testing.T) {
+	address, _ := core.ParseAddress(addressHex(1))
+	hash, _ := core.ParseHash(hashHex(2))
+	var mu sync.Mutex
+	observed := make(map[string][]core.ErrorKind)
+	server := testServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls := decodeRequests(t, r)
+		if len(calls) != 2 || calls[0].Method != "eth_call" || calls[1].Method != "eth_getBlockByNumber" {
+			t.Fatalf("calls=%+v", calls)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	e := endpointFor(t, server.URL, func(c *ProviderConfig) {
+		c.Observer = func(method string, _ time.Duration, err error) {
+			mu.Lock()
+			defer mu.Unlock()
+			observed[method] = append(observed[method], core.KindOf(err))
+		}
+	})
+	e.numberCallOnly.Store(true)
+	_, err := e.Call(t.Context(), address, nil, core.BlockRef{Number: 3, Hash: hash})
+	if core.KindOf(err) != core.KindTransient {
+		t.Fatalf("kind=%s err=%v", core.KindOf(err), err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got := observed["eth_call"]; len(got) != 1 || got[0] != core.KindTransient {
+		t.Fatalf("call observations=%v", got)
+	}
+	if got := observed["eth_getBlockByNumber"]; len(got) != 0 {
+		t.Fatalf("anchor observations=%v", got)
+	}
+}

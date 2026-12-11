@@ -483,16 +483,13 @@ func (p *provider) verifyAgain(ctx context.Context) error {
 	return p.ensureVerified(ctx)
 }
 
-func (p *Pool) retryDelay(attempt int, err error) time.Duration {
+func (p *Pool) retryDelay(attempt int, _ error) time.Duration {
 	upper := doubled(p.config.BaseBackoff, attempt, p.config.MaxBackoff)
 	var delay time.Duration
 	if upper > 0 {
 		p.randomMu.Lock()
 		delay = time.Duration(p.random.Int64N(int64(upper) + 1))
 		p.randomMu.Unlock()
-	}
-	if requested, ok := core.RetryAfter(err); ok {
-		delay = max(delay, min(requested, p.config.MaxRetryAfter))
 	}
 	return delay
 }
@@ -509,7 +506,7 @@ func (p *Pool) handleRequestSpecificFailure(provider *provider, req requestRequi
 	if core.KindOf(err) != core.KindUnsupported {
 		return
 	}
-	if req.tag != "" {
+	if (req.tag == core.TagSafe || req.tag == core.TagFinalized) && errors.Is(err, errBlockTagRefusal) {
 		provider.makeTagUnavailable(req.tag)
 		return
 	}
