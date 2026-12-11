@@ -1,0 +1,63 @@
+{
+  "description": "ExecutionStateChanged emitted by OffRamp 1.6.0 on ethereum-mainnet",
+  "network": {
+    "name": "ethereum-mainnet",
+    "chainId": "1",
+    "chainSelector": "5009297550715157269"
+  },
+  "contract": {
+    "address": "0x26d3681dfc9e4c8c79cfbf461adec8a21d5d73c5",
+    "typeAndVersion": "OffRamp 1.6.0"
+  },
+  "event": {
+    "name": "ExecutionStateChanged",
+    "signature": "ExecutionStateChanged(uint64,uint64,bytes32,bytes32,uint8,bytes,uint256)",
+    "topic0": "0x05665fe9ad095383d018353f4cbcba77e84db27dd215081bbf7cdf9ae6fbe48b",
+    "source": "chainlink-ccip@e9476e9948c5f84fd4e980484a520085bcc1b9d5:chains/evm/contracts/offRamp/OffRamp.sol:75"
+  },
+  "log": {
+    "address": "0x26d3681dfc9e4c8c79cfbf461adec8a21d5d73c5",
+    "topics": [
+      "0x05665fe9ad095383d018353f4cbcba77e84db27dd215081bbf7cdf9ae6fbe48b",
+      "0x00000000000000000000000000000000000000000000000001bab8fb6197c9e7",
+      "0x000000000000000000000000000000000000000000000000000000000000264c",
+      "0x6dc0ad7663b8ae7dd8b5664887e012baf4b0fbf858a8ec3a16c4a199a0f615a8"
+    ],
+    "data": "0x293022ce95ed752bfa89d0accee7a98250d1776e8624b0ecb87512f74f4277960000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000155a80000000000000000000000000000000000000000000000000000000000000000",
+    "blockNumber": "0x195edd3",
+    "blockHash": "0x2d131d9e5156bcfb00539213d97fa88aaa3b4f287cacf627be79b493623df3f6",
+    "transactionHash": "0x82bc8397e50f09c4936590acd80b1e3e64f10f3dafef99f831319c788569938a",
+    "transactionIndex": "0xea",
+    "logIndex": "0x2ab"
+  },
+  "block": {
+    "number": "26602963",
+    "hash": "0x2d131d9e5156bcfb00539213d97fa88aaa3b4f287cacf627be79b493623df3f6",
+    "timestamp": "1796943755"
+  },
+  "transaction": {
+    "hash": "0x82bc8397e50f09c4936590acd80b1e3e64f10f3dafef99f831319c788569938a",
+    "from": "0x802d353c5d8b1865f73f6669e48e7c4b752853eb",
+    "to": "0x26d3681dfc9e4c8c79cfbf461adec8a21d5d73c5",
+    "selector": "0xf58e03fc",
+    "index": "234"
+  },
+  "decoded": {
+    "sourceChainSelector": "124615329519749607",
+    "sequenceNumber": "9804",
+    "messageId": "0x6dc0ad7663b8ae7dd8b5664887e012baf4b0fbf858a8ec3a16c4a199a0f615a8",
+    "messageHash": "0x293022ce95ed752bfa89d0accee7a98250d1776e8624b0ecb87512f74f427796",
+    "state": "2",
+    "returnData": "0x",
+    "gasUsed": "87464"
+  },
+  "provenance": {
+    "rpcHost": "ethereum-rpc.publicnode.com",
+    "fetchedAt": "2026-12-11T03:44:47Z",
+    "tools": {
+      "cast": "cast Version: 1.5.1-stable",
+      "curl": "curl 7.84.0 (x86_64-apple-darwin22.0) libcurl/7.84.0 (SecureTransport) LibreSSL/3.3.6 zlib/1.2.11 nghttp2/1.47.0",
+      "jq": "jq-1.8.1"
+    }
+  }
+}

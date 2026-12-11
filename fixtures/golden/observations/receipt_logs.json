@@ -1,0 +1,103 @@
+{
+  "description": "Ordered transaction-receipt log summaries for the three CCIP 2.0 execution fixtures",
+  "fetchedAt": "2026-12-11T17:41:55Z",
+  "receipts": [
+    {
+      "fixture": "v2_0/execution_state_changed/arbitrum-1.json",
+      "network": {
+        "name": "ethereum-mainnet-arbitrum-1",
+        "chainId": "42161",
+        "chainSelector": "4949039107694359620"
+      },
+      "transactionHash": "0x701b2817557fbe85361efc1321bcc8ace2a1a2c2f765b8daf04cfa2537fe218e",
+      "blockNumber": "532159865",
+      "logCount": 4,
+      "logs": [
+        {
+          "logIndex": "0x0",
+          "address": "0x5355292a5c36c4094b93fb62aa1fefca6e28b75f",
+          "topic0": "0x50f6fbee3ceedce6b7fd7eaef18244487867e6718aec7208187efb6b7908c14c"
+        },
+        {
+          "logIndex": "0x1",
+          "address": "0xe1b0dc5a21b10f1634fbfbe9976fba2ee2e1c762",
+          "topic0": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+        },
+        {
+          "logIndex": "0x2",
+          "address": "0x5355292a5c36c4094b93fb62aa1fefca6e28b75f",
+          "topic0": "0xfc5e3a5bddc11d92c2dc20fae6f7d5eb989f056be35239f7de7e86150609abc0"
+        },
+        {
+          "logIndex": "0x3",
+          "address": "0xd4ad79ed3372460f1e63feb8fc41c3b757198c6e",
+          "topic0": "0x8c324ce1367b83031769f6a813e3bb4c117aba2185789d66b98b791405be6df2"
+        }
+      ],
+      "rpcHost": "arb1.arbitrum.io"
+    },
+    {
+      "fixture": "v2_0/execution_state_changed/ethereum-1.json",
+      "network": {
+        "name": "ethereum-mainnet",
+        "chainId": "1",
+        "chainSelector": "5009297550715157269"
+      },
+      "transactionHash": "0x7b8336259fb9e809d87228e908f27392483ce0abba6467626fe7703b597d01d3",
+      "blockNumber": "26604240",
+      "logCount": 3,
+      "logs": [
+        {
+          "logIndex": "0x723",
+          "address": "0x108a78487c9a2d5fd4435b64392d806392bc0b92",
+          "topic0": "0x60e035926b353b03c3937b8a5cced4be0d344b8a53eb8937a3307ed193b1f4de"
+        },
+        {
+          "logIndex": "0x724",
+          "address": "0x80226fc0ee2b096224eeac085bb9a8cba1146f7d",
+          "topic0": "0x9b877de93ea9895756e337442c657f95a34fc68e7eb988bdfa693d5be83016b6"
+        },
+        {
+          "logIndex": "0x725",
+          "address": "0x408428bca0e24a25ac8baac1b70f64af257717c3",
+          "topic0": "0x8c324ce1367b83031769f6a813e3bb4c117aba2185789d66b98b791405be6df2"
+        }
+      ],
+      "rpcHost": "eth.drpc.org"
+    },
+    {
+      "fixture": "v2_0/execution_state_changed/ethereum-2.json",
+      "network": {
+        "name": "ethereum-mainnet",
+        "chainId": "1",
+        "chainSelector": "5009297550715157269"
+      },
+      "transactionHash": "0xeda4e4d794c763d08a9f294f733721477bc20c9ed7aafc43e535c48d4555252a",
+      "blockNumber": "26604268",
+      "logCount": 4,
+      "logs": [
+        {
+          "logIndex": "0x2b1",
+          "address": "0xc785d05961b3c537cac11f1d496876a255f6d650",
+          "topic0": "0x1871cdf8010e63f2eb8384381a68dfa7416dc571a5517e66e88b2d2d0c0a690a"
+        },
+        {
+          "logIndex": "0x2b2",
+          "address": "0xda5e1988097297dcdc1f90d4dfe7909e847cbef6",
+          "topic0": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+        },
+        {
+          "logIndex": "0x2b3",
+          "address": "0xc785d05961b3c537cac11f1d496876a255f6d650",
+          "topic0": "0x2d87480f50083e2b2759522a8fdda59802650a8055e609a7772cf70c07748f52"
+        },
+        {
+          "logIndex": "0x2b4",
+          "address": "0x408428bca0e24a25ac8baac1b70f64af257717c3",
+          "topic0": "0x8c324ce1367b83031769f6a813e3bb4c117aba2185789d66b98b791405be6df2"
+        }
+      ],
+      "rpcHost": "eth.drpc.org"
+    }
+  ]
+}

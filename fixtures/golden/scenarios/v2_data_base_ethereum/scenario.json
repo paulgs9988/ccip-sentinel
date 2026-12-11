@@ -1,0 +1,18 @@
+{
+  "description": "Complete CCIP 2.0 Base to Ethereum data-only message",
+  "members": {
+    "send": "v2_0/ccip_message_sent/base-1.json",
+    "execution": "v2_0/execution_state_changed/ethereum-1.json"
+  },
+  "links": {
+    "messageId": "0x40fce675dfda004f69509cb3922e105f6cabb11cf4aeedaf8964fba91a22929e",
+    "messageNumber": "3371",
+    "sourceChainSelector": "15971525489660198786",
+    "destChainSelector": "5009297550715157269"
+  },
+  "checks": [
+    "send.decoded.messageId == execution.decoded.messageId",
+    "send.packedMessage.messageNumber == execution.decoded.messageNumber",
+    "send.packedMessage.sourceChainSelector == execution.decoded.sourceChainSelector"
+  ]
+}

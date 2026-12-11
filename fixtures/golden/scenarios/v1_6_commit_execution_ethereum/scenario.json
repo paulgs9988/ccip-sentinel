@@ -1,0 +1,18 @@
+{
+  "description": "CCIP 1.6 commit root and subsequent Ethereum execution for sequence 9803",
+  "members": {
+    "commit": "v1_6/commit_report_accepted/ethereum-2.json",
+    "execution": "v1_6/execution_state_changed/ethereum-1.json"
+  },
+  "links": {
+    "sourceChainSelector": "124615329519749607",
+    "sequenceNumber": "9803",
+    "merkleRoot": "0x883324f69d8cb87dcf36706be08f9f9bd0345f886cb0bc87da0fa8ed24ede77d"
+  },
+  "checks": [
+    "commit root sourceChainSelector == execution sourceChainSelector",
+    "commit root minSeqNr <= execution sequenceNumber <= commit root maxSeqNr",
+    "commit and execution emitters match and commit block <= execution block",
+    "when minSeqNr == maxSeqNr, commit merkleRoot == execution messageHash"
+  ]
+}

@@ -1,0 +1,68 @@
+{
+  "description": "CommitReportAccepted emitted by OffRamp 1.6.0 on ethereum-testnet-sepolia",
+  "network": {
+    "name": "ethereum-testnet-sepolia",
+    "chainId": "11155111",
+    "chainSelector": "16015286601757825753"
+  },
+  "contract": {
+    "address": "0x0820f975ce90ee5c508657f0c58b71d1fcc85ce0",
+    "typeAndVersion": "OffRamp 1.6.0"
+  },
+  "event": {
+    "name": "CommitReportAccepted",
+    "signature": "CommitReportAccepted((uint64,bytes,uint64,uint64,bytes32)[],(uint64,bytes,uint64,uint64,bytes32)[],((address,uint224)[],(uint64,uint224)[]))",
+    "topic0": "0xb967c9b9e1b7af9a61ca71ff00e9f5b89ec6f2e268de8dacf12f0de8e51f3e47",
+    "source": "chainlink-ccip@e9476e9948c5f84fd4e980484a520085bcc1b9d5:chains/evm/contracts/offRamp/OffRamp.sol:88"
+  },
+  "log": {
+    "address": "0x0820f975ce90ee5c508657f0c58b71d1fcc85ce0",
+    "topics": [
+      "0xb967c9b9e1b7af9a61ca71ff00e9f5b89ec6f2e268de8dacf12f0de8e51f3e47"
+    ],
+    "data": "0x0000000000000000000000000000000000000000000000000000000000000060000000000000000000000000000000000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000e00000000000000000000000000000000000000000000000000000000000000002000000000000000000000000097d90c9d3e0b50ca60e1ae45f6a81010f9fb53400000000000000000000000000000000000000000000004ed5b8f9fcf66f4800000000000000000000000000779877a7b0d9e8603169ddbd7836e478b46247890000000000000000000000000000000000000000000000006316602bb04a00000000000000000000000000000000000000000000000000000000000000000000",
+    "blockNumber": "0xbbe240",
+    "blockHash": "0x0814e6429f2dec8feda4884aef74d5024bb68e553579a3b71cc38bcdfe6992c6",
+    "transactionHash": "0x7721feceade38288382b002653dd0d5d9fb3ecb8f20331ff71b4c8431ce88e01",
+    "transactionIndex": "0x4a",
+    "logIndex": "0x115"
+  },
+  "block": {
+    "number": "12313152",
+    "hash": "0x0814e6429f2dec8feda4884aef74d5024bb68e553579a3b71cc38bcdfe6992c6",
+    "timestamp": "1796959872"
+  },
+  "transaction": {
+    "hash": "0x7721feceade38288382b002653dd0d5d9fb3ecb8f20331ff71b4c8431ce88e01",
+    "from": "0xc03bfdf1c576bc3720dcd45b6b4ef6a0aef4dfe6",
+    "to": "0x0820f975ce90ee5c508657f0c58b71d1fcc85ce0",
+    "selector": "0xde5e0b9a",
+    "index": "74"
+  },
+  "decoded": {
+    "blessedMerkleRoots": [],
+    "unblessedMerkleRoots": [],
+    "priceUpdates": {
+      "tokenPriceUpdates": [
+        {
+          "sourceToken": "0x097d90c9d3e0b50ca60e1ae45f6a81010f9fb534",
+          "usdPerToken": "1454246371540000000000"
+        },
+        {
+          "sourceToken": "0x779877a7b0d9e8603169ddbd7836e478b4624789",
+          "usdPerToken": "7140000000000000000"
+        }
+      ],
+      "gasPriceUpdates": []
+    }
+  },
+  "provenance": {
+    "rpcHost": "ethereum-sepolia-rpc.publicnode.com",
+    "fetchedAt": "2026-12-11T03:44:43Z",
+    "tools": {
+      "cast": "cast Version: 1.5.1-stable",
+      "curl": "curl 7.84.0 (x86_64-apple-darwin22.0) libcurl/7.84.0 (SecureTransport) LibreSSL/3.3.6 zlib/1.2.11 nghttp2/1.47.0",
+      "jq": "jq-1.8.1"
+    }
+  }
+}

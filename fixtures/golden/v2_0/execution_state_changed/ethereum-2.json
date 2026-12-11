@@ -1,0 +1,61 @@
+{
+  "description": "ExecutionStateChanged emitted by OffRamp 2.0.0 on ethereum-mainnet",
+  "network": {
+    "name": "ethereum-mainnet",
+    "chainId": "1",
+    "chainSelector": "5009297550715157269"
+  },
+  "contract": {
+    "address": "0x408428bca0e24a25ac8baac1b70f64af257717c3",
+    "typeAndVersion": "OffRamp 2.0.0"
+  },
+  "event": {
+    "name": "ExecutionStateChanged",
+    "signature": "ExecutionStateChanged(uint64,uint64,bytes32,uint8,bytes)",
+    "topic0": "0x8c324ce1367b83031769f6a813e3bb4c117aba2185789d66b98b791405be6df2",
+    "source": "chainlink-ccip@c2c125c27f056db2e98d21501922b6eff5750f36:chains/evm/contracts/offRamp/OffRamp.sol:58"
+  },
+  "log": {
+    "address": "0x408428bca0e24a25ac8baac1b70f64af257717c3",
+    "topics": [
+      "0x8c324ce1367b83031769f6a813e3bb4c117aba2185789d66b98b791405be6df2",
+      "0x0000000000000000000000000000000000000000000000009d70576d8e253bcf",
+      "0x0000000000000000000000000000000000000000000000000000000000001754",
+      "0x5335f390f86840052e9837781b4171679a56f5800a0f76af49d687276c70f0cb"
+    ],
+    "data": "0x000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000000",
+    "blockNumber": "0x195f2ec",
+    "blockHash": "0x4fa375b99c0cf8d3555e5ec39a3e63e53020f7c871a9d1168af97184c075b1ed",
+    "transactionHash": "0xeda4e4d794c763d08a9f294f733721477bc20c9ed7aafc43e535c48d4555252a",
+    "transactionIndex": "0x84",
+    "logIndex": "0x2b4"
+  },
+  "block": {
+    "number": "26604268",
+    "hash": "0x4fa375b99c0cf8d3555e5ec39a3e63e53020f7c871a9d1168af97184c075b1ed",
+    "timestamp": "1796959559"
+  },
+  "transaction": {
+    "hash": "0xeda4e4d794c763d08a9f294f733721477bc20c9ed7aafc43e535c48d4555252a",
+    "from": "0x5535e8f6764e0f8c3a3bd0e6870115a1fd65c913",
+    "to": "0x408428bca0e24a25ac8baac1b70f64af257717c3",
+    "selector": "0x3b81ab9b",
+    "index": "132"
+  },
+  "decoded": {
+    "sourceChainSelector": "11344663589394136015",
+    "messageNumber": "5972",
+    "messageId": "0x5335f390f86840052e9837781b4171679a56f5800a0f76af49d687276c70f0cb",
+    "state": "2",
+    "returnData": "0x"
+  },
+  "provenance": {
+    "rpcHost": "ethereum-rpc.publicnode.com",
+    "fetchedAt": "2026-12-11T03:44:38Z",
+    "tools": {
+      "cast": "cast Version: 1.5.1-stable",
+      "curl": "curl 7.84.0 (x86_64-apple-darwin22.0) libcurl/7.84.0 (SecureTransport) LibreSSL/3.3.6 zlib/1.2.11 nghttp2/1.47.0",
+      "jq": "jq-1.8.1"
+    }
+  }
+}

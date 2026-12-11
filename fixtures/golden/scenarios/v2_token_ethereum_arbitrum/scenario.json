@@ -1,0 +1,18 @@
+{
+  "description": "Complete CCIP 2.0 Ethereum to Arbitrum token-transfer message",
+  "members": {
+    "send": "v2_0/ccip_message_sent/ethereum-1.json",
+    "execution": "v2_0/execution_state_changed/arbitrum-1.json"
+  },
+  "links": {
+    "messageId": "0x4b0673f53745f165b437973a98591e76f32b5e62cb8e8afb4055ebad156e09d1",
+    "messageNumber": "2188",
+    "sourceChainSelector": "5009297550715157269",
+    "destChainSelector": "4949039107694359620"
+  },
+  "checks": [
+    "send.decoded.messageId == execution.decoded.messageId",
+    "send.packedMessage.messageNumber == execution.decoded.messageNumber",
+    "send.packedMessage.sourceChainSelector == execution.decoded.sourceChainSelector"
+  ]
+}

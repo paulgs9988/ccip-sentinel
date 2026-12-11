@@ -1,0 +1,61 @@
+{
+  "description": "ExecutionStateChanged emitted by OffRamp 2.0.0 on ethereum-mainnet-arbitrum-1",
+  "network": {
+    "name": "ethereum-mainnet-arbitrum-1",
+    "chainId": "42161",
+    "chainSelector": "4949039107694359620"
+  },
+  "contract": {
+    "address": "0xd4ad79ed3372460f1e63feb8fc41c3b757198c6e",
+    "typeAndVersion": "OffRamp 2.0.0"
+  },
+  "event": {
+    "name": "ExecutionStateChanged",
+    "signature": "ExecutionStateChanged(uint64,uint64,bytes32,uint8,bytes)",
+    "topic0": "0x8c324ce1367b83031769f6a813e3bb4c117aba2185789d66b98b791405be6df2",
+    "source": "chainlink-ccip@c2c125c27f056db2e98d21501922b6eff5750f36:chains/evm/contracts/offRamp/OffRamp.sol:58"
+  },
+  "log": {
+    "address": "0xd4ad79ed3372460f1e63feb8fc41c3b757198c6e",
+    "topics": [
+      "0x8c324ce1367b83031769f6a813e3bb4c117aba2185789d66b98b791405be6df2",
+      "0x00000000000000000000000000000000000000000000000045849994fc9c7b15",
+      "0x000000000000000000000000000000000000000000000000000000000000088c",
+      "0x4b0673f53745f165b437973a98591e76f32b5e62cb8e8afb4055ebad156e09d1"
+    ],
+    "data": "0x000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000000",
+    "blockNumber": "0x1fb81d79",
+    "blockHash": "0xa2f5a8353b5e15c652923d45b3a35feb066070c4e21b0e7f1b0ebf2354bc283f",
+    "transactionHash": "0x701b2817557fbe85361efc1321bcc8ace2a1a2c2f765b8daf04cfa2537fe218e",
+    "transactionIndex": "0x1",
+    "logIndex": "0x3"
+  },
+  "block": {
+    "number": "532159865",
+    "hash": "0xa2f5a8353b5e15c652923d45b3a35feb066070c4e21b0e7f1b0ebf2354bc283f",
+    "timestamp": "1796937050"
+  },
+  "transaction": {
+    "hash": "0x701b2817557fbe85361efc1321bcc8ace2a1a2c2f765b8daf04cfa2537fe218e",
+    "from": "0x722f9f9aaaba50a9048bb6f342b838a6d01261ab",
+    "to": "0xd4ad79ed3372460f1e63feb8fc41c3b757198c6e",
+    "selector": "0x3b81ab9b",
+    "index": "1"
+  },
+  "decoded": {
+    "sourceChainSelector": "5009297550715157269",
+    "messageNumber": "2188",
+    "messageId": "0x4b0673f53745f165b437973a98591e76f32b5e62cb8e8afb4055ebad156e09d1",
+    "state": "2",
+    "returnData": "0x"
+  },
+  "provenance": {
+    "rpcHost": "arb1.arbitrum.io",
+    "fetchedAt": "2026-12-11T03:44:36Z",
+    "tools": {
+      "cast": "cast Version: 1.5.1-stable",
+      "curl": "curl 7.84.0 (x86_64-apple-darwin22.0) libcurl/7.84.0 (SecureTransport) LibreSSL/3.3.6 zlib/1.2.11 nghttp2/1.47.0",
+      "jq": "jq-1.8.1"
+    }
+  }
+}

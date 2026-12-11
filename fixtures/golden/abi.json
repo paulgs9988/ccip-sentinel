@@ -1,0 +1,154 @@
+{
+  "sourceRepository": "smartcontractkit/chainlink-ccip",
+  "events": [
+    {
+      "family": "v2_0",
+      "contract": "OnRamp",
+      "expectedTypeAndVersion": "OnRamp 2.0.0",
+      "name": "CCIPMessageSent",
+      "version": "2.0.0",
+      "signature": "CCIPMessageSent(uint64,address,bytes32,address,uint256,bytes,(address,uint32,uint32,uint256,bytes)[],bytes[])",
+      "topic0": "0x371bc2ff0a006f4ef863b1d27a065d4e9f938b6d883eb154572b4aea593b32cc",
+      "inputs": [
+        {"name":"destChainSelector","type":"uint64","indexed":true},
+        {"name":"sender","type":"address","indexed":true},
+        {"name":"messageId","type":"bytes32","indexed":true},
+        {"name":"feeToken","type":"address","indexed":false},
+        {"name":"tokenAmountBeforeTokenPoolFees","type":"uint256","indexed":false},
+        {"name":"encodedMessage","type":"bytes","indexed":false},
+        {"name":"receipts","type":"tuple[]","indexed":false,"components":[
+          {"name":"issuer","type":"address"},{"name":"destGasLimit","type":"uint32"},
+          {"name":"destBytesOverhead","type":"uint32"},{"name":"feeTokenAmount","type":"uint256"},
+          {"name":"extraArgs","type":"bytes"}]},
+        {"name":"verifierBlobs","type":"bytes[]","indexed":false}
+      ],
+      "source": "chainlink-ccip@c2c125c27f056db2e98d21501922b6eff5750f36:chains/evm/contracts/onRamp/OnRamp.sol:59",
+      "license": "BUSL-1.1"
+    },
+    {
+      "family": "v2_0",
+      "contract": "OffRamp",
+      "expectedTypeAndVersion": "OffRamp 2.0.0",
+      "name": "ExecutionStateChanged",
+      "version": "2.0.0",
+      "signature": "ExecutionStateChanged(uint64,uint64,bytes32,uint8,bytes)",
+      "topic0": "0x8c324ce1367b83031769f6a813e3bb4c117aba2185789d66b98b791405be6df2",
+      "inputs": [
+        {"name":"sourceChainSelector","type":"uint64","indexed":true},
+        {"name":"messageNumber","type":"uint64","indexed":true},
+        {"name":"messageId","type":"bytes32","indexed":true},
+        {"name":"state","type":"uint8","indexed":false},
+        {"name":"returnData","type":"bytes","indexed":false}
+      ],
+      "source": "chainlink-ccip@c2c125c27f056db2e98d21501922b6eff5750f36:chains/evm/contracts/offRamp/OffRamp.sol:58",
+      "license": "BUSL-1.1"
+    },
+    {
+      "family": "v2_0",
+      "contract": "OnRamp",
+      "expectedTypeAndVersion": "OnRamp 2.0.0",
+      "name": "DestChainConfigSet",
+      "version": "2.0.0",
+      "signature": "DestChainConfigSet(uint64,uint64,(uint64,address,uint8,bool,uint16,uint16,uint32,address[],address[],address,bytes))",
+      "topic0": "0x99415f1fd5d7f97dec3730fd98d0161792f21251c2e963782304b609b288cb26",
+      "inputs": [
+        {"name":"destChainSelector","type":"uint64","indexed":true},
+        {"name":"messageNumber","type":"uint64","indexed":false},
+        {"name":"config","type":"tuple","indexed":false,"components":[
+          {"name":"destChainSelector","type":"uint64"},{"name":"router","type":"address"},
+          {"name":"addressBytesLength","type":"uint8"},{"name":"tokenReceiverAllowed","type":"bool"},
+          {"name":"messageNetworkFeeUSDCents","type":"uint16"},{"name":"tokenNetworkFeeUSDCents","type":"uint16"},
+          {"name":"baseExecutionGasCost","type":"uint32"},{"name":"defaultCCVs","type":"address[]"},
+          {"name":"laneMandatedCCVs","type":"address[]"},{"name":"defaultExecutor","type":"address"},
+          {"name":"offRamp","type":"bytes"}]}
+      ],
+      "source": "chainlink-ccip@c2c125c27f056db2e98d21501922b6eff5750f36:chains/evm/contracts/onRamp/OnRamp.sol:58",
+      "license": "BUSL-1.1"
+    },
+    {
+      "family": "v1_6",
+      "contract": "OnRamp",
+      "expectedTypeAndVersion": "OnRamp 1.6.0",
+      "name": "CCIPMessageSent",
+      "version": "1.6.0",
+      "signature": "CCIPMessageSent(uint64,uint64,((bytes32,uint64,uint64,uint64,uint64),address,bytes,bytes,bytes,address,uint256,uint256,(address,bytes,bytes,uint256,bytes)[]))",
+      "topic0": "0x192442a2b2adb6a7948f097023cb6b57d29d3a7a5dd33e6666d33c39cc456f32",
+      "inputs": [
+        {"name":"destChainSelector","type":"uint64","indexed":true},
+        {"name":"sequenceNumber","type":"uint64","indexed":true},
+        {"name":"message","type":"tuple","indexed":false,"components":[
+          {"name":"header","type":"tuple","components":[
+            {"name":"messageId","type":"bytes32"},{"name":"sourceChainSelector","type":"uint64"},
+            {"name":"destChainSelector","type":"uint64"},{"name":"sequenceNumber","type":"uint64"},
+            {"name":"nonce","type":"uint64"}]},
+          {"name":"sender","type":"address"},{"name":"data","type":"bytes"},{"name":"receiver","type":"bytes"},
+          {"name":"extraArgs","type":"bytes"},{"name":"feeToken","type":"address"},
+          {"name":"feeTokenAmount","type":"uint256"},{"name":"feeValueJuels","type":"uint256"},
+          {"name":"tokenAmounts","type":"tuple[]","components":[
+            {"name":"sourcePoolAddress","type":"address"},{"name":"destTokenAddress","type":"bytes"},
+            {"name":"extraData","type":"bytes"},{"name":"amount","type":"uint256"},
+            {"name":"destExecData","type":"bytes"}]}]}
+      ],
+      "source": "chainlink-ccip@e9476e9948c5f84fd4e980484a520085bcc1b9d5:chains/evm/contracts/onRamp/OnRamp.sol:54",
+      "license": "BUSL-1.1"
+    },
+    {
+      "family": "v1_6",
+      "contract": "OffRamp",
+      "expectedTypeAndVersion": "OffRamp 1.6.0",
+      "name": "CommitReportAccepted",
+      "version": "1.6.0",
+      "signature": "CommitReportAccepted((uint64,bytes,uint64,uint64,bytes32)[],(uint64,bytes,uint64,uint64,bytes32)[],((address,uint224)[],(uint64,uint224)[]))",
+      "topic0": "0xb967c9b9e1b7af9a61ca71ff00e9f5b89ec6f2e268de8dacf12f0de8e51f3e47",
+      "inputs": [
+        {"name":"blessedMerkleRoots","type":"tuple[]","indexed":false,"components":[
+          {"name":"sourceChainSelector","type":"uint64"},{"name":"onRampAddress","type":"bytes"},
+          {"name":"minSeqNr","type":"uint64"},{"name":"maxSeqNr","type":"uint64"},{"name":"merkleRoot","type":"bytes32"}]},
+        {"name":"unblessedMerkleRoots","type":"tuple[]","indexed":false,"components":[
+          {"name":"sourceChainSelector","type":"uint64"},{"name":"onRampAddress","type":"bytes"},
+          {"name":"minSeqNr","type":"uint64"},{"name":"maxSeqNr","type":"uint64"},{"name":"merkleRoot","type":"bytes32"}]},
+        {"name":"priceUpdates","type":"tuple","indexed":false,"components":[
+          {"name":"tokenPriceUpdates","type":"tuple[]","components":[
+            {"name":"sourceToken","type":"address"},{"name":"usdPerToken","type":"uint224"}]},
+          {"name":"gasPriceUpdates","type":"tuple[]","components":[
+            {"name":"destChainSelector","type":"uint64"},{"name":"usdPerUnitGas","type":"uint224"}]}]}
+      ],
+      "source": "chainlink-ccip@e9476e9948c5f84fd4e980484a520085bcc1b9d5:chains/evm/contracts/offRamp/OffRamp.sol:88",
+      "license": "BUSL-1.1"
+    },
+    {
+      "family": "v1_6",
+      "contract": "OffRamp",
+      "expectedTypeAndVersion": "OffRamp 1.6.0",
+      "name": "ExecutionStateChanged",
+      "version": "1.6.0",
+      "signature": "ExecutionStateChanged(uint64,uint64,bytes32,bytes32,uint8,bytes,uint256)",
+      "topic0": "0x05665fe9ad095383d018353f4cbcba77e84db27dd215081bbf7cdf9ae6fbe48b",
+      "inputs": [
+        {"name":"sourceChainSelector","type":"uint64","indexed":true},
+        {"name":"sequenceNumber","type":"uint64","indexed":true},
+        {"name":"messageId","type":"bytes32","indexed":true},
+        {"name":"messageHash","type":"bytes32","indexed":false},
+        {"name":"state","type":"uint8","indexed":false},
+        {"name":"returnData","type":"bytes","indexed":false},
+        {"name":"gasUsed","type":"uint256","indexed":false}
+      ],
+      "source": "chainlink-ccip@e9476e9948c5f84fd4e980484a520085bcc1b9d5:chains/evm/contracts/offRamp/OffRamp.sol:75",
+      "license": "BUSL-1.1"
+    }
+  ],
+  "wireFormats": [
+    {
+      "name": "MessageV1",
+      "layout": "u8 version | u64 source selector | u64 destination selector | u64 message number | u32 execution gas | u32 receive gas | bytes4 finality | bytes32 CCV/executor hash | u8+onRamp | u8+offRamp | u8+sender | u8+receiver | u16+destBlob | u16+tokenTransfer | u16+data",
+      "source": "chainlink-ccip@c2c125c27f056db2e98d21501922b6eff5750f36:chains/evm/contracts/libraries/MessageV1Codec.sol:370",
+      "license": "MIT"
+    },
+    {
+      "name": "TokenTransferV1",
+      "layout": "u8 version | u256 amount | u8+sourcePool | u8+sourceToken | u8+destToken | u8+tokenReceiver | u16+extraData",
+      "source": "chainlink-ccip@c2c125c27f056db2e98d21501922b6eff5750f36:chains/evm/contracts/libraries/MessageV1Codec.sol:239",
+      "license": "MIT"
+    }
+  ]
+}
