@@ -10,7 +10,7 @@ export interface AppConfig {
 function resolveBaseUrl(raw: string | undefined): string {
   const trimmed = (raw ?? "").trim().replace(/\/+$/, "");
   if (trimmed) return trimmed;
-  return typeof window === "undefined" ? "http://localhost" : window.location.origin;
+  return typeof window === "undefined" ? "" : window.location.origin;
 }
 
 export function readConfig(env: Record<string, string | boolean | undefined> = import.meta.env): AppConfig {
