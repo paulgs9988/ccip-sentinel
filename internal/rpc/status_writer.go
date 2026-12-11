@@ -3,7 +3,9 @@ package rpc
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -13,11 +15,12 @@ import (
 
 // StatusWriter periodically stores the latest provider health snapshots.
 type StatusWriter struct {
-	db       *pgxpool.Pool
-	reporter core.ProviderReporter
-	clock    core.Clock
-	interval time.Duration
-	name     string
+	db           *pgxpool.Pool
+	reporter     core.ProviderReporter
+	clock        core.Clock
+	interval     time.Duration
+	name         string
+	failedWrites atomic.Uint64
 }
 
 // NewStatusWriter constructs a provider-status snapshot writer.
@@ -47,7 +50,11 @@ func NewStatusWriter(
 func (w *StatusWriter) Run(ctx context.Context) error {
 	for {
 		if err := w.Write(ctx); err != nil {
-			return err
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			w.failedWrites.Add(1)
+			slog.Error("write RPC provider status", "error", err)
 		}
 		if err := w.clock.Sleep(ctx, w.interval); err != nil {
 			return err
@@ -55,9 +62,13 @@ func (w *StatusWriter) Run(ctx context.Context) error {
 	}
 }
 
+// FailedWrites returns the number of periodic snapshots that failed.
+func (w *StatusWriter) FailedWrites() uint64 { return w.failedWrites.Load() }
+
 // Write atomically upserts one row per provider.
 func (w *StatusWriter) Write(ctx context.Context) error {
 	statuses := w.reporter.ProviderStatuses()
+	providersByChain := make(map[core.ChainID][]string)
 	now := w.clock.Now()
 	tx, err := w.db.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -65,6 +76,7 @@ func (w *StatusWriter) Write(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 	for _, status := range statuses {
+		providersByChain[status.ChainID] = append(providersByChain[status.ChainID], status.Name)
 		var headNumber, headLag any
 		if status.HeadKnown {
 			headNumber, headLag = status.HeadNumber, status.HeadLagBlocks
@@ -116,6 +128,12 @@ ON CONFLICT (chain_id, name) DO UPDATE SET
 			lastErrorMessage, lastErrorAt, int64(status.Window/time.Second), w.name, now)
 		if err != nil {
 			return fmt.Errorf("write provider status %q: %w", status.Name, err)
+		}
+	}
+	for chainID, providers := range providersByChain {
+		if _, err = tx.Exec(ctx, `DELETE FROM provider_status WHERE chain_id = $1 AND NOT (name = ANY($2::text[]))`,
+			chainID, providers); err != nil {
+			return fmt.Errorf("delete stale provider status: %w", err)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {

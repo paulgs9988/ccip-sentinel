@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 )
@@ -27,6 +28,11 @@ func (p *Pool) Run(ctx context.Context) error {
 
 func (p *Pool) probeDue(ctx context.Context) {
 	now := p.clock.Now()
+	type probeTask struct {
+		provider *provider
+		halfOpen bool
+	}
+	tasks := make([]probeTask, 0, len(p.providers))
 	for _, provider := range p.providers {
 		if ctx.Err() != nil {
 			return
@@ -49,8 +55,17 @@ func (p *Pool) probeDue(ctx context.Context) {
 		} else if circuit != core.CircuitClosed {
 			continue
 		}
-		p.probeProvider(ctx, provider, halfOpen)
+		tasks = append(tasks, probeTask{provider: provider, halfOpen: halfOpen})
 	}
+	var group sync.WaitGroup
+	group.Add(len(tasks))
+	for _, task := range tasks {
+		go func() {
+			defer group.Done()
+			p.probeProvider(ctx, task.provider, task.halfOpen)
+		}()
+	}
+	group.Wait()
 }
 
 func (p *Pool) probeProvider(ctx context.Context, provider *provider, halfOpen bool) {

@@ -87,7 +87,8 @@ func NewPool(
 		p := &provider{pool: pool, name: cfg.Name, host: cfg.Host(), index: i, tokens: float64(cfg.Burst),
 			lastRefill: clock.Now(), rate: cfg.RatePerSecond, burst: float64(cfg.Burst),
 			concurrency: make(chan struct{}, cfg.MaxConcurrency), circuit: core.CircuitClosed,
-			methods: make(map[string]*methodHealth)}
+			methods: make(map[string]*methodHealth), tags: make(map[core.BlockTag]*methodHealth),
+			batchConfiguredOff: cfg.MaxBatch == 1}
 		for range cfg.MaxConcurrency {
 			p.concurrency <- struct{}{}
 		}
@@ -148,7 +149,8 @@ func applyPoolDefaults(provider ProviderConfig, pool PoolConfig) ProviderConfig 
 func (p *Pool) ChainID() core.ChainID { return p.chain }
 
 func (p *Pool) HeaderByNumber(ctx context.Context, number uint64) (core.Header, error) {
-	value, err := executePool(ctx, p, requestRequirement{method: "eth_getBlockByNumber"}, nil,
+	value, err := executePool(ctx, p, requestRequirement{method: "eth_getBlockByNumber", hasBlock: true,
+		blockLow: number, blockHigh: number}, nil,
 		func(ctx context.Context, endpoint *Endpoint) (core.Header, error) {
 			return endpoint.HeaderByNumber(ctx, number)
 		})
@@ -156,15 +158,15 @@ func (p *Pool) HeaderByNumber(ctx context.Context, number uint64) (core.Header, 
 }
 
 func (p *Pool) HeaderByTag(ctx context.Context, tag core.BlockTag) (core.Header, error) {
-	return executePool(ctx, p, requestRequirement{method: "eth_getBlockByNumber", recordHead: tag == core.TagLatest,
-		recordFinalized: tag == core.TagFinalized}, nil,
+	return executePool(ctx, p, requestRequirement{method: "eth_getBlockByNumber", tag: tag, recordHead: tag == core.TagLatest}, nil,
 		func(ctx context.Context, endpoint *Endpoint) (core.Header, error) {
 			return endpoint.HeaderByTag(ctx, tag)
 		})
 }
 
 func (p *Pool) HeadersByNumbers(ctx context.Context, numbers []uint64) ([]core.Header, error) {
-	return executePool(ctx, p, requestRequirement{method: "eth_getBlockByNumber"}, nil,
+	req := blocksRequirement("eth_getBlockByNumber", numbers)
+	return executePool(ctx, p, req, nil,
 		func(ctx context.Context, endpoint *Endpoint) ([]core.Header, error) {
 			return endpoint.HeadersByNumbers(ctx, numbers)
 		})
@@ -176,7 +178,8 @@ type logsResult struct {
 }
 
 func (p *Pool) Logs(ctx context.Context, filter core.LogFilter, from, to uint64) ([]core.Log, core.Header, error) {
-	req := requestRequirement{method: "eth_getLogs", from: from, to: to, hasRange: true}
+	req := requestRequirement{method: "eth_getLogs", from: from, to: to, hasRange: true,
+		blockLow: from, blockHigh: to, hasBlock: true}
 	result, err := executePool(ctx, p, req, nil, func(ctx context.Context, endpoint *Endpoint) (logsResult, error) {
 		logs, anchor, callErr := endpoint.Logs(ctx, filter, from, to)
 		return logsResult{logs: logs, anchor: anchor}, callErr
@@ -192,7 +195,8 @@ func (p *Pool) TransactionByHash(ctx context.Context, hash core.Hash) (core.Tran
 }
 
 func (p *Pool) Call(ctx context.Context, to core.Address, data []byte, at core.BlockRef) ([]byte, error) {
-	return executePool(ctx, p, requestRequirement{method: "eth_call"}, nil,
+	return executePool(ctx, p, requestRequirement{method: "eth_call", hasBlock: true,
+		blockLow: at.Number, blockHigh: at.Number}, nil,
 		func(ctx context.Context, endpoint *Endpoint) ([]byte, error) { return endpoint.Call(ctx, to, data, at) })
 }
 
@@ -207,29 +211,30 @@ var _ core.ChainClient = (*pinnedClient)(nil)
 func (c *pinnedClient) ChainID() core.ChainID { return c.pool.chain }
 
 func (c *pinnedClient) HeaderByNumber(ctx context.Context, number uint64) (core.Header, error) {
-	return executePool(ctx, c.pool, requestRequirement{method: "eth_getBlockByNumber"}, c.provider,
+	return executePool(ctx, c.pool, requestRequirement{method: "eth_getBlockByNumber", hasBlock: true,
+		blockLow: number, blockHigh: number}, c.provider,
 		func(ctx context.Context, endpoint *Endpoint) (core.Header, error) {
 			return endpoint.HeaderByNumber(ctx, number)
 		})
 }
 
 func (c *pinnedClient) HeaderByTag(ctx context.Context, tag core.BlockTag) (core.Header, error) {
-	return executePool(ctx, c.pool, requestRequirement{method: "eth_getBlockByNumber", recordHead: tag == core.TagLatest,
-		recordFinalized: tag == core.TagFinalized}, c.provider,
+	return executePool(ctx, c.pool, requestRequirement{method: "eth_getBlockByNumber", tag: tag, recordHead: tag == core.TagLatest}, c.provider,
 		func(ctx context.Context, endpoint *Endpoint) (core.Header, error) {
 			return endpoint.HeaderByTag(ctx, tag)
 		})
 }
 
 func (c *pinnedClient) HeadersByNumbers(ctx context.Context, numbers []uint64) ([]core.Header, error) {
-	return executePool(ctx, c.pool, requestRequirement{method: "eth_getBlockByNumber"}, c.provider,
+	return executePool(ctx, c.pool, blocksRequirement("eth_getBlockByNumber", numbers), c.provider,
 		func(ctx context.Context, endpoint *Endpoint) ([]core.Header, error) {
 			return endpoint.HeadersByNumbers(ctx, numbers)
 		})
 }
 
 func (c *pinnedClient) Logs(ctx context.Context, filter core.LogFilter, from, to uint64) ([]core.Log, core.Header, error) {
-	result, err := executePool(ctx, c.pool, requestRequirement{method: "eth_getLogs", from: from, to: to, hasRange: true},
+	result, err := executePool(ctx, c.pool, requestRequirement{method: "eth_getLogs", from: from, to: to, hasRange: true,
+		blockLow: from, blockHigh: to, hasBlock: true},
 		c.provider, func(ctx context.Context, endpoint *Endpoint) (logsResult, error) {
 			logs, anchor, callErr := endpoint.Logs(ctx, filter, from, to)
 			return logsResult{logs: logs, anchor: anchor}, callErr
@@ -245,8 +250,22 @@ func (c *pinnedClient) TransactionByHash(ctx context.Context, hash core.Hash) (c
 }
 
 func (c *pinnedClient) Call(ctx context.Context, to core.Address, data []byte, at core.BlockRef) ([]byte, error) {
-	return executePool(ctx, c.pool, requestRequirement{method: "eth_call"}, c.provider,
+	return executePool(ctx, c.pool, requestRequirement{method: "eth_call", hasBlock: true,
+		blockLow: at.Number, blockHigh: at.Number}, c.provider,
 		func(ctx context.Context, endpoint *Endpoint) ([]byte, error) { return endpoint.Call(ctx, to, data, at) })
+}
+
+func blocksRequirement(method string, numbers []uint64) requestRequirement {
+	req := requestRequirement{method: method}
+	for i, number := range numbers {
+		if i == 0 {
+			req.blockLow, req.blockHigh, req.hasBlock = number, number, true
+			continue
+		}
+		req.blockLow = min(req.blockLow, number)
+		req.blockHigh = max(req.blockHigh, number)
+	}
+	return req
 }
 
 func executePool[T any](
@@ -258,29 +277,60 @@ func executePool[T any](
 ) (T, error) {
 	var zero T
 	used := make(map[*provider]struct{}, len(pool.providers))
+	excluded := make(map[*provider]struct{}, len(pool.providers))
 	var lastErr error
+	invocations := 0
 	for attempt := 0; attempt < pool.config.MaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return zero, pool.canceled(req.method, err, pinned)
 		}
 		selected := pinned
+		if selected != nil {
+			if wait, paused := selected.pauseRemaining(req, pool.clock.Now()); paused {
+				lastErr = &core.Error{Kind: core.KindRateLimited, Op: req.method, ChainID: pool.chain, Provider: selected.name,
+					RetryAfter: wait, Err: errors.New("provider is rate limited")}
+				if attempt+1 >= pool.config.MaxAttempts {
+					return zero, lastErr
+				}
+				if sleepErr := pool.clock.Sleep(ctx, wait); sleepErr != nil {
+					return zero, pool.canceled(req.method, sleepErr, selected)
+				}
+				continue
+			}
+		}
 		if selected == nil {
 			selected = pool.selectProvider(req, used)
 			if selected == nil && len(used) > 0 {
-				if core.KindOf(lastErr) == core.KindUnsupported {
-					return zero, lastErr
+				for provider := range used {
+					if _, permanent := excluded[provider]; !permanent {
+						delete(used, provider)
+					}
 				}
-				clear(used)
 				selected = pool.selectProvider(req, used)
 			}
 		}
 		if selected == nil {
+			if wait, paused := pool.shortestPause(req, pinned); paused {
+				lastErr = &core.Error{Kind: core.KindRateLimited, Op: req.method, ChainID: pool.chain,
+					RetryAfter: wait, Err: errors.New("all providers are rate limited")}
+				if attempt+1 >= pool.config.MaxAttempts {
+					return zero, lastErr
+				}
+				if sleepErr := pool.clock.Sleep(ctx, wait); sleepErr != nil {
+					return zero, pool.canceled(req.method, sleepErr, pinned)
+				}
+				continue
+			}
 			if lastErr != nil {
 				return zero, lastErr
 			}
 			return zero, &core.Error{Kind: core.KindTransient, Op: req.method, ChainID: pool.chain, Err: core.ErrNoProvider}
 		}
-		value, err := invokeProvider(ctx, pool, selected, req, pinned != nil, call)
+		if invocations > 0 {
+			pool.metrics.retries.WithLabelValues(pool.chainName, req.method).Inc()
+		}
+		value, err := invokeProvider(ctx, pool, selected, req, call)
+		invocations++
 		if err == nil {
 			return value, nil
 		}
@@ -288,25 +338,44 @@ func executePool[T any](
 		pool.handleRequestSpecificFailure(selected, req, err)
 		kind := core.KindOf(err)
 		if kind == core.KindRangeTooLarge || kind == core.KindResponseTooLarge || kind == core.KindInvalidRequest ||
-			kind == core.KindFatal || kind == core.KindCanceled {
+			kind == core.KindCanceled {
 			return zero, err
+		}
+		if kind == core.KindFatal {
+			if pinned != nil {
+				return zero, err
+			}
+			used[selected] = struct{}{}
+			excluded[selected] = struct{}{}
+			continue
 		}
 		if kind == core.KindUnsupported {
 			if pinned != nil {
 				return zero, err
 			}
 			used[selected] = struct{}{}
-			if attempt+1 < pool.config.MaxAttempts {
-				pool.metrics.retries.WithLabelValues(pool.chainName, req.method).Inc()
-			}
+			excluded[selected] = struct{}{}
 			continue
 		}
+		if pinned != nil && (kind == core.KindNotFound || errors.Is(err, errCircuitNotClosed) || errors.Is(err, errMethodUnavailable)) {
+			return zero, err
+		}
+		if pinned != nil && !pinnedRetryable(kind) {
+			return zero, err
+		}
 		if !kind.Retryable() || attempt+1 >= pool.config.MaxAttempts {
+			if kind == core.KindRateLimited {
+				if pausedErr := selected.availabilityError(req); core.KindOf(pausedErr) == core.KindRateLimited {
+					return zero, pausedErr
+				}
+			}
 			return zero, err
 		}
 		used[selected] = struct{}{}
-		pool.metrics.retries.WithLabelValues(pool.chainName, req.method).Inc()
-		delay := pool.retryDelay(attempt+1, err)
+		delay := time.Duration(0)
+		if kind != core.KindRateLimited || (pinned == nil && pool.selectProvider(req, used) != nil) {
+			delay = pool.retryDelay(attempt+1, err)
+		}
 		if delay > 0 {
 			if sleepErr := pool.clock.Sleep(ctx, delay); sleepErr != nil {
 				return zero, pool.canceled(req.method, sleepErr, selected)
@@ -316,12 +385,32 @@ func executePool[T any](
 	return zero, lastErr
 }
 
+func pinnedRetryable(kind core.ErrorKind) bool {
+	return kind == core.KindTransient || kind == core.KindRateLimited || kind == core.KindUnknown || kind == core.KindInconsistent
+}
+
+func (p *Pool) shortestPause(req requestRequirement, pinned *provider) (time.Duration, bool) {
+	now := p.clock.Now()
+	providers := p.providers
+	if pinned != nil {
+		providers = []*provider{pinned}
+	}
+	var shortest time.Duration
+	found := false
+	for _, provider := range providers {
+		remaining, paused := provider.pauseRemaining(req, now)
+		if paused && (!found || remaining < shortest) {
+			shortest, found = remaining, true
+		}
+	}
+	return shortest, found
+}
+
 func invokeProvider[T any](
 	ctx context.Context,
 	pool *Pool,
 	selected *provider,
 	req requestRequirement,
-	pinned bool,
 	call func(context.Context, *Endpoint) (T, error),
 ) (T, error) {
 	var zero T
@@ -346,13 +435,10 @@ func invokeProvider[T any](
 				selected.recordHead(header)
 			}
 		}
-		if req.recordFinalized {
-			selected.recordFinalizedSuccess()
+		if req.tag != "" {
+			selected.recordTagSuccess(req.tag)
 		}
 		return value, nil
-	}
-	if pinned && !selected.usable(req, pool.clock.Now()) {
-		return zero, selected.availabilityError(req)
 	}
 	return zero, err
 }
@@ -420,10 +506,14 @@ func (p *Pool) canceled(method string, err error, provider *provider) error {
 }
 
 func (p *Pool) handleRequestSpecificFailure(provider *provider, req requestRequirement, err error) {
-	if req.method != "eth_getLogs" || core.KindOf(err) != core.KindUnsupported {
+	if core.KindOf(err) != core.KindUnsupported {
 		return
 	}
-	if req.hasRange && req.from == req.to && errors.Is(err, errSingleBlockRange) {
+	if req.tag != "" {
+		provider.makeTagUnavailable(req.tag)
+		return
+	}
+	if req.method == "eth_getLogs" && req.hasRange && req.from == req.to && errors.Is(err, errSingleBlockRange) {
 		provider.makeMethodUnavailable(req.method)
 		return
 	}
@@ -433,8 +523,12 @@ func (p *Pool) handleRequestSpecificFailure(provider *provider, req requestRequi
 	provider.mu.Lock()
 	head, known := provider.head.Number, provider.headKnown
 	provider.mu.Unlock()
-	if req.hasRange && known && req.to < head && head-req.to > p.config.HistoryFloorSlack {
-		provider.rememberHistoryFloor(req.method, req.to)
+	high, namesBlock := req.blockHigh, req.hasBlock
+	if !namesBlock && req.hasRange {
+		high, namesBlock = req.to, true
+	}
+	if namesBlock && known && high < head && head-high > p.config.HistoryFloorSlack {
+		provider.rememberHistoryFloor(req.method, high)
 		return
 	}
 	provider.makeMethodUnavailable(req.method)
@@ -442,10 +536,20 @@ func (p *Pool) handleRequestSpecificFailure(provider *provider, req requestRequi
 
 func (p *Pool) selectProvider(req requestRequirement, avoid map[*provider]struct{}) *provider {
 	now := p.clock.Now()
-	candidates := make([]*provider, 0, len(p.providers))
+	snapshots := make([]providerSelectionSnapshot, 0, len(p.providers))
 	for _, provider := range p.providers {
-		if _, skip := avoid[provider]; !skip && provider.usable(req, now) {
-			candidates = append(candidates, provider)
+		provider.mu.Lock()
+		snapshot := providerSelectionSnapshot{provider: provider, usable: provider.usableLocked(req, now, false),
+			head: provider.head, headKnown: provider.headKnown, headReadAt: provider.lastHeadAt,
+			latency: provider.latencyLocked(), index: provider.index}
+		provider.mu.Unlock()
+		snapshots = append(snapshots, snapshot)
+	}
+	candidates := make([]providerSelectionSnapshot, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		_, skip := avoid[snapshot.provider]
+		if snapshot.usable && !skip {
+			candidates = append(candidates, snapshot)
 		}
 	}
 	if len(candidates) == 0 {
@@ -454,31 +558,26 @@ func (p *Pool) selectProvider(req requestRequirement, avoid map[*provider]struct
 	if req.hasRange {
 		capable := candidates[:0]
 		span, overflow := inclusiveSpan(req.from, req.to)
-		for _, provider := range candidates {
-			limit := provider.endpoint.LearnedMaxRange()
+		for _, candidate := range candidates {
+			limit := candidate.provider.endpoint.LearnedMaxRange()
 			if limit == 0 || (!overflow && span <= limit) {
-				capable = append(capable, provider)
+				capable = append(capable, candidate)
 			}
 		}
 		if len(capable) > 0 {
 			candidates = capable
 		}
 	}
-	newestTime := time.Time{}
-	for _, provider := range p.providers {
-		provider.mu.Lock()
-		if provider.headKnown && provider.head.Time.After(newestTime) {
-			newestTime = provider.head.Time
+	var newest providerSelectionSnapshot
+	for _, snapshot := range snapshots {
+		if snapshot.headKnown && (!newest.headKnown || snapshot.head.Time.After(newest.head.Time)) {
+			newest = snapshot
 		}
-		provider.mu.Unlock()
 	}
 	current := candidates[:0]
-	for _, provider := range candidates {
-		provider.mu.Lock()
-		known, headTime := provider.headKnown, provider.head.Time
-		provider.mu.Unlock()
-		if !known || newestTime.IsZero() || newestTime.Sub(headTime) <= p.config.MaxHeadLag {
-			current = append(current, provider)
+	for _, candidate := range candidates {
+		if !candidate.headKnown || !newest.headKnown || adjustedHeadLag(newest, candidate) <= p.config.MaxHeadLag {
+			current = append(current, candidate)
 		}
 	}
 	if len(current) > 0 {
@@ -486,32 +585,39 @@ func (p *Pool) selectProvider(req requestRequirement, avoid map[*provider]struct
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		left, right := candidates[i], candidates[j]
-		left.mu.Lock()
-		lh, lknown := left.head.Number, left.headKnown
-		ll := left.latencyLocked()
-		left.mu.Unlock()
-		right.mu.Lock()
-		rh, rknown := right.head.Number, right.headKnown
-		rl := right.latencyLocked()
-		right.mu.Unlock()
-		if lknown != rknown {
-			return lknown
+		if left.headKnown != right.headKnown {
+			return left.headKnown
 		}
-		if lh != rh {
-			return lh > rh
+		if left.head.Number != right.head.Number {
+			return left.head.Number > right.head.Number
 		}
-		if ll != rl {
-			if ll == 0 {
+		if left.latency != right.latency {
+			if left.latency == 0 {
 				return false
 			}
-			if rl == 0 {
+			if right.latency == 0 {
 				return true
 			}
-			return ll < rl
+			return left.latency < right.latency
 		}
 		return left.index < right.index
 	})
-	return candidates[0]
+	return candidates[0].provider
+}
+
+type providerSelectionSnapshot struct {
+	provider   *provider
+	usable     bool
+	head       core.Header
+	headKnown  bool
+	headReadAt time.Time
+	latency    time.Duration
+	index      int
+}
+
+func adjustedHeadLag(newest, candidate providerSelectionSnapshot) time.Duration {
+	lag := newest.head.Time.Sub(candidate.head.Time) - newest.headReadAt.Sub(candidate.headReadAt)
+	return max(lag, 0)
 }
 
 func (p *provider) latencyLocked() time.Duration {
@@ -556,13 +662,22 @@ func (p *Pool) isSelectableChoice(provider *provider, req requestRequirement, av
 	if selected == provider {
 		return true
 	}
+	now := p.clock.Now()
 	provider.mu.Lock()
-	pinnedHead, known := provider.head, provider.headKnown
+	pinned := providerSelectionSnapshot{provider: provider, usable: provider.usableLocked(req, now, false), head: provider.head,
+		headKnown: provider.headKnown, headReadAt: provider.lastHeadAt}
 	provider.mu.Unlock()
-	selected.mu.Lock()
-	bestHead, bestKnown := selected.head, selected.headKnown
-	selected.mu.Unlock()
-	return provider.usable(req, p.clock.Now()) && (!known || !bestKnown || bestHead.Time.Sub(pinnedHead.Time) <= p.config.MaxHeadLag)
+	var newest providerSelectionSnapshot
+	for _, candidate := range p.providers {
+		candidate.mu.Lock()
+		snapshot := providerSelectionSnapshot{provider: candidate, head: candidate.head, headKnown: candidate.headKnown,
+			headReadAt: candidate.lastHeadAt}
+		candidate.mu.Unlock()
+		if snapshot.headKnown && (!newest.headKnown || snapshot.head.Time.After(newest.head.Time)) {
+			newest = snapshot
+		}
+	}
+	return pinned.usable && (!pinned.headKnown || !newest.headKnown || adjustedHeadLag(newest, pinned) <= p.config.MaxHeadLag)
 }
 
 // PinOther returns a usable provider other than the live pinned clients in avoid.
@@ -590,7 +705,7 @@ func newPinnedClient(pool *Pool, provider *provider) (core.ChainClient, func(), 
 // Distrust directly opens the selected provider's circuit.
 func (p *Pool) Distrust(client core.ChainClient, _ error) {
 	pinned, ok := client.(*pinnedClient)
-	if !ok || pinned.pool != p || pinned.released.Load() {
+	if !ok || pinned.pool != p {
 		return
 	}
 	now := p.clock.Now()

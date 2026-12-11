@@ -144,7 +144,7 @@ func TestGateCallerCancellationIsNotSentOrObserved(t *testing.T) {
 	}
 }
 
-func TestRefusedBatchObservesOnlySingleOutcomes(t *testing.T) {
+func TestRefusedBatchStopsAtFirstSingleFailure(t *testing.T) {
 	var requests atomic.Int32
 	type observation struct {
 		method string
@@ -178,12 +178,35 @@ func TestRefusedBatchObservesOnlySingleOutcomes(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if requests.Load() != 3 || e.BatchSupported() || len(observed) != 2 {
+	if requests.Load() != 2 || e.BatchSupported() || len(observed) != 1 {
 		t.Fatalf("requests=%d batching=%v observations=%+v", requests.Load(), e.BatchSupported(), observed)
 	}
-	if observed[0].method != "eth_getBlockByNumber" || observed[0].nilErr || observed[0].kind != core.KindUnknown ||
-		observed[1].method != "eth_getBlockByNumber" || !observed[1].nilErr {
+	if observed[0].method != "eth_getBlockByNumber" || observed[0].nilErr || observed[0].kind != core.KindUnknown {
 		t.Fatalf("observations=%+v", observed)
+	}
+}
+
+func TestEIP1898ParseFailuresFallbackBeforeBlockUnknownExclusions(t *testing.T) {
+	for _, message := range []string{
+		"missing field blockHash", "unknown field blockHash", "cannot unmarshal blockHash",
+		"invalid type for blockHash", "expected a hex string for blockHash",
+	} {
+		t.Run(message, func(t *testing.T) {
+			if !isEIP1898Rejection(-32000, message, []any{map[string]any{}, map[string]any{"blockHash": hashHex(1)}}) {
+				t.Fatalf("parse failure was treated as an unknown block: %q", message)
+			}
+		})
+	}
+}
+
+func TestEIP1898CodeZeroInvalidParamsStaysInvalidRequest(t *testing.T) {
+	params := []any{map[string]any{}, map[string]any{"blockHash": hashHex(1)}}
+	if isEIP1898Rejection(0, "invalid params", params) {
+		t.Fatal("generic invalid params incorrectly enabled number fallback")
+	}
+	err := classifyFailure(1, "provider", time.Unix(0, 0), failure{method: "eth_call", message: "invalid params"})
+	if core.KindOf(err) != core.KindInvalidRequest {
+		t.Fatalf("kind=%s err=%v", core.KindOf(err), err)
 	}
 }
 
@@ -252,7 +275,7 @@ func TestEIP1898UnknownFieldFallbackIsAnchoredAndRememberedAfterSuccess(t *testi
 	}
 }
 
-func TestWholeBatchHTTP413ClassifiesEachMethod(t *testing.T) {
+func TestWholeBatchHTTP413ClassifiesAnchoredPrimaryOnly(t *testing.T) {
 	address, _ := core.ParseAddress(addressHex(1))
 	var mu sync.Mutex
 	observed := make(map[string]core.ErrorKind)
@@ -274,7 +297,7 @@ func TestWholeBatchHTTP413ClassifiesEachMethod(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if observed["eth_getLogs"] != core.KindResponseTooLarge || observed["eth_getBlockByNumber"] != core.KindUnsupported {
+	if observed["eth_getLogs"] != core.KindResponseTooLarge || len(observed) != 1 {
 		t.Fatalf("observations=%v", observed)
 	}
 }

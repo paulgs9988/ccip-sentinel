@@ -327,6 +327,10 @@ func TestProviderConfigValidationAndHost(t *testing.T) {
 	if e.Host() != "https://example.invalid" {
 		t.Fatalf("host=%q", e.Host())
 	}
+	hidden := endpointFor(t, "https://secret-host.invalid/path?token=secret", func(c *ProviderConfig) { c.HideHost = true })
+	if hidden.Host() != "test" {
+		t.Fatalf("hidden host=%q", hidden.Host())
+	}
 	if e.LearnedMaxRange() != 0 || !e.BatchSupported() {
 		t.Fatal("incorrect defaults")
 	}

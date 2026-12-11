@@ -12,6 +12,11 @@ import (
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 )
 
+var (
+	errCircuitNotClosed  = errors.New("provider circuit is not closed")
+	errMethodUnavailable = errors.New("provider method is unavailable")
+)
+
 type statusSample struct {
 	at       time.Time
 	duration time.Duration
@@ -35,12 +40,13 @@ type provider struct {
 	host     string
 	index    int
 
-	gateMu      sync.Mutex
-	tokens      float64
-	lastRefill  time.Time
-	rate        float64
-	burst       float64
-	concurrency chan struct{}
+	gateMu             sync.Mutex
+	tokens             float64
+	lastRefill         time.Time
+	rate               float64
+	burst              float64
+	concurrency        chan struct{}
+	batchConfiguredOff bool
 
 	verifyMu  sync.Mutex
 	verified  bool
@@ -51,13 +57,16 @@ type provider struct {
 	circuit             core.CircuitState
 	openUntil           time.Time
 	circuitTrips        int
+	closedAt            time.Time
 	consecutiveFailures int
 	pausedUntil         time.Time
+	rateLimitErrors     int
 	head                core.Header
 	headKnown           bool
 	lastHeadAt          time.Time
 	supportsFinalized   bool
 	methods             map[string]*methodHealth
+	tags                map[core.BlockTag]*methodHealth
 	samples             []statusSample
 	lastSuccessAt       time.Time
 	lastErrorKind       core.ErrorKind
@@ -70,6 +79,15 @@ func (p *provider) method(method string) *methodHealth {
 	if h == nil {
 		h = &methodHealth{}
 		p.methods[method] = h
+	}
+	return h
+}
+
+func (p *provider) tag(tag core.BlockTag) *methodHealth {
+	h := p.tags[tag]
+	if h == nil {
+		h = &methodHealth{}
+		p.tags[tag] = h
 	}
 	return h
 }
@@ -136,9 +154,7 @@ func (p *provider) observe(method string, duration time.Duration, err error) {
 	if success {
 		p.lastSuccessAt = now
 		p.consecutiveFailures = 0
-		if p.circuit == core.CircuitClosed {
-			p.circuitTrips = 0
-		}
+		p.rateLimitErrors = 0
 		h := p.method(method)
 		h.failures = 0
 		h.cooldownTrips = 0
@@ -150,38 +166,41 @@ func (p *provider) observe(method string, duration time.Duration, err error) {
 			p.disabled = true
 		}
 		if kind == core.KindRateLimited {
-			if delay, ok := core.RetryAfter(err); ok {
+			p.rateLimitErrors++
+			delay, ok := core.RetryAfter(err)
+			if ok && delay > 0 {
 				delay = min(delay, p.pool.config.MaxRetryAfter)
-				p.pausedUntil = later(p.pausedUntil, now.Add(delay))
+			} else {
+				delay = doubled(p.pool.config.BaseBackoff, p.rateLimitErrors, p.pool.config.MaxBackoff)
 			}
+			p.pausedUntil = later(p.pausedUntil, now.Add(delay))
 		}
 		if isProviderFault(kind) {
 			p.consecutiveFailures++
 			if p.circuit == core.CircuitClosed && p.consecutiveFailures >= p.pool.config.FailureThreshold {
 				p.openCircuitLocked(now)
 			}
-		} else if kind != core.KindRateLimited {
+		} else if kind == core.KindNotFound {
 			p.consecutiveFailures = 0
 		}
-		if isMethodFailure(kind) {
+		requestSpecific := errors.Is(err, errAccessRefusal) || errors.Is(err, errBlockTagRefusal)
+		if isMethodFailure(kind) && !requestSpecific {
 			h := p.method(method)
 			h.failures++
 			if h.failures >= p.pool.config.MethodFailureThreshold {
 				p.makeMethodUnavailableLocked(method, now)
 			}
-		} else {
+		} else if !requestSpecific {
 			p.method(method).failures = 0
 		}
 	}
 	p.updateHealthMetricLocked(now)
 	p.mu.Unlock()
-	if p.endpoint != nil && !p.endpoint.BatchSupported() {
+	if p.endpoint != nil && !p.endpoint.BatchSupported() && !p.batchConfiguredOff {
 		p.mu.Lock()
-		if p.lastErrorMessage == "" {
-			p.lastErrorKind = core.KindUnsupported
-			p.lastErrorMessage = "batch requests are unavailable"
-			p.lastErrorAt = now
-		}
+		p.lastErrorKind = core.KindUnsupported
+		p.lastErrorMessage = "batch requests are unavailable"
+		p.lastErrorAt = now
 		p.mu.Unlock()
 	}
 }
@@ -206,7 +225,11 @@ func isMethodFailure(kind core.ErrorKind) bool {
 }
 
 func (p *provider) openCircuitLocked(now time.Time) {
-	p.circuitTrips++
+	if p.circuit == core.CircuitHalfOpen || (p.circuitTrips > 0 && !p.closedAt.IsZero() && now.Sub(p.closedAt) < p.pool.config.MaxOpenFor) {
+		p.circuitTrips++
+	} else {
+		p.circuitTrips = 1
+	}
 	d := doubled(p.pool.config.OpenFor, p.circuitTrips-1, p.pool.config.MaxOpenFor)
 	p.openUntil = now.Add(d)
 	p.circuit = core.CircuitOpen
@@ -236,10 +259,11 @@ func (p *provider) finishHalfOpen(success bool) {
 	if success {
 		p.circuit = core.CircuitClosed
 		p.openUntil = time.Time{}
-		p.circuitTrips = 0
+		p.closedAt = now
 		p.consecutiveFailures = 0
 		p.pool.metrics.circuitState.WithLabelValues(p.pool.chainName, p.name).Set(0)
 		p.pool.metrics.circuitTransitions.WithLabelValues(p.pool.chainName, p.name, string(core.CircuitClosed)).Inc()
+		p.updateHealthMetricLocked(now)
 		return
 	}
 	p.openCircuitLocked(now)
@@ -276,6 +300,7 @@ func (p *provider) rememberHistoryFloor(method string, floor uint64) {
 	p.lastErrorKind = core.KindUnsupported
 	p.lastErrorMessage = "provider history is unavailable"
 	p.lastErrorAt = now
+	p.updateHealthMetricLocked(now)
 	p.mu.Unlock()
 }
 
@@ -288,26 +313,57 @@ func (p *provider) recordHead(header core.Header) {
 	p.pool.metrics.head.WithLabelValues(p.pool.chainName, p.name).Set(float64(header.Number))
 }
 
-func (p *provider) recordFinalizedSuccess() {
+func (p *provider) recordTagSuccess(tag core.BlockTag) {
 	p.mu.Lock()
-	p.supportsFinalized = true
+	if tag == core.TagFinalized {
+		p.supportsFinalized = true
+	}
+	h := p.tag(tag)
+	h.failures = 0
+	h.cooldownTrips = 0
+	h.unavailableUntil = time.Time{}
+	p.mu.Unlock()
+}
+
+func (p *provider) recordFinalizedSuccess() { p.recordTagSuccess(core.TagFinalized) }
+
+func (p *provider) makeTagUnavailable(tag core.BlockTag) {
+	now := p.pool.clock.Now()
+	p.mu.Lock()
+	h := p.tag(tag)
+	h.cooldownTrips++
+	h.unavailableUntil = now.Add(doubled(p.pool.config.MethodCooldown, h.cooldownTrips-1, p.pool.config.MaxMethodCooldown))
+	if tag == core.TagFinalized {
+		p.supportsFinalized = false
+	}
+	p.lastErrorKind = core.KindUnsupported
+	p.lastErrorMessage = "block tag unavailable: " + string(tag)
+	p.lastErrorAt = now
+	p.updateHealthMetricLocked(now)
 	p.mu.Unlock()
 }
 
 type requestRequirement struct {
-	method          string
-	from            uint64
-	to              uint64
-	hasRange        bool
-	forPin          bool
-	recordHead      bool
-	recordFinalized bool
+	method     string
+	from       uint64
+	to         uint64
+	hasRange   bool
+	blockLow   uint64
+	blockHigh  uint64
+	hasBlock   bool
+	tag        core.BlockTag
+	forPin     bool
+	recordHead bool
 }
 
 func (p *provider) usable(req requestRequirement, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.disabled || now.Before(p.pausedUntil) {
+	return p.usableLocked(req, now, false)
+}
+
+func (p *provider) usableLocked(req requestRequirement, now time.Time, ignorePause bool) bool {
+	if p.disabled || (!ignorePause && now.Before(p.pausedUntil)) {
 		return false
 	}
 	if p.circuit != core.CircuitClosed {
@@ -315,21 +371,66 @@ func (p *provider) usable(req requestRequirement, now time.Time) bool {
 	}
 	if req.forPin {
 		for _, method := range []string{"eth_getLogs", "eth_getBlockByNumber"} {
-			if p.methodUnavailableLocked(method, now) {
+			if p.methodUnavailableLocked(method, now) || p.historyUnavailableLocked(method, now) {
 				return false
 			}
+		}
+		if p.pool.config.RequireFinalizedTag && p.tagUnavailableLocked(core.TagFinalized, now) {
+			return false
 		}
 	}
 	if req.method != "" && p.methodUnavailableLocked(req.method, now) {
 		return false
 	}
-	if req.hasRange {
+	if req.tag != "" && p.tagUnavailableLocked(req.tag, now) {
+		return false
+	}
+	if req.hasBlock || req.hasRange {
 		h := p.method(req.method)
-		if h.historyKnown && now.Before(h.historyUntil) && req.from <= h.historyFloor {
+		low := req.blockLow
+		if !req.hasBlock {
+			low = req.from
+		}
+		if h.historyKnown && now.Before(h.historyUntil) && low <= h.historyFloor {
 			return false
 		}
 	}
 	return true
+}
+
+func (p *provider) historyUnavailableLocked(method string, now time.Time) bool {
+	h := p.method(method)
+	if !h.historyKnown {
+		return false
+	}
+	if now.Before(h.historyUntil) {
+		return true
+	}
+	h.historyKnown = false
+	h.historyFloor = 0
+	h.historyUntil = time.Time{}
+	return false
+}
+
+func (p *provider) pauseRemaining(req requestRequirement, now time.Time) (time.Duration, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !now.Before(p.pausedUntil) || !p.usableLocked(req, now, true) {
+		return 0, false
+	}
+	return p.pausedUntil.Sub(now), true
+}
+
+func (p *provider) tagUnavailableLocked(tag core.BlockTag, now time.Time) bool {
+	h := p.tag(tag)
+	if h.unavailableUntil.IsZero() {
+		return false
+	}
+	if now.Before(h.unavailableUntil) {
+		return true
+	}
+	h.unavailableUntil = time.Time{}
+	return false
 }
 
 func (p *provider) methodUnavailableLocked(method string, now time.Time) bool {
@@ -353,15 +454,31 @@ func (p *provider) availabilityError(req requestRequirement) error {
 	case p.disabled:
 		return p.localError(core.KindFatal, req.method, core.ErrChainMismatch)
 	case p.circuit != core.CircuitClosed:
-		return p.localError(core.KindTransient, req.method, errors.New("provider circuit is not closed"))
+		return p.localError(core.KindTransient, req.method, errCircuitNotClosed)
+	case req.method != "" && p.methodUnavailableLocked(req.method, now):
+		return p.localError(core.KindUnsupported, req.method, errMethodUnavailable)
+	case req.tag != "" && p.tagUnavailableLocked(req.tag, now):
+		return p.localError(core.KindUnsupported, req.method, errors.New("block tag is unavailable"))
+	case p.requestBelowHistoryFloorLocked(req, now):
+		return p.localError(core.KindUnsupported, req.method, errors.New("provider history is unavailable"))
 	case now.Before(p.pausedUntil):
 		return &core.Error{Kind: core.KindRateLimited, Op: req.method, ChainID: p.pool.chain, Provider: p.name,
 			RetryAfter: p.pausedUntil.Sub(now), Err: errors.New("provider is rate limited")}
-	case req.method != "" && p.methodUnavailableLocked(req.method, now):
-		return p.localError(core.KindUnsupported, req.method, errors.New("method is unavailable"))
 	default:
 		return p.localError(core.KindUnsupported, req.method, errors.New("provider cannot serve request"))
 	}
+}
+
+func (p *provider) requestBelowHistoryFloorLocked(req requestRequirement, now time.Time) bool {
+	if !req.hasBlock && !req.hasRange {
+		return false
+	}
+	low := req.blockLow
+	if !req.hasBlock {
+		low = req.from
+	}
+	h := p.method(req.method)
+	return h.historyKnown && now.Before(h.historyUntil) && low <= h.historyFloor
 }
 
 func (p *provider) pruneSamplesLocked(now time.Time) {
@@ -405,6 +522,11 @@ func (p *provider) status(now time.Time, bestHead uint64) core.ProviderStatus {
 		status.LatencyP95 = percentile(latencies, 0.95)
 	}
 	status.State = p.stateLocked(now)
+	healthy := 0.0
+	if status.State == core.ProviderHealthy {
+		healthy = 1
+	}
+	p.pool.metrics.healthy.WithLabelValues(p.pool.chainName, p.name).Set(healthy)
 	return status
 }
 
@@ -416,15 +538,19 @@ func (p *provider) stateLocked(now time.Time) core.ProviderState {
 		return core.ProviderCircuitOpen
 	case now.Before(p.pausedUntil):
 		return core.ProviderRateLimited
-	case p.methodUnavailableLocked("eth_getLogs", now), p.methodUnavailableLocked("eth_getBlockByNumber", now):
+	case p.pool.config.RequireFinalizedTag && p.tagUnavailableLocked(core.TagFinalized, now):
 		return core.ProviderDegraded
-	case p.endpoint != nil && !p.endpoint.BatchSupported():
+	case p.endpoint != nil && !p.endpoint.BatchSupported() && !p.batchConfiguredOff:
 		return core.ProviderDegraded
 	case len(p.samples) == 0 && !p.headKnown:
 		return core.ProviderUnknown
-	default:
-		return core.ProviderHealthy
 	}
+	for method := range p.methods {
+		if p.methodUnavailableLocked(method, now) || p.historyUnavailableLocked(method, now) {
+			return core.ProviderDegraded
+		}
+	}
+	return core.ProviderHealthy
 }
 
 func (p *provider) updateHealthMetricLocked(now time.Time) {

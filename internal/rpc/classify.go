@@ -169,6 +169,8 @@ func classifyFailure(chain core.ChainID, provider string, now time.Time, f failu
 		ce.Err = fmt.Errorf("provider rejected single-block range: %w", errSingleBlockRange)
 	case kind == core.KindUnsupported && isAccessRefusal(f, m):
 		ce.Err = fmt.Errorf("provider access refused: %w", errAccessRefusal)
+	case kind == core.KindUnsupported && f.shape.blockTag:
+		ce.Err = fmt.Errorf("provider refused block tag: %w", errBlockTagRefusal)
 	case f.status != 0 || f.rpcCode != 0 || f.message != "":
 		ce.Err = providerRejection(f.status, f.rpcCode)
 	}

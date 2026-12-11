@@ -341,7 +341,7 @@ func TestPoolBreakerSuccessCloses(t *testing.T) {
 		t.Fatal("circuit did not half-open")
 	}
 	p.finishHalfOpen(true)
-	if p.circuit != core.CircuitClosed || p.circuitTrips != 0 {
+	if p.circuit != core.CircuitClosed || p.circuitTrips != 1 {
 		t.Fatalf("circuit=%s trips=%d", p.circuit, p.circuitTrips)
 	}
 }

@@ -58,6 +58,7 @@ type PoolConfig struct {
 	HistoryFloorSlack      uint64
 	MaxResponseBytes       int64
 	StatusWindow           time.Duration
+	RequireFinalizedTag    bool
 }
 
 // DefaultPoolConfig returns the documented RPC defaults.
@@ -161,8 +162,8 @@ func (c PoolConfig) Validate() error {
 		return fmt.Errorf("rpc pool: method cooldown bounds are invalid")
 	case c.MaxResponseBytes < 1:
 		return fmt.Errorf("rpc pool: max response bytes must be positive")
-	case c.StatusWindow <= 0:
-		return fmt.Errorf("rpc pool: status window must be positive")
+	case c.StatusWindow < time.Second:
+		return fmt.Errorf("rpc pool: status window must be at least one second")
 	}
 	return nil
 }
@@ -172,11 +173,10 @@ func (c PoolConfig) Validate() error {
 // error refuses the request.
 type RequestGate func(ctx context.Context, calls int) error
 
-// CallObserver is called exactly once for every JSON-RPC call that was sent,
-// after its result has been decoded and validated, with the final error for
-// that call. Calls in one batch have the HTTP request's same elapsed time. A
-// refused batch is not observed separately: each retried single call is
-// observed once, and the refusal is exposed by BatchSupported.
+// CallObserver receives each decoded JSON-RPC outcome. A whole-batch failure
+// is one observation per distinct method, and an anchored read attributes it
+// only to the primary method. A refused batch is not observed separately:
+// each attempted single resend is observed, and resends stop at first failure.
 type CallObserver func(method string, duration time.Duration, err error)
 
 // ProviderConfig configures one JSON-RPC provider.
@@ -191,6 +191,7 @@ type ProviderConfig struct {
 	RatePerSecond    float64
 	Burst            int
 	MaxConcurrency   int
+	HideHost         bool
 
 	Gate     RequestGate
 	Observer CallObserver
@@ -198,6 +199,9 @@ type ProviderConfig struct {
 
 // Host returns only the provider URL's scheme and authority.
 func (c ProviderConfig) Host() string {
+	if c.HideHost {
+		return c.Name
+	}
 	u, err := url.Parse(c.URL)
 	if err != nil || u.Host == "" {
 		return ""

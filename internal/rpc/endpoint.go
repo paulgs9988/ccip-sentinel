@@ -26,6 +26,7 @@ var (
 	errEIP1898Rejected  = errors.New("provider rejected block-hash call form")
 	errSingleBlockRange = errors.New("provider reported a range limit for one block")
 	errAccessRefusal    = errors.New("provider refused access to the requested method or history")
+	errBlockTagRefusal  = errors.New("provider refused the requested block tag")
 )
 
 type rpcCall struct {
@@ -50,10 +51,11 @@ type rpcResponse struct {
 }
 
 type callResult struct {
-	result   json.RawMessage
-	err      error
-	duration time.Duration
-	sent     bool
+	result     json.RawMessage
+	err        error
+	duration   time.Duration
+	sent       bool
+	wholeBatch bool
 }
 
 type wholeBatchFailure struct {
@@ -105,7 +107,7 @@ func NewEndpoint(chain core.ChainID, cfg ProviderConfig, client *http.Client, cl
 		return nil, fmt.Errorf("rpc provider %q: clock is required", cfg.Name)
 	}
 	e := &Endpoint{
-		chain: chain, name: cfg.Name, host: parsed.Scheme + "://" + parsed.Host, url: parsed,
+		chain: chain, name: cfg.Name, host: cfg.Host(), url: parsed,
 		headers: cfg.Headers.Clone(), timeout: cfg.Timeout, maxBatch: cfg.MaxBatch,
 		maxResponse: cfg.MaxResponseBytes, client: &clientCopy, clock: clock, gate: cfg.Gate, observer: cfg.Observer,
 	}
@@ -179,7 +181,11 @@ func (e *Endpoint) HeaderByTag(ctx context.Context, tag core.BlockTag) (core.Hea
 }
 
 func (e *Endpoint) header(ctx context.Context, block string, tag bool, expected *uint64) (core.Header, error) {
-	result := e.single(ctx, "eth_getBlockByNumber", []any{block, false}, requestShape{blockTag: tag})
+	shape := requestShape{}
+	if tag {
+		shape.blockTag = true
+	}
+	result := e.single(ctx, "eth_getBlockByNumber", []any{block, false}, shape)
 	if result.err != nil {
 		e.observeResult(result, "eth_getBlockByNumber", result.err)
 		return core.Header{}, result.err
@@ -328,7 +334,9 @@ func (e *Endpoint) Logs(ctx context.Context, filter core.LogFilter, from, to uin
 		})
 	}
 	e.observeResult(results[0], "eth_getLogs", logErr)
-	e.observeResult(results[1], "eth_getBlockByNumber", anchorErr)
+	if !results[0].wholeBatch {
+		e.observeResult(results[1], "eth_getBlockByNumber", anchorErr)
+	}
 	if logErr != nil {
 		return nil, core.Header{}, logErr
 	}
@@ -416,7 +424,9 @@ func (e *Endpoint) callByNumber(ctx context.Context, call map[string]any, at cor
 		callErr = e.localError(core.KindInconsistent, "eth_call", "call anchor hash mismatch", nil)
 	}
 	e.observeResult(results[0], "eth_call", callErr)
-	e.observeResult(results[1], "eth_getBlockByNumber", anchorErr)
+	if !results[0].wholeBatch {
+		e.observeResult(results[1], "eth_getBlockByNumber", anchorErr)
+	}
 	if callErr != nil {
 		return nil, callErr
 	}
@@ -460,12 +470,15 @@ func (e *Endpoint) execute(ctx context.Context, calls []rpcCall, batch bool) []c
 		if err != nil {
 			out := make([]callResult, len(calls))
 			var whole *wholeBatchFailure
+			observedMethods := make(map[string]struct{}, len(calls))
 			for i := range calls {
 				callErr := e.forCallError(err, calls[i].Method)
 				if errors.As(err, &whole) {
 					callErr = e.classifyProviderFailure(calls[i], whole.status, whole.rpcCode, whole.message, whole.retryAfter)
 				}
-				out[i] = callResult{err: callErr, duration: duration, sent: sent}
+				_, observed := observedMethods[calls[i].Method]
+				out[i] = callResult{err: callErr, duration: duration, sent: sent && !observed, wholeBatch: true}
+				observedMethods[calls[i].Method] = struct{}{}
 			}
 			return out
 		}
@@ -497,16 +510,7 @@ func (e *Endpoint) executeSingles(ctx context.Context, calls []rpcCall) []callRe
 }
 
 func (e *Endpoint) executeRefusedBatchSingles(ctx context.Context, calls []rpcCall) []callResult {
-	out := make([]callResult, len(calls))
-	for i := range calls {
-		results, duration, sent, err := e.send(ctx, calls[i:i+1], false)
-		if err != nil {
-			out[i] = callResult{err: err, duration: duration, sent: sent}
-			continue
-		}
-		out[i] = e.convert(calls[i:i+1], results, duration)[0]
-	}
-	return out
+	return e.executeSingles(ctx, calls)
 }
 
 func (e *Endpoint) convert(calls []rpcCall, responses []rpcResponse, duration time.Duration) []callResult {
@@ -524,12 +528,22 @@ func (e *Endpoint) convert(calls []rpcCall, responses []rpcResponse, duration ti
 		}
 		byID[id] = response
 	}
+	if malformed || len(byID) != len(calls) {
+		observedMethods := make(map[string]struct{}, len(calls))
+		for i, call := range calls {
+			_, observed := observedMethods[call.Method]
+			out[i] = callResult{err: e.localError(core.KindTransient, call.Method,
+				"provider response IDs do not match request", nil), duration: duration, sent: !observed, wholeBatch: true}
+			observedMethods[call.Method] = struct{}{}
+		}
+		return out
+	}
 	for i, call := range calls {
 		out[i].duration = duration
 		out[i].sent = true
 		response, ok := byID[call.ID]
 		switch {
-		case malformed || !ok || len(byID) != len(calls):
+		case !ok:
 			out[i].err = e.localError(core.KindTransient, call.Method, "provider response IDs do not match request", nil)
 		case response.Error != nil:
 			classified := classifyFailure(e.chain, e.name, e.clock.Now(), failure{rpcCode: response.Error.Code,
@@ -755,7 +769,7 @@ func isEIP1898Rejection(code int, message string, params any) bool {
 	if strings.Contains(m, "execution reverted") {
 		return false
 	}
-	if containsAny(m, "cannot unmarshal", "unknown field", "invalid type", "expected a hex string") {
+	if containsAny(m, "missing field", "cannot unmarshal", "unknown field", "invalid type", "expected a hex string") {
 		return true
 	}
 	if blockReferenceUnavailable(m) {

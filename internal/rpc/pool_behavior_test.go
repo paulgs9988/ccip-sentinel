@@ -18,6 +18,8 @@ import (
 func TestPoolConcurrencyLimitUnderParallelCallers(t *testing.T) {
 	clock := testkit.NewClock(poolTestStart)
 	entered := make(chan struct{}, 4)
+	ready := make(chan struct{}, 4)
+	start := make(chan struct{})
 	release := make(chan struct{})
 	var active, maximum atomic.Int32
 	script := defaultScript(10, poolTestStart)
@@ -49,8 +51,17 @@ func TestPoolConcurrencyLimitUnderParallelCallers(t *testing.T) {
 	}
 	done := make(chan error, 4)
 	for range 4 {
-		go func() { _, callErr := pool.HeaderByNumber(context.Background(), 7); done <- callErr }()
+		go func() {
+			ready <- struct{}{}
+			<-start
+			_, callErr := pool.HeaderByNumber(context.Background(), 7)
+			done <- callErr
+		}()
 	}
+	for range 4 {
+		<-ready
+	}
+	close(start)
 	<-entered
 	<-entered
 	release <- struct{}{}
@@ -157,7 +168,7 @@ func TestPoolMethodUnavailabilityCooldownDoublingAndCap(t *testing.T) {
 	pool := newTestPool(t, clock, PoolConfig{MethodFailureThreshold: 2, MethodCooldown: time.Minute,
 		MaxMethodCooldown: 2 * time.Minute, FailureThreshold: 100}, defaultScript(1, poolTestStart))
 	p := pool.providers[0]
-	failure := &core.Error{Kind: core.KindRateLimited}
+	failure := &core.Error{Kind: core.KindUnsupported}
 	for range 2 {
 		p.observe("eth_getLogs", 0, failure)
 	}
@@ -335,7 +346,8 @@ func TestPoolSecretsNeverLeakFromStatusErrorsOrMetrics(t *testing.T) {
 	secret := "secret-key-value"
 	server := testServer(t, defaultScript(1, poolTestStart))
 	registry := prometheus.NewRegistry()
-	pool, err := NewPool(1, PoolConfig{}, []ProviderConfig{{Name: "safe", URL: server.URL + "/" + secret + "?token=" + secret}},
+	pool, err := NewPool(1, PoolConfig{}, []ProviderConfig{{Name: "safe", URL: server.URL + "/" + secret + "?token=" + secret,
+		HideHost: true}},
 		nil, clock, seededJitter(1, 2), registry, "chain")
 	if err != nil {
 		t.Fatal(err)
@@ -350,7 +362,7 @@ func TestPoolSecretsNeverLeakFromStatusErrorsOrMetrics(t *testing.T) {
 	for _, family := range families {
 		text += family.String()
 	}
-	if strings.Contains(text, secret) {
+	if strings.Contains(text, secret) || strings.Contains(text, server.URL) {
 		t.Fatalf("secret leaked: %s", text)
 	}
 }
