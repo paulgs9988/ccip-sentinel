@@ -137,6 +137,18 @@ type IncidentEvent struct {
 	Severity Severity `json:"severity"`
 }
 
+// IncidentResolution says why an incident was closed.
+type IncidentResolution string
+
+const (
+	// ResolutionCleared: the condition no longer holds.
+	ResolutionCleared IncidentResolution = "cleared"
+	// ResolutionExpired: the condition still held when its evidence grew
+	// older than the rule's lookback and stopped being counted. Nothing was
+	// fixed.
+	ResolutionExpired IncidentResolution = "expired"
+)
+
 // Evidence is one labelled fact supporting an incident or an inference.
 type Evidence struct {
 	Label string `json:"label"`
@@ -173,7 +185,8 @@ type IncidentStore interface {
 	// evidence, and announces an escalation when the severity rose. It
 	// reports whether a new incident was opened.
 	Open(ctx context.Context, tx pgx.Tx, incident Incident) (id int64, opened bool, err error)
-	// Resolve closes the open incident for (kind, key), if there is one, and
-	// reports whether it did.
-	Resolve(ctx context.Context, tx pgx.Tx, kind IncidentKind, key string, at time.Time) (bool, error)
+	// Resolve closes the open incident for (kind, key), if there is one,
+	// records why, and reports whether it did.
+	Resolve(ctx context.Context, tx pgx.Tx, kind IncidentKind, key string,
+		resolution IncidentResolution, at time.Time) (bool, error)
 }

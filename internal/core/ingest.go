@@ -32,11 +32,13 @@ type LogBatch struct {
 	Source BatchSource
 	// ObservedAt is when the service read the batch from the chain.
 	ObservedAt time.Time
-	// FinalizedKnown and FinalizedNumber give the chain's recorded finalized
-	// height at the time of the batch. Logs at or below it were already final
-	// when the service read them.
+	// FinalizedKnown, FinalizedNumber and HeadTime give the chain's recorded
+	// position at the time of the batch: its finalized height, and the block
+	// time of its head. Logs at or below FinalizedNumber were already final
+	// when the service read them. HeadTime is set whenever FinalizedKnown is.
 	FinalizedKnown  bool
 	FinalizedNumber uint64
+	HeadTime        time.Time
 }
 
 // ChainAdvance describes the position of a chain as recorded in the current
@@ -50,15 +52,22 @@ type ChainAdvance struct {
 	HeadTime  time.Time
 	Safe      *BlockRef
 	Finalized BlockRef
-	// PreviousFinalized is the finalized block recorded before this
-	// transaction, or the zero BlockRef when there was none: on the first
-	// position of a chain, and on the first one after an operator rewound it.
-	// It equals Finalized when the finalized block did not move.
+	// PreviousHead, PreviousSafe and PreviousFinalized are the blocks of the
+	// position recorded before this transaction. PreviousHead and
+	// PreviousFinalized are the zero BlockRef, and PreviousSafe is nil, when
+	// there was none: on the first position of a chain, and on the first one
+	// after an operator rewound it. PreviousSafe is nil as well when that
+	// position had no safe block. Each equals its current counterpart when
+	// the block did not move. A sink compares them with the current blocks to
+	// tell which facts became true between the two positions.
+	PreviousHead      BlockRef
+	PreviousSafe      *BlockRef
 	PreviousFinalized BlockRef
 	// PreviousObservedAt is when the position before this one was recorded,
-	// or the zero time when there was none. A sink uses the distance to
-	// ObservedAt to tell a transition it watched from one that happened while
-	// the service was not looking.
+	// or the zero time when there was none. A fact that became true between
+	// the two positions did so at most ObservedAt minus PreviousObservedAt
+	// before this one was recorded, whether or not a process was running in
+	// between.
 	PreviousObservedAt time.Time
 }
 
@@ -108,20 +117,53 @@ type Change struct {
 //     any interleaving, so derived state must be a function of the set of
 //     canonical logs seen so far, not of their arrival order;
 //   - reversible: for the blocks in Reverted it must undo exactly what it
-//     derived from their logs, including anything it derived for them from a
-//     head or safe block that has since been reorganised away.
+//     derived from their logs, including every fact it recorded for those
+//     logs from a position of the chain.
 //
 // From Advance a sink derives facts that depend on how far the chain has come
 // rather than on a log: that a block has become final, that the safe block
-// has passed it, or that it has reached a given depth below the head. After an
-// operator rewinds a chain, PreviousFinalized is the zero BlockRef although
-// finality was reported before; what the sink already recorded stands.
+// has passed it, or that it has reached a given depth below the head. Such a
+// fact is the record of an observation: the condition held at a recorded
+// position. It is recorded once and stands for as long as the log's own block
+// is canonical. It is not withdrawn when the head or the safe block that
+// satisfied it is reorganised away later, and not when an operator rewinds
+// the chain, after which the Previous fields are empty although positions
+// were reported before.
 //
 // A sink must not commit or roll back the transaction, and must not perform
 // work whose effect outlives a rollback (network calls, notifications sent
 // directly). Side effects go through the Outbox.
 type LogSink interface {
 	Project(ctx context.Context, tx pgx.Tx, change Change) error
+}
+
+// LogRetry asks a LogRetrier to take up logs it had set aside for a chain. The
+// position fields are those of a LogBatch: the chain's recorded finalized
+// height and the block time of its recorded head.
+type LogRetry struct {
+	ChainID ChainID
+	// At is the time of the transaction on the service's clock.
+	At              time.Time
+	FinalizedKnown  bool
+	FinalizedNumber uint64
+	HeadTime        time.Time
+	// Limit is the largest number of logs to take up in this transaction.
+	Limit int
+}
+
+// LogRetrier is implemented by a sink that sets logs aside instead of failing
+// on them: the message projector quarantines a log it cannot decode. The
+// ingestion engine calls RetryLogs at the start of each run for a chain,
+// before it reads anything new, in transactions it opens like any write
+// transaction: after the fence check and with the chain's live cursor locked.
+// A retry therefore never overlaps a rollback of the same blocks.
+type LogRetrier interface {
+	// RetryLogs takes up at most Limit logs of the chain that are due to be
+	// tried again, in (block number, log index) order, and reports whether
+	// more are due. A log that can now be processed is processed exactly as
+	// if it had just arrived in a batch; one that cannot is left set aside
+	// and is not due again until there is a new reason to try it.
+	RetryLogs(ctx context.Context, tx pgx.Tx, retry LogRetry) (more bool, err error)
 }
 
 // NopSink is a LogSink that derives nothing. It is useful for running the

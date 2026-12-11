@@ -335,8 +335,8 @@ RETURNING id`, schemaTime).Scan(&incidentID)
 		mustExec(t, tx, `UPDATE incidents SET updated_at = $2 WHERE id = $1`, incidentID, later.Add(time.Second))
 	})
 	listener.expect("incident resolved", incidentHint, func(tx pgx.Tx) {
-		mustExec(t, tx, `UPDATE incidents SET status = 'resolved', resolved_at = $2, updated_at = $2 WHERE id = $1`,
-			incidentID, later.Add(time.Minute))
+		mustExec(t, tx, `UPDATE incidents SET status = 'resolved', resolution = 'cleared', resolved_at = $2,
+updated_at = $2 WHERE id = $1`, incidentID, later.Add(time.Minute))
 	})
 
 	const remote = "16015286601757825753"
@@ -347,8 +347,14 @@ RETURNING id`, schemaTime).Scan(&incidentID)
 chain_id, address, role, family, supported, type_and_version, origin, first_seen_at, last_seen_at
 ) VALUES ($1, $2, 'onramp', '2.0', TRUE, 'OnRamp 2.0.0', 'discovered', $3, $3)`, id, ramp, schemaTime)
 		mustExec(t, tx, `INSERT INTO lane_contracts (
-chain_id, role, remote_selector, address, active, watched, first_seen_at, last_seen_at
-) VALUES ($1, 'onramp', $2::numeric, $3, TRUE, TRUE, $4, $4)`, id, remote, ramp, schemaTime)
+chain_id, role, remote_selector, address, active, watched, confirmed, named_block_number, named_block_hash,
+first_seen_at, last_seen_at
+) VALUES ($1, 'onramp', $2::numeric, $3, TRUE, TRUE, FALSE, 118, $4, $5, $5)`,
+			id, remote, ramp, filled(32, 0x76), schemaTime)
+	})
+	listener.expect("lane contract confirmed", laneHint, func(tx pgx.Tx) {
+		mustExec(t, tx, `UPDATE lane_contracts SET confirmed = TRUE, named_block_number = NULL, named_block_hash = NULL
+WHERE chain_id = $1`, id)
 	})
 	listener.expect("lane status read and different", laneHint, func(tx pgx.Tx) {
 		mustExec(t, tx, `UPDATE lane_contracts SET enabled = TRUE, cursed = FALSE, globally_cursed = FALSE,
@@ -360,6 +366,15 @@ WHERE chain_id = $1`, id, later.Add(time.Minute))
 	})
 	listener.expect("lane cursed", laneHint, func(tx pgx.Tx) {
 		mustExec(t, tx, `UPDATE lane_contracts SET cursed = TRUE WHERE chain_id = $1`, id)
+	})
+	listener.expect("fee quoter gate read", laneHint, func(tx pgx.Tx) {
+		mustExec(t, tx, `UPDATE lane_contracts SET fee_quoter_enabled = FALSE WHERE chain_id = $1`, id)
+	})
+	listener.expect("router curse read", laneHint, func(tx pgx.Tx) {
+		mustExec(t, tx, `UPDATE lane_contracts SET router_cursed = TRUE WHERE chain_id = $1`, id)
+	})
+	listener.expect("lane contract removed", laneHint, func(tx pgx.Tx) {
+		mustExec(t, tx, `DELETE FROM lane_contracts WHERE chain_id = $1`, id)
 	})
 
 	listener.expect("a transaction that changes nothing", nil, func(tx pgx.Tx) {
@@ -421,25 +436,96 @@ updated_at) VALUES ($1, $2, $3, $4, '{}', 100, $5, $6, 100, 'active', $7, $7)`
 		expect(t, checkViolation, insertCursor, id, "live", "live", hash, nil, nil, schemaTime)
 		expect(t, "", insertCursor, id, "live", "live", hash, schemaTime, nil, schemaTime)
 		expect(t, "", insertCursor, id, "backfill/1", "backfill", hash, nil, 200, schemaTime)
+		expect(t, "", `UPDATE ingest_cursors SET created_head_time = $2 WHERE chain_id = $1 AND stream = 'backfill/1'`,
+			id, schemaTime)
+	})
+
+	t.Run("a resolved incident says why it was closed", func(t *testing.T) {
+		const insertIncident = `INSERT INTO incidents (
+kind, dedup_key, severity, status, title, summary, provenance, data_source, opened_at, updated_at, resolved_at,
+resolution) VALUES ('messages_delayed', $1, 'warning', $2, 'title', 'summary', 'inferred', 'simulated', $3, $3, $4, $5)`
+		expect(t, "", insertIncident, "open", "open", schemaTime, nil, nil)
+		expect(t, "", insertIncident, "cleared", "resolved", schemaTime, schemaTime, "cleared")
+		expect(t, "", insertIncident, "expired", "resolved", schemaTime, schemaTime, "expired")
+		expect(t, checkViolation, insertIncident, "no reason", "resolved", schemaTime, schemaTime, nil)
+		expect(t, checkViolation, insertIncident, "open with a reason", "open", schemaTime, nil, "cleared")
+		expect(t, checkViolation, insertIncident, "another reason", "resolved", schemaTime, schemaTime, "fixed")
+	})
+
+	t.Run("a contract carries only the references of its role", func(t *testing.T) {
+		const insertContract = `INSERT INTO contracts (
+chain_id, address, role, family, supported, origin, fee_quoter, arm_proxy, first_seen_at, last_seen_at
+) VALUES ($1, $2, $3, $4, TRUE, 'discovered', $5, $6, $7, $7)`
+		other := filled(20, 0xc0)
+		expect(t, "", insertContract, id, filled(20, 0xc1), "router", nil, nil, other, schemaTime)
+		expect(t, "", insertContract, id, filled(20, 0xc2), "onramp", "2.0", other, nil, schemaTime)
+		expect(t, "", insertContract, id, filled(20, 0xc3), "offramp", "1.6", nil, nil, schemaTime)
+		expect(t, checkViolation, insertContract, id, filled(20, 0xc4), "router", nil, other, nil, schemaTime)
+		expect(t, checkViolation, insertContract, id, filled(20, 0xc5), "onramp", "2.0", nil, other, schemaTime)
+		expect(t, checkViolation, insertContract, id, filled(20, 0xc6), "offramp", "1.6", other, nil, schemaTime)
+
+		// A contract that is not read says why, with one of the known reasons.
+		const insertUnsupported = `INSERT INTO contracts (
+chain_id, address, role, supported, unsupported_reason, origin, first_seen_at, last_seen_at
+) VALUES ($1, $2, 'offramp', $3, $4, 'discovered', $5, $5)`
+		for i, reason := range []string{"older_version", "unknown_version", "unreadable", "selector_mismatch"} {
+			expect(t, "", insertUnsupported, id, filled(20, byte(0xd0+i)), false, reason, schemaTime)
+		}
+		expect(t, checkViolation, insertUnsupported, id, filled(20, 0xd8), false, "other", schemaTime)
+		expect(t, checkViolation, insertUnsupported, id, filled(20, 0xd9), false, nil, schemaTime)
+		expect(t, checkViolation, insertUnsupported, id, filled(20, 0xda), true, "older_version", schemaTime)
+
+		// Only a Router records a read of its ramp list, and a read is recorded whole.
+		const readRamps = `UPDATE contracts SET ramps_read_block_number = $3, ramps_read_block_time = $4,
+ramps_read_at = $5 WHERE chain_id = $1 AND address = $2`
+		expect(t, "", readRamps, id, filled(20, 0xc1), 90, schemaTime, schemaTime)
+		expect(t, "", readRamps, id, filled(20, 0xc1), nil, nil, nil)
+		expect(t, checkViolation, readRamps, id, filled(20, 0xc1), 90, nil, schemaTime)
+		expect(t, checkViolation, readRamps, id, filled(20, 0xc1), 90, schemaTime, nil)
+		expect(t, checkViolation, readRamps, id, filled(20, 0xc1), nil, schemaTime, schemaTime)
+		expect(t, checkViolation, readRamps, id, filled(20, 0xc1), -1, schemaTime, schemaTime)
+		expect(t, checkViolation, readRamps, id, filled(20, 0xc3), 90, schemaTime, schemaTime)
+
+		const insertPair = `INSERT INTO lane_contracts (
+chain_id, role, remote_selector, address, active, watched, confirmed, named_block_number, named_block_hash,
+fee_quoter_enabled, first_seen_at, last_seen_at) VALUES ($1, $2, $3, $4, TRUE, TRUE, $5, $6, $7, $8, $9, $9)`
+		anchor := filled(32, 0xc7)
+		// A pair is confirmed, or it names the block of the read that is still to be checked.
+		expect(t, "", insertPair, id, "onramp", 11, filled(20, 0xc2), true, nil, nil, true, schemaTime)
+		expect(t, "", insertPair, id, "onramp", 12, filled(20, 0xc2), false, 40, anchor, nil, schemaTime)
+		expect(t, checkViolation, insertPair, id, "onramp", 13, filled(20, 0xc2), false, nil, nil, nil, schemaTime)
+		expect(t, checkViolation, insertPair, id, "onramp", 14, filled(20, 0xc2), true, 40, anchor, nil, schemaTime)
+		expect(t, checkViolation, insertPair, id, "onramp", 15, filled(20, 0xc2), false, 40, nil, nil, schemaTime)
+		// Only an OnRamp has a FeeQuoter gate.
+		expect(t, "", insertPair, id, "offramp", 11, filled(20, 0xc3), true, nil, nil, nil, schemaTime)
+		expect(t, checkViolation, insertPair, id, "offramp", 12, filled(20, 0xc3), true, nil, nil, true, schemaTime)
 	})
 
 	const insertSend = `INSERT INTO message_sends (
 chain_id, block_hash, log_index, block_number, block_time, tx_hash, onramp, version, message_id, source_selector,
 dest_selector, body_decoded, sequence_number, sender, receiver, fee_token, fee_amount, finality_mode, payload_length,
-canonical, orphaned_at, final, ready, ready_by, ready_block_number, observed_at, observed_source
+canonical, orphaned_at, final, ready, ready_by, ready_block_number, ready_head_time, ready_observed_at,
+ready_witnessed, observed_at, observed_source
 ) VALUES ($1, $2, 0, 50, $3, $4, $5, '2.0', $6, 3, 4, $7, $8, $9, $10, $11, 1000, 'finalized', $12,
-$13, $14, $15, $16, $17, $18, $3, 'live')`
+$13, $14, $15, $16, $17, $18, $19, $20, $21, $3, 'live')`
+	// A ready send carries the two times at which it was recorded ready; the
+	// cases below take them away one at a time through the returned slice.
+	const readyHeadTime, readyObservedAt, readyWitnessed = 18, 19, 20
 	send := func(block byte, decoded bool, canonical, final, ready bool, readyBy any, readyBlock any) []any {
-		var sequence, receiver, payload, orphanedAt any
+		var sequence, receiver, payload, orphanedAt, headTime, observedAt any
 		if decoded {
 			sequence, receiver, payload = 7, filled(20, 0xee), 0
 		}
 		if !canonical {
 			orphanedAt = schemaTime
 		}
+		if ready {
+			headTime, observedAt = schemaTime, schemaTime.Add(2*time.Second)
+		}
 		return []any{
 			id, filled(32, block), schemaTime, filled(32, 0x77), filled(20, 0x0a), filled(32, block), decoded, sequence,
 			filled(20, 0x5e), receiver, filled(20, 0xfe), payload, canonical, orphanedAt, final, ready, readyBy, readyBlock,
+			headTime, observedAt, false,
 		}
 	}
 
@@ -458,6 +544,23 @@ $13, $14, $15, $16, $17, $18, $3, 'live')`
 		expect(t, checkViolation, insertSend, send(0x14, true, true, false, false, "safe", nil)...)
 		// A row that is not canonical carries no facts.
 		expect(t, checkViolation, insertSend, send(0x15, true, false, true, true, "finalized", 60)...)
+		// A ready send says when it was recorded ready, on both clocks.
+		args := send(0x16, true, true, false, true, "depth", 55)
+		args[readyHeadTime] = nil
+		expect(t, checkViolation, insertSend, args...)
+		args = send(0x17, true, true, false, true, "depth", 55)
+		args[readyObservedAt] = nil
+		expect(t, checkViolation, insertSend, args...)
+		// A send that is not ready carries neither time, and was not seen to become ready.
+		args = send(0x18, true, true, false, false, nil, nil)
+		args[readyHeadTime] = schemaTime
+		expect(t, checkViolation, insertSend, args...)
+		args = send(0x19, true, true, false, false, nil, nil)
+		args[readyWitnessed] = true
+		expect(t, checkViolation, insertSend, args...)
+		args = send(0x1a, true, true, false, true, "depth", 55)
+		args[readyWitnessed] = true
+		expect(t, "", insertSend, args...)
 		// The same log is one row.
 		expect(t, "23505", insertSend, send(0x01, true, true, false, false, nil, nil)...)
 	})
@@ -485,8 +588,10 @@ message_id, state, version, source_selector, dest_selector, ordering_time, creat
 
 		const withSend = `INSERT INTO messages (
 message_id, state, version, source_selector, dest_selector, ordering_time, created_at, updated_at,
-send_chain_id, send_block_number, send_block_hash, send_log_index, send_tx_hash, sent_at, source_ready
-) VALUES ($1, $2, '2.0', 3, 4, $3, $3, $3, $4, 50, $5, 0, $5, $3, $6)`
+send_chain_id, send_block_number, send_block_hash, send_log_index, send_tx_hash, sent_at, source_ready,
+source_ready_head_time, source_ready_observed_at
+) VALUES ($1, $2, '2.0', 3, 4, $3, $3, $3, $4, 50, $5, 0, $5, $3, $6,
+CASE WHEN $6 THEN $3::timestamptz END, CASE WHEN $6 THEN $3::timestamptz END)`
 		hash := filled(32, 0x50)
 		expect(t, "", withSend, filled(32, 0x41), "sent", schemaTime, id, hash, false)
 		expect(t, "", withSend, filled(32, 0x42), "source_finalized", schemaTime, id, hash, true)
@@ -495,6 +600,15 @@ send_chain_id, send_block_number, send_block_hash, send_log_index, send_tx_hash,
 		expect(t, checkViolation, withSend, filled(32, 0x44), "source_finalized", schemaTime, id, hash, false)
 		// A send is not a commit.
 		expect(t, checkViolation, withSend, filled(32, 0x45), "committed", schemaTime, id, hash, true)
+
+		// A ready summary says when the send was recorded ready, on both clocks; one that is not says nothing.
+		const readyTimes = `UPDATE messages SET source_ready_head_time = $2, source_ready_observed_at = $3,
+source_ready_witnessed = $4 WHERE message_id = $1`
+		expect(t, checkViolation, readyTimes, filled(32, 0x42), nil, schemaTime, false)
+		expect(t, checkViolation, readyTimes, filled(32, 0x42), schemaTime, nil, false)
+		expect(t, "", readyTimes, filled(32, 0x42), schemaTime, schemaTime, true)
+		expect(t, checkViolation, readyTimes, filled(32, 0x41), schemaTime, schemaTime, false)
+		expect(t, checkViolation, readyTimes, filled(32, 0x41), nil, nil, true)
 
 		const withExecution = `INSERT INTO messages (
 message_id, state, version, source_selector, dest_selector, ordering_time, created_at, updated_at,
@@ -538,6 +652,9 @@ last_failed_at) VALUES ($1, $2, $3, 90, $4, $5, $6, 'detail', 1, $7, $7)`
 		expect(t, "", quarantine, id, block, 4, filled(20, 0x0f), filled(32, 0x92), "layout", schemaTime)
 		// A reason the decoder does not have.
 		expect(t, checkViolation, quarantine, id, block, 4, filled(20, 0x0f), filled(32, 0x92), "unknown", schemaTime)
+		// A commit root wider than the service follows is a reason of its own.
+		expect(t, "", `UPDATE decode_failures SET reason = 'root_span', retry_requested = TRUE
+WHERE chain_id = $1 AND block_hash = $2 AND log_index = 4`, id, block)
 		// A log that is not stored cannot be quarantined.
 		expect(t, "23503", quarantine, id, block, 5, filled(20, 0x0f), filled(32, 0x92), "layout", schemaTime)
 

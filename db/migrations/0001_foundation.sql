@@ -129,6 +129,10 @@ CREATE TABLE ingest_cursors (
     -- The block time of from_block. A live stream always has it: it is where
     -- the service's knowledge of the chain begins.
     from_block_time TIMESTAMPTZ,
+    -- The block time of the chain's recorded head when the stream was
+    -- created; NULL when no head was recorded then. A backfill stream reads
+    -- blocks at or below that head, so no block of its range is newer.
+    created_head_time TIMESTAMPTZ,
     to_block      BIGINT,
     next_block    BIGINT      NOT NULL,
     status        TEXT        NOT NULL CHECK (status IN ('active', 'complete', 'halted')),
@@ -247,7 +251,12 @@ CREATE TABLE incidents (
     opened_at   TIMESTAMPTZ NOT NULL,
     updated_at  TIMESTAMPTZ NOT NULL,
     resolved_at TIMESTAMPTZ,
-    CHECK ((status = 'resolved') = (resolved_at IS NOT NULL))
+    -- Why a resolved incident was closed. 'cleared': the condition no longer
+    -- holds. 'expired': it still held when its evidence grew older than the
+    -- rule looks back; nothing was fixed.
+    resolution  TEXT        CHECK (resolution IN ('cleared', 'expired')),
+    CHECK ((status = 'resolved') = (resolved_at IS NOT NULL)),
+    CHECK ((status = 'resolved') = (resolution IS NOT NULL))
 );
 
 CREATE UNIQUE INDEX incidents_one_open ON incidents (kind, dedup_key) WHERE status = 'open';

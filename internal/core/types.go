@@ -211,9 +211,13 @@ func (l Log) Topic0() (Hash, bool) {
 // matches when its address is in Addresses and its first topic is in Topic0.
 // An empty Topic0 matches every event of the listed contracts. An empty
 // Addresses list is invalid: the indexer never asks a node for "all logs".
+//
+// The JSON form is part of the contract: a cursor stores the normalised
+// filter it reads with, and readers of that column look addresses up in it.
+// Addresses and topics are lowercase 0x hex strings.
 type LogFilter struct {
-	Addresses []Address
-	Topic0    []Hash
+	Addresses []Address `json:"addresses"`
+	Topic0    []Hash    `json:"topic0"`
 }
 
 // Normalize returns a copy with both lists sorted and de-duplicated, so that

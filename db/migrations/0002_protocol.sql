@@ -28,7 +28,19 @@ CREATE TABLE contracts (
     -- a Router and for a ramp whose family could not be established.
     family             TEXT        CHECK (family IN ('1.6', '2.0')),
     supported          BOOLEAN     NOT NULL,
-    unsupported_reason TEXT,
+    -- Why a contract is not read:
+    --   older_version     a ramp of CCIP 1.5 or earlier. It carries messages
+    --                     of another format and cannot execute one of the
+    --                     families that are read.
+    --   unknown_version   it reports a type or version that is not known.
+    --   unreadable        typeAndVersion() failed or did not parse.
+    --   selector_mismatch it names another chain selector than the one
+    --                     configured for the chain it is on.
+    -- While the Router names an OffRamp that is unsupported for any reason
+    -- but the first, messages from that source are not judged late: they may
+    -- be executed where the service cannot see it.
+    unsupported_reason TEXT        CHECK (unsupported_reason IN
+                           ('older_version', 'unknown_version', 'unreadable', 'selector_mismatch')),
     -- typeAndVersion() as the contract reported it; NULL when the call failed.
     type_and_version   TEXT,
     -- The contract this ramp asks about curses (getStaticConfig().rmnRemote).
@@ -37,6 +49,22 @@ CREATE TABLE contracts (
     -- the block it was read at. NULL: not known.
     manual_execution_threshold_seconds BIGINT CHECK (manual_execution_threshold_seconds >= 0),
     manual_execution_threshold_block   BIGINT CHECK (manual_execution_threshold_block >= 0),
+    -- OnRamp: the FeeQuoter it asks for the fee of a send (the first field of
+    -- getDynamicConfig()), as last read, when that contract reports itself as
+    -- a FeeQuoter of a supported version. A send reverts unless the FeeQuoter
+    -- has the destination enabled as well. NULL: not known.
+    fee_quoter         BYTEA       CHECK (octet_length(fee_quoter) = 20),
+    -- Router: the contract it asks about a global curse (getArmProxy()), as
+    -- last read. NULL: not known.
+    arm_proxy          BYTEA       CHECK (octet_length(arm_proxy) = 20),
+    -- Router: the last read of its list of OffRamps (getOffRamps()) after
+    -- which every pair it named was on record: the block the read was made
+    -- at, that block's time, and the service's clock. The service knows
+    -- nothing of an OffRamp the Router has named since, so it has seen the
+    -- chain's executions only up to here. NULL: no such read yet.
+    ramps_read_block_number BIGINT      CHECK (ramps_read_block_number >= 0),
+    ramps_read_block_time   TIMESTAMPTZ,
+    ramps_read_at           TIMESTAMPTZ,
     -- 'discovered' through the Router, or 'configured' by the operator.
     origin             TEXT        NOT NULL CHECK (origin IN ('discovered', 'configured')),
     first_seen_at      TIMESTAMPTZ NOT NULL,
@@ -44,7 +72,12 @@ CREATE TABLE contracts (
     PRIMARY KEY (chain_id, address),
     CHECK (supported = (unsupported_reason IS NULL)),
     CHECK (NOT supported OR role = 'router' OR family IS NOT NULL),
-    CHECK ((manual_execution_threshold_seconds IS NULL) = (manual_execution_threshold_block IS NULL))
+    CHECK ((manual_execution_threshold_seconds IS NULL) = (manual_execution_threshold_block IS NULL)),
+    CHECK (fee_quoter IS NULL OR role = 'onramp'),
+    CHECK (arm_proxy IS NULL OR role = 'router'),
+    CHECK (ramps_read_block_number IS NULL OR role = 'router'),
+    CHECK ((ramps_read_block_number IS NULL) = (ramps_read_block_time IS NULL)),
+    CHECK ((ramps_read_block_number IS NULL) = (ramps_read_at IS NULL))
 );
 
 -- Which ramp serves which remote chain, and what the ramp last said about
@@ -61,14 +94,36 @@ CREATE TABLE lane_contracts (
     -- The Router named this pair at the last discovery. A pair it no longer
     -- names is kept: an execution can still arrive on an OffRamp afterwards.
     active              BOOLEAN       NOT NULL,
+    -- Discovery reads the Router at the newest block, which can still be
+    -- replaced. A pair is confirmed once the Router named it at a final
+    -- block: in a read made at the chain's final block, or in the read that
+    -- found it, when that read's block has become final with the same hash.
+    -- Until then named_block is the block of the read that is still to be
+    -- checked, and the pair's ramp is not followed. A pair the operator
+    -- configured is confirmed from the start. A pair that was named only on
+    -- a block that was replaced is deleted.
+    confirmed           BOOLEAN       NOT NULL,
+    named_block_number  BIGINT        CHECK (named_block_number >= 0),
+    named_block_hash    BYTEA         CHECK (octet_length(named_block_hash) = 32),
     -- The status below is read only for watched pairs.
     watched             BOOLEAN       NOT NULL,
-    -- The answers of the last status check, read at status_block_number.
+    -- The answers of the last status check, read at status_block_number, one
+    -- column per contract that can stop the lane on this side:
+    --   enabled             the ramp's own configuration for the remote chain
+    --   fee_quoter_enabled  OnRamp side only: the ramp's FeeQuoter has the
+    --                       destination enabled
+    --   cursed              the ramp's RMN contract reports a curse on the
+    --                       remote chain
+    --   globally_cursed     the ramp's RMN contract reports a global curse
+    --   router_cursed       the contract the Router asks reports a global
+    --                       curse
     -- NULL means "not known": never read, or the call failed, with the reason
     -- in status_error. NULL is never to be taken for enabled or not cursed.
     enabled             BOOLEAN,
+    fee_quoter_enabled  BOOLEAN,
     cursed              BOOLEAN,
     globally_cursed     BOOLEAN,
+    router_cursed       BOOLEAN,
     status_block_number BIGINT        CHECK (status_block_number >= 0),
     status_checked_at   TIMESTAMPTZ,
     status_error        TEXT,
@@ -76,7 +131,10 @@ CREATE TABLE lane_contracts (
     last_seen_at        TIMESTAMPTZ   NOT NULL,
     PRIMARY KEY (chain_id, role, remote_selector, address),
     FOREIGN KEY (chain_id, address) REFERENCES contracts (chain_id, address),
-    CHECK (status_block_number IS NULL OR status_checked_at IS NOT NULL)
+    CHECK (status_block_number IS NULL OR status_checked_at IS NOT NULL),
+    CHECK (fee_quoter_enabled IS NULL OR role = 'onramp'),
+    CHECK ((named_block_number IS NULL) = (named_block_hash IS NULL)),
+    CHECK (confirmed = (named_block_number IS NULL))
 );
 
 CREATE INDEX lane_contracts_remote ON lane_contracts (remote_selector);
@@ -103,13 +161,12 @@ CREATE INDEX lanes_dest ON lanes (dest_selector);
 --
 -- Common columns:
 --   canonical, orphaned_at  as on raw_logs.
---   final, final_at         the block is at or below the chain's recorded
---                           finalized block. final_at is the service's clock
---                           when it saw that happen, and NULL when the row
---                           was already final when first read.
+--   final                   the block is at or below the chain's recorded
+--                           finalized block.
 --   observed_at, _source    the transaction that first stored the row.
--- Facts are cleared when a row stops being canonical, and a row that becomes
--- canonical again starts without them.
+-- A fact is the record of an observation and stands while the row is
+-- canonical. Facts are cleared when a row stops being canonical, and a row
+-- that becomes canonical again starts without them.
 
 -- CCIPMessageSent, on the source chain.
 CREATE TABLE message_sends (
@@ -150,24 +207,32 @@ CREATE TABLE message_sends (
     canonical          BOOLEAN       NOT NULL DEFAULT TRUE,
     orphaned_at        TIMESTAMPTZ,
     final              BOOLEAN       NOT NULL DEFAULT FALSE,
-    final_at           TIMESTAMPTZ,
     -- The source-side condition the message asked for has been reached:
     -- which condition was met, and the recorded block that met it (the
     -- finalized or safe block, or the head for a depth). A send that is final
     -- is ready, so a statement that makes a send final makes it ready too.
     ready              BOOLEAN       NOT NULL DEFAULT FALSE,
-    ready_at           TIMESTAMPTZ,
     ready_by           TEXT          CHECK (ready_by IN ('finalized', 'safe', 'depth')),
     ready_block_number BIGINT        CHECK (ready_block_number >= 0),
+    -- When the service recorded that, on two clocks: the block time of the
+    -- chain's recorded head at that moment, and the service's own clock.
+    ready_head_time    TIMESTAMPTZ,
+    ready_observed_at  TIMESTAMPTZ,
+    -- The moment lies between two consecutive recorded positions of the
+    -- chain: the condition did not hold at the earlier one. Without it the
+    -- send was already ready when the service first looked, and both times
+    -- are upper bounds that may lie far above the true one.
+    ready_witnessed    BOOLEAN       NOT NULL DEFAULT FALSE,
     observed_at        TIMESTAMPTZ   NOT NULL,
     observed_source    TEXT          NOT NULL CHECK (observed_source IN ('live', 'backfill', 'reconcile')),
     PRIMARY KEY (chain_id, block_hash, log_index),
     CHECK (canonical = (orphaned_at IS NULL)),
     CHECK (canonical OR NOT (final OR ready)),
-    CHECK (final OR final_at IS NULL),
-    CHECK (ready OR ready_at IS NULL),
     CHECK (ready = (ready_by IS NOT NULL)),
     CHECK (ready = (ready_block_number IS NOT NULL)),
+    CHECK (ready = (ready_head_time IS NOT NULL)),
+    CHECK (ready = (ready_observed_at IS NOT NULL)),
+    CHECK (ready OR NOT ready_witnessed),
     CHECK (ready OR NOT final),
     CHECK ((finality_mode = 'depth') = (finality_depth > 0)),
     CHECK (body_decoded OR (sequence_number IS NULL AND receiver IS NULL AND payload_length IS NULL)),
@@ -226,13 +291,11 @@ CREATE TABLE message_executions (
     canonical          BOOLEAN       NOT NULL DEFAULT TRUE,
     orphaned_at        TIMESTAMPTZ,
     final              BOOLEAN       NOT NULL DEFAULT FALSE,
-    final_at           TIMESTAMPTZ,
     observed_at        TIMESTAMPTZ   NOT NULL,
     observed_source    TEXT          NOT NULL CHECK (observed_source IN ('live', 'backfill', 'reconcile')),
     PRIMARY KEY (chain_id, block_hash, log_index),
     CHECK (canonical = (orphaned_at IS NULL)),
     CHECK (canonical OR NOT final),
-    CHECK (final OR final_at IS NULL),
     CHECK ((enrichment = 'done') = (enriched_at IS NOT NULL))
 );
 
@@ -275,14 +338,12 @@ CREATE TABLE commit_roots (
     canonical       BOOLEAN       NOT NULL DEFAULT TRUE,
     orphaned_at     TIMESTAMPTZ,
     final           BOOLEAN       NOT NULL DEFAULT FALSE,
-    final_at        TIMESTAMPTZ,
     observed_at     TIMESTAMPTZ   NOT NULL,
     observed_source TEXT          NOT NULL CHECK (observed_source IN ('live', 'backfill', 'reconcile')),
     PRIMARY KEY (chain_id, block_hash, log_index, root_index),
     CHECK (max_seq_nr >= min_seq_nr),
     CHECK (canonical = (orphaned_at IS NULL)),
-    CHECK (canonical OR NOT final),
-    CHECK (final OR final_at IS NULL)
+    CHECK (canonical OR NOT final)
 );
 
 -- The roots that cover a sequence number: max_seq_nr >= n, then filter on
@@ -331,9 +392,12 @@ CREATE TABLE messages (
     finality_depth      INTEGER,
     source_final        BOOLEAN       NOT NULL DEFAULT FALSE,
     source_ready        BOOLEAN       NOT NULL DEFAULT FALSE,
-    -- When the service saw the send become ready; NULL when it did not see
-    -- it happen.
-    source_ready_at     TIMESTAMPTZ,
+    -- When the service recorded the send ready, on the source chain's clock
+    -- and on its own, and whether it saw the send become ready (the columns
+    -- of the same names on message_sends).
+    source_ready_head_time   TIMESTAMPTZ,
+    source_ready_observed_at TIMESTAMPTZ,
+    source_ready_witnessed   BOOLEAN  NOT NULL DEFAULT FALSE,
 
     -- The first commit root that covers the message (CCIP 1.6).
     commit_chain_id     BIGINT        REFERENCES chains (chain_id),
@@ -363,7 +427,8 @@ CREATE TABLE messages (
     -- At least one event row of the message is not canonical.
     reorged             BOOLEAN       NOT NULL DEFAULT FALSE,
     -- Things the protocol rules out and the fold saw anyway:
-    -- 'duplicate_send', 'selector_mismatch', 'multiple_success'.
+    -- 'duplicate_send', 'selector_mismatch', 'version_mismatch',
+    -- 'multiple_success'.
     anomalies           TEXT[]        NOT NULL DEFAULT '{}',
     -- The block time of the send, or of the first attempt when the send was
     -- not observed. Lists are ordered by (ordering_time, message_id).
@@ -381,7 +446,9 @@ CREATE TABLE messages (
     CHECK ((exec_chain_id IS NULL) = (exec_time IS NULL)),
     CHECK ((exec_chain_id IS NULL) = (exec_success IS NULL)),
     CHECK (failed_attempts <= attempts),
-    CHECK (source_ready OR source_ready_at IS NULL),
+    CHECK (source_ready = (source_ready_head_time IS NOT NULL)),
+    CHECK (source_ready = (source_ready_observed_at IS NOT NULL)),
+    CHECK (source_ready OR NOT source_ready_witnessed),
     CHECK (source_ready OR NOT source_final),
     -- The state is the highest that has evidence, and it has that evidence.
     CHECK (state IS NULL OR state <> 'executed' OR exec_success IS TRUE),
@@ -399,20 +466,34 @@ CREATE INDEX messages_lane_order ON messages (source_selector, dest_selector, or
 CREATE INDEX messages_dest_order ON messages (dest_selector, ordering_time, message_id);
 CREATE INDEX messages_sender_order ON messages (sender, ordering_time, message_id);
 CREATE INDEX messages_receiver_order ON messages (receiver, ordering_time, message_id);
+CREATE INDEX messages_state_order ON messages (state, ordering_time, message_id);
+CREATE INDEX messages_version_order ON messages (version, ordering_time, message_id);
 CREATE INDEX messages_updated ON messages (updated_at, message_id);
 -- Messages seen on the canonical chain and not yet executed, oldest first per
--- lane: what the detection rules and the lateness filters read.
+-- lane: what the lateness filters read.
 CREATE INDEX messages_pending ON messages (dest_selector, source_selector, ordering_time, message_id)
     WHERE state IN ('sent', 'source_finalized', 'committed', 'failed');
+-- What the detection rules select, per lane and oldest first: ready messages
+-- that are not executed, by the time the lateness clock started, and failed
+-- messages, by the time of the failure.
+CREATE INDEX messages_ready_pending
+    ON messages (source_selector, dest_selector, source_ready_head_time, message_id)
+    WHERE source_ready AND state IN ('source_finalized', 'committed', 'failed');
+CREATE INDEX messages_failed ON messages (source_selector, dest_selector, exec_time, message_id)
+    WHERE state = 'failed';
 -- The 1.6 messages a commit root covers.
 CREATE INDEX messages_sequence ON messages (dest_selector, source_selector, sequence_number)
     WHERE version = '1.6';
 CREATE INDEX messages_commit_tx ON messages (commit_tx_hash) WHERE commit_tx_hash IS NOT NULL;
 -- Latency statistics over a window: a message counts in the window in which
--- the later end of the measured interval falls.
-CREATE INDEX messages_executed ON messages (exec_time) WHERE state = 'executed';
-CREATE INDEX messages_ready_seen ON messages (source_ready_at) WHERE source_ready_at IS NOT NULL;
-CREATE INDEX messages_committed ON messages (committed_at) WHERE committed_at IS NOT NULL;
+-- the later end of the measured interval falls. The indexes lead with the
+-- lane; statistics over all lanes are computed lane by lane.
+CREATE INDEX messages_executed ON messages (source_selector, dest_selector, exec_time)
+    WHERE state = 'executed';
+CREATE INDEX messages_ready_seen ON messages (source_selector, dest_selector, source_ready_head_time)
+    WHERE source_ready_witnessed;
+CREATE INDEX messages_committed ON messages (source_selector, dest_selector, committed_at)
+    WHERE committed_at IS NOT NULL;
 
 -- A placeholder must not survive its transaction. The check is deferred to
 -- commit, is queued only for rows written without a state, and looks at the
@@ -451,9 +532,13 @@ CREATE TABLE decode_failures (
     address         BYTEA       NOT NULL CHECK (octet_length(address) = 20),
     topic0          BYTEA       CHECK (octet_length(topic0) = 32),
     reason          TEXT        NOT NULL
-                    CHECK (reason IN ('topics', 'layout', 'message_id', 'mismatch', 'value', 'chain_selector')),
+                    CHECK (reason IN ('topics', 'layout', 'message_id', 'mismatch', 'value', 'chain_selector',
+                                      'root_span')),
     detail          TEXT        NOT NULL,
     decoder_version INTEGER     NOT NULL CHECK (decoder_version > 0),
+    -- An operator asked for the log to be decoded again, whatever version
+    -- refused it. Cleared when it has been tried.
+    retry_requested BOOLEAN     NOT NULL DEFAULT FALSE,
     first_failed_at TIMESTAMPTZ NOT NULL,
     last_failed_at  TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (chain_id, block_hash, log_index),
@@ -462,6 +547,10 @@ CREATE TABLE decode_failures (
 );
 
 CREATE INDEX decode_failures_version ON decode_failures (chain_id, decoder_version);
+CREATE INDEX decode_failures_requested ON decode_failures (chain_id) WHERE retry_requested;
+-- Whether a chain holds a quarantined log of a given event: while it holds
+-- one of an execution event, no message bound for it is judged late.
+CREATE INDEX decode_failures_event ON decode_failures (chain_id, topic0);
 
 -- ---------------------------------------------------------------------------
 -- Change notifications
@@ -510,10 +599,17 @@ $$;
 
 CREATE FUNCTION notify_lane_hint() RETURNS trigger
 LANGUAGE plpgsql AS $$
+DECLARE
+    pair lane_contracts%ROWTYPE;
 BEGIN
+    IF TG_OP = 'DELETE' THEN
+        pair := OLD;
+    ELSE
+        pair := NEW;
+    END IF;
     PERFORM pg_notify('sentinel_events',
-        json_build_object('topic', 'lane', 'chainId', NEW.chain_id, 'role', NEW.role,
-                          'remote', NEW.remote_selector::text)::text);
+        json_build_object('topic', 'lane', 'chainId', pair.chain_id, 'role', pair.role,
+                          'remote', pair.remote_selector::text)::text);
     RETURN NULL;
 END;
 $$;
@@ -561,8 +657,13 @@ CREATE TRIGGER lane_contracts_hint_insert AFTER INSERT ON lane_contracts
 CREATE TRIGGER lane_contracts_hint_update AFTER UPDATE ON lane_contracts
     FOR EACH ROW
     WHEN (OLD.active IS DISTINCT FROM NEW.active
+          OR OLD.confirmed IS DISTINCT FROM NEW.confirmed
           OR OLD.enabled IS DISTINCT FROM NEW.enabled
+          OR OLD.fee_quoter_enabled IS DISTINCT FROM NEW.fee_quoter_enabled
           OR OLD.cursed IS DISTINCT FROM NEW.cursed
           OR OLD.globally_cursed IS DISTINCT FROM NEW.globally_cursed
+          OR OLD.router_cursed IS DISTINCT FROM NEW.router_cursed
           OR OLD.status_error IS DISTINCT FROM NEW.status_error)
     EXECUTE FUNCTION notify_lane_hint();
+CREATE TRIGGER lane_contracts_hint_delete AFTER DELETE ON lane_contracts
+    FOR EACH ROW EXECUTE FUNCTION notify_lane_hint();

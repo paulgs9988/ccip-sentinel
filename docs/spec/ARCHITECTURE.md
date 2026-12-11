@@ -120,11 +120,12 @@ YAML configuration file onto those structs is the job of `cmd/sentinel` and `int
 ## 4. Process model
 
 There is one binary, `sentinel`, with subcommands: `version`, `migrate up|status`, `config check`, `run`,
-`chain inspect`, `chain resume` and `decode retry`. `run` starts the roles named by `--roles` (default: all): `indexer`
-(contract discovery, chain engines, reconcilers and the retention job), `alerts` (detectors and delivery), `api`.
-`chain inspect` and `chain resume` are the operator commands for a chain that halted on a finality violation (7.7);
-`decode retry` decodes quarantined logs again (20.7). Every process serves liveness, readiness and `/metrics` on its
-HTTP listener; the `/api/v1` operations are served by the `api` role.
+`chain inspect`, `chain resume`, `decode retry` and `live-check`. `run` starts the roles named by `--roles` (default:
+all): `indexer` (contract discovery, chain engines, reconcilers and the retention job), `alerts` (detectors and
+delivery), `api`. `chain inspect` and `chain resume` are the operator commands for a chain that halted on a finality
+violation (7.7); `decode retry` decodes quarantined logs again (20.7); `live-check` reads from the configured
+endpoints without a database and reports what it found (32.5). Every process serves liveness, readiness and
+`/metrics` on its HTTP listener; the `/api/v1` operations are served by the `api` role.
 
 Any number of processes may run at once. The API role is stateless. For the indexer role, a lease per chain decides
 which process ingests that chain (section 9); the others stand by and take over when the lease expires. The alert
@@ -400,14 +401,17 @@ another.
    the caller sees a head below its own position.
 4. If the window is empty, there is nothing more to check.
 5. If the head is below the stored tip, the upstream is behind. Compare the newest stored block at or below the head: a
-   match means "no reorganisation visible from here", and the observation is returned as it is (the caller treats it as
-   stale); a mismatch is handled as in step 7. When no stored block is at or below the head, step 3 has compared `R`,
-   and the observation is returned as it is.
+   match means "no reorganisation visible from here", and the observation is returned (the caller treats it as stale,
+   7.2); a mismatch is handled as in step 7. When no stored block is at or below the head, step 3 has compared `R`.
+   An observation from behind moves the finalized block only to where the stored blocks are known to follow: its
+   finalized block is the upstream's when that lies at or below the stored block that matched, and `R`, with the
+   recorded hash and time, in every other case. Above the block that was compared the upstream may be on another fork,
+   and a finalized block taken from there would not be an ancestor of the stored blocks above it.
 6. Otherwise compare the block at the tip's height with the tip. Equal hash: no reorganisation.
 7. On a mismatch, walk the window downwards in batches (`BlockWindow.Descending`, `HeadersByNumbers`) to the first
    stored block whose hash still matches. That block is the `Ancestor`. The batches grow: 1, 4, 16, and from then on
-   `chain.WalkBatchSize` stored blocks. Most reorganisations are a block or two deep, and finding that out should not
-   cost a rate-limited endpoint 64 headers. If no stored block matches, the ancestor is the recorded finalized block,
+   `chain.WalkBatchSize` stored blocks, and none is larger than `WalkBatchSize`. Most reorganisations are a block or
+   two deep, and finding that out should not cost a rate-limited endpoint 64 headers. If no stored block matches, the ancestor is the recorded finalized block,
    provided its hash still matches; if it does not, `BeyondFinality`. `Orphaned` is every stored block above the
    ancestor.
 
@@ -448,7 +452,9 @@ Progress is kept per chain in `ingest_cursors`.
   in), and when the log filter gains addresses (7.5).
 
 Backfill streams only ever read blocks at or below the recorded finalized block, so they never interact with
-reorganisations.
+reorganisations. A backfill stream keeps the block time of the chain's recorded head at the moment it was created
+(`created_head_time`): no block of its range is newer, which is what lets 25.1 say which messages the unread part of
+the range can still concern.
 
 ### 7.2 The live cycle
 
@@ -457,8 +463,9 @@ The engine for a chain runs this loop while it holds the chain's lease.
 1. `Pin` a provider. On `ErrNoProvider`, back off and try again; once this has lasted `DegradedAfter` the chain is
    `degraded` and an `all_providers_down` incident stays open until a pin succeeds.
 2. `Observe`. On error, back off (capped exponential with jitter) and retry. If the observation is stale (head below the
-   stored tip, no reorganisation), record it, and after `StaleObservations` in a row release the pin so that the pool
-   can choose again.
+   stored tip, no reorganisation), count it and wait for the next poll: nothing is written from a stale observation,
+   and no position is recorded from it. After `StaleObservations` in a row release the pin so that the pool can choose
+   again.
 3. If the observation carries a `Reorg`, run the rollback transaction (7.4) and start the loop again.
 4. Choose a range: `from = next_block`, `to = min(head, from + span - 1)`. If `from > head`, record the position (7.3)
    and wait for the next poll.
@@ -486,22 +493,24 @@ One transaction per range, `READ COMMITTED`, in this order (the order is the loc
 1. `LeaseManager.CheckFence(tx, lease)` with the engine's lease on `ingest/<chain id>`. `ErrFenced` ends the engine:
    another process owns the chain now, or an operator revoked the lease (7.7).
 2. `SELECT ... FROM ingest_cursors WHERE chain_id = $1 AND stream = 'live' FOR UPDATE`. `next_block` must equal `from`
-   and the stream must be `active`; otherwise roll back and start the cycle from fresh state.
+   and the stream must be `active`; otherwise roll back and start the cycle from fresh state. The cursor's filter
+   fingerprint must be that of the filter the range was read with; otherwise roll back and end the run (7.5).
 3. `BlockWindowWriter.Append` the log-block headers and the anchor that lie above the finalized block.
 4. Insert the logs: `INSERT ... ON CONFLICT (chain_id, block_hash, log_index) DO UPDATE SET canonical = TRUE,
    orphaned_at = NULL WHERE NOT raw_logs.canonical`. A log that is already stored and canonical is left alone; a log
    whose block was orphaned and is canonical again is restored.
 5. `BlockWindowWriter.SetPosition`, and `SetStatus` when the status changed.
-6. `LogSink.Project`, once, with a `core.Change` that carries the batch (every log of the range, new or not, and the
-   finalized height) and the position just recorded (head, safe and finalized blocks, the finalized block recorded
-   before, and when the previous position was recorded).
+6. `LogSink.Project`, once, with a `core.Change` that carries the batch (every log of the range, new or not, with the
+   recorded finalized height and the block time of the recorded head) and the position just recorded (head, safe and
+   finalized blocks, the same three of the position recorded before, and when that one was recorded).
 7. If the finalized block advanced: `BlockWindowWriter.Prune` through the finalized height.
 8. Advance the cursor to `to + 1`.
 9. Commit.
 
 When there is nothing to read (`from > head`) the engine still records the position, in a transaction that consists of
 steps 1, 2, 5, 6, 7 and 9, at most once per poll; its `Change` has no batch. A backfill segment is written by the same
-transaction without steps 3, 5 and 7, against its own cursor, and its `Change` has no position.
+transaction without steps 3, 5 and 7, against its own cursor, and its `Change` has no position: its batch carries the
+finalized height and the head's block time as `chain_state` holds them in that transaction.
 
 The sink is called once per transaction, with everything the transaction changes for the chain, so that it can take
 its own locks in one pass after the engine's (22.4). No transaction of the engine calls it twice.
@@ -548,9 +557,10 @@ finality policy is too optimistic for this chain, or the chain really did replac
 out the provider. It asks for a second opinion (`PinOther`) and observes again through that provider. The opinion of a
 provider that is behind settles nothing, because it may simply not have seen the replacement yet: the second provider
 counts only if its head is not older than the first provider's head by more than `MaxHeadLag`, measured on block
-timestamps. One that is behind is released and the next is asked (`PinOther` avoiding both). A provider agrees with the
-record when its observation reports no reorganisation beyond finality: such an observation has compared the recorded
-finalized block, or a stored block that descends from it, with what the provider serves (6.3). What the provider's own
+timestamps, and its head is at or above the recorded finalized block. One that is behind is released and the next is
+asked (`PinOther` avoiding both). A provider agrees with the record when its observation reports no reorganisation
+beyond finality: with its head at or above the recorded finalized block, such an observation has compared that block,
+or a stored block that descends from it, with what the provider serves (6.3). What the provider's own
 `finalized` tag says plays no part, because a tag that is behind contradicts nothing.
 
 - A current second provider agrees with the recorded finalized block: the first one was wrong. `Distrust` it, keep
@@ -567,14 +577,24 @@ finalized block, or a stored block that descends from it, with what the provider
 ### 7.5 Filters
 
 A chain's `core.LogFilter` is the set of contract addresses and event signatures to index. It is given to the engine
-each time it starts running under a newly acquired lease, and it comes from contract discovery (21.2); when discovery
-changes it, the engine is stopped and started again with the new one. The filter's fingerprint is stored with the live
-cursor. When the filter an engine is started with differs from the stored one:
+each time it starts running under a newly acquired lease, and it comes from contract discovery (21.2). It always has
+at least one address: a chain whose discovery has confirmed no contract yet has no engine. The filter is stored with
+the live cursor, normalised and in the JSON form of `core.LogFilter` (25.1 looks addresses up in it), together with
+its fingerprint. When the filter an engine is started with differs from the stored one:
 
 - addresses or signatures were only removed: store the new filter, nothing else;
 - otherwise: in one transaction store the new filter on the live cursor and create backfill streams over
   `[live.from_block, live.next_block - 1]`, with a filter of just the added addresses when the signatures are
   unchanged, and the whole new filter when they are not.
+
+A run of the engine reads with one filter from beginning to end. When discovery changes the filter, the run is
+cancelled and **joined**: its live loop, its backfill workers, its reconciler and its enrichment worker have all
+returned, and the lease has been released, before the next run stores the new filter. A write of the old run can
+therefore not commit after the new filter was stored, which would move the cursor past blocks that were read without
+the new addresses and are not in the backfill range either. Two checks stand behind the join, for the cases it cannot
+cover (a second process, a defect): the next run holds the lease under a new fencing token, so a late write fails its
+fence check; and every write transaction of the live loop and of the reconciler compares the fingerprint on the live
+cursor, which it has locked, with that of the filter it read with, and rolls back when they differ.
 
 Backfill reads only final blocks, so the logs of a newly added address in blocks that are not yet final are picked up
 as those blocks become final. This is the one situation in which a log is knowingly discovered late, it lasts for one
@@ -608,8 +628,9 @@ Nothing in the engine queues without bound, and every stage waits for the one af
 ### 7.7 Status, halting and resuming
 
 `chain_state.status` is `syncing` while the live stream is more than `LiveLagBlocks` behind the head, `live` otherwise,
-`degraded` when no observation has succeeded for `DegradedAfter` or the head has not advanced for `HeadStallAfter`
-(zero turns that check off), and `halted` while the live stream is halted. It is `unknown`, with the reason, before
+`degraded` when no observation has succeeded for `DegradedAfter` (a stale one, 7.2 step 2, does not count as a
+success) or the head has not advanced for `HeadStallAfter` (zero turns that check off), and `halted` while the live
+stream is halted. It is `unknown`, with the reason, before
 the first position is recorded and while the chain's first contract discovery has not succeeded (21.2).
 
 A stream halts for one of two reasons, and they end differently.
@@ -657,13 +678,15 @@ It runs inside the chain engine, under the same lease. For each pass:
    from a different provider than the first. With a single usable provider (`ErrNoProvider`) the pinned one is read
    again; the pass is then a check against what the provider says now that the range is final, which still covers the
    case in 6.4.
-3. Compare with the stored canonical logs of the range by identity (block hash, log index) and content.
+3. Compare with the stored canonical logs of the range that match the filter (address and first topic), by identity
+   (block hash, log index) and content. Stored logs of an address that has left the filter (21.2) are not the
+   reconciler's business: the read does not return them, and their absence from it says nothing.
 4. If they are equal: record a `match` and move `verified` to `to`.
 5. If they differ: read the range a second time, again from another provider where possible. Only a difference present
    in both reads is acted on. If the two reads disagree with each other, record `inconclusive`, change nothing, and
    try the range again later; one bad answer from a provider must not be able to destroy good data.
-6. To repair, in one transaction that begins with `CheckFence`: every block hash that appears in a difference is
-   **affected**. Mark all stored logs of affected block hashes that the chain does not have as non-canonical; insert
+6. To repair, in one transaction that begins with `CheckFence`, locks the live cursor and compares its filter
+   fingerprint (7.5): every block hash that appears in a difference is **affected**. Mark all stored logs of affected block hashes that the chain does not have as non-canonical; insert
    the chain's logs at the affected heights with source `reconcile`; call `LogSink.Project` once, with the affected
    blocks as `Reverted` and the confirmed read of the whole range as the batch, so that the derived state of those
    blocks is rebuilt from what the chain has; record a `repaired` run with the counts; open a
@@ -747,9 +770,11 @@ opens) is written as a row in the same transaction as the change. A delivery wor
 ### 9.3 Incidents
 
 `core.IncidentStore`, table `incidents`. `Open` opens an incident or refreshes the one already open for the same
-`(kind, key)`; a partial unique index guarantees there is only one. `Resolve` closes it. Both run in the caller's
-transaction and enqueue an outbox message when the incident changes state, so an alert is sent if and only if the
-incident transition committed.
+`(kind, key)`; a partial unique index guarantees there is only one. `Resolve` closes it and records why
+(`core.IncidentResolution`): `cleared` when the condition no longer holds, `expired` when the condition still held and
+its evidence grew older than the rule that raised it looks back (25.2), so that nobody reads the end of an alert as
+the end of a problem. Both run in the caller's transaction and enqueue an outbox message when the incident changes
+state, so an alert is sent if and only if the incident transition committed.
 
 A refresh replaces the severity, title, summary and evidence of the open incident. The messages have topic `incident`
 and key `<incident id>/opened`, `<incident id>/resolved`, or `<incident id>/escalated/<severity>/<t>` when a refresh
@@ -774,21 +799,22 @@ deletes what is past its period, at most `RetentionBatch` rows per transaction s
 
 Everything else is kept: reorganisations, incidents, buried messages, and reconciliation runs that repaired something or
 were inconclusive are the record of what went wrong. Each owning package exposes the delete for its own table as a
-function that runs in the caller's transaction and takes the cutoff time and the batch limit, for example
-`coord.PruneOutbox(ctx, tx, cutoff, limit) (deleted int, err error)`; likewise `ingest.PruneReconciliationRuns`,
-`ingest.PruneOrphanedLogs` and `lifecycle.PruneOrphaned`. `internal/maintenance` schedules them, each call in a
-transaction of its own that begins with `CheckFence` on the retention lease. Event rows are pruned before the raw logs
-of the same age.
+`core.PruneFunc`, a function that runs in the caller's transaction and takes the cutoff time and the batch limit:
+`coord.PruneOutbox(ctx, tx, cutoff, limit) (deleted int, err error)`, and likewise `ingest.PruneReconciliationRuns`,
+`ingest.PruneOrphanedLogs` and `lifecycle.PruneOrphaned`. `internal/maintenance` imports none of those packages: the
+program's wiring hands it the four functions, each with the name of its table and its retention period. It runs them
+in a fixed order, event rows before the raw logs of the same age, each call in a transaction of its own that begins
+with `CheckFence` on the retention lease.
 
 ## 10. Projection seam
 
 `core.LogSink` is the boundary between this foundation and everything that understands CCIP. It has one method,
 `Project`, which the engine calls once in every transaction that changes what is known about a chain, with a
 `core.Change`: the blocks that stopped being canonical, the canonical logs of the range just stored, and the position
-just recorded (head, safe and finalized block). Any of the three can be absent. The call happens inside the
-transaction in which the engine records the same facts. The sink's obligations (idempotent, order-insensitive across
-chains, reversible, no side effects outside the transaction) are stated on the interface; section 22 says how the
-message projector meets them.
+just recorded (head, safe and finalized block, with those of the position before). Any of the three can be absent.
+The call happens inside the transaction in which the engine records the same facts. The sink's obligations
+(idempotent, order-insensitive across chains, reversible, no side effects outside the transaction) are stated on the
+interface; section 22 says how the message projector meets them.
 
 ## 11. Failure model
 
@@ -839,6 +865,13 @@ statement). It protects against a peer that never answers, and the outcome of a 
 tests that need a timeout to happen make the fake upstream return the error.
 
 Every timestamp stored in the database is supplied by the application clock, never by `now()`, so that tests control it.
+
+Block times are another clock, one per chain, and the service does not own it. Where the document compares times it
+says which clock each comes from. Differences between two block times of one chain, and between two readings of the
+service's clock, are used freely. A block time of one chain is compared with a block time of another in one place, the
+lateness rule of 25.1, and there the comparison assumes that the two chains' clocks agree to within seconds, which
+block producers of public networks keep to because a block with a timestamp far from real time is rejected. The
+thresholds that rule works with are minutes.
 
 ## 13. Storage conventions
 
@@ -963,11 +996,13 @@ run without a system-wide install.
 |---|---|
 | `make verify` | The gate: format check, `go vet`, lint, build, unit tests with the race detector and shuffled order. Needs PostgreSQL (`make test-db-up`). |
 | `make test` | Unit tests only. |
-| `make integration` | Full-stack tests: the real binary against the JSON-RPC test server and PostgreSQL. Runs serially. |
-| `make e2e` | Local chains with real contracts: send, execute, forced reorganisations. |
-| `make bench` | The ingestion benchmark; writes raw results to `bench/results/`. |
+| `make integration` | The reliability suite (32.4): the real binary against the JSON-RPC test server and PostgreSQL. Runs serially. Its tests are in `test/integration` behind the build tag `integration`. |
+| `make e2e` | The end-to-end scenarios (32.3) on two local development chains with the contracts of `contracts/`. Needs Foundry. Its tests are in `test/e2e` behind the build tag `e2e`. |
+| `make contracts-build`, `make contracts-test` | Compile and test the contracts of `contracts/` with Foundry. |
+| `make bench`, `make bench-report` | The benchmark (section 33): raw results to `bench/results/`; `docs/benchmarks.md` rendered from them. |
 | `make security` | Vulnerability scan of dependencies; secret scan of the working tree and of the git history. |
 | `make generate`, `make generate-check` | Regenerate code from `api/openapi.yaml`; fail if the committed output is stale. |
+| `make live-check` | Opt-in and the only target that uses the internet: discovery and a short read against public endpoints (32.5). |
 | `make web-verify` | Dashboard: generated-client check, lint, type check, tests, build. |
 | `make verify-all` | Both gates: `verify` and `web-verify`. |
 | `make up`, `make down` | The local stack with Docker Compose. |
@@ -1021,6 +1056,11 @@ values, whichever process holds the chain's lease. `sentinel_chain_reorgs_total`
 events. The depth histogram takes ordinary reorganisations only. An observation that ends because its context was
 cancelled is not counted.
 
+The metrics endpoint serves what it can. A collector that reads the database can fail while the database is down,
+which is when the other metrics of the process are needed most: the endpoint's handler continues past a collector
+that fails (`promhttp.HandlerOpts.ErrorHandling` is `ContinueOnError`), so such a failure costs that collector's
+series and nothing else.
+
 ## 17. Configuration
 
 Defaults for the parameters named in this document. Each is a field of the owning package's configuration struct.
@@ -1067,17 +1107,20 @@ Defaults for the parameters named in this document. Each is a field of the ownin
 | `maintenance.ReconcileRunRetention` | 7 days | Reconciliation runs that matched. |
 | `maintenance.OrphanedLogRetention` | 30 days | Raw logs that are no longer canonical. |
 | `maintenance.RetentionBatch` | 5,000 rows | Deleted per transaction. |
-| `registry.RefreshInterval` | 10m | Contract discovery is repeated (21.1). |
-| `registry.StatusInterval` | 60s | Lane status is read (21.3). |
-| `lifecycle.MaxObservationGap` | 30s | A fact gets a time only when the position before it is at most this old (22.3). |
+| `registry.RefreshInterval` | 5m | Contract discovery is repeated (21.1). |
+| `registry.StatusInterval` | 60s | Lane status is read (21.3); the Router's list of OffRamps is read again and unconfirmed pairs are checked (21.1). |
+| `lifecycle.MaxObservationGap` | 30s | Two recorded positions further apart than this do not bracket a moment (22.3). Refused below twice the largest `ingest.PollInterval`. |
+| `lifecycle.AdvanceBatch` | 5,000 rows | Facts recorded per table at one position (22.4 step 3). |
+| `lifecycle.MaxRootSpan` | 4,096 | A 1.6 commit root that covers more sequence numbers is quarantined (20.6). |
 | `lifecycle.EnrichAttempts` | 5 | Tries to fetch the transaction of an execution (section 27). |
 | `ExpectedFinality`, `FinalityStallAfter` | per chain | Section 24. |
 | `alert.EvaluateInterval` | 30s | Between evaluations of the rules (25.2). |
-| `alert.DelayedAfter`, `alert.StalledAfter` | 15m, 2h | Per lane (25.1). |
-| `alert.FailedLookback` | 24h | `executions_failed` looks at attempts younger than this. |
+| `alert.DelayedAfter`, `alert.StalledAfter` | 15m, 2h | For every lane unless overridden for one (25.1, section 29). `DelayedAfter` is at least one minute and at most `StalledAfter`. |
+| `alert.DelayedLookback` | 7 days | `messages_delayed` looks at messages that became ready within this time (25.3). |
+| `alert.FailedAfter`, `alert.FailedLookback` | 10m, 24h | `executions_failed` counts a failure that has stood for the first and is younger than the second (25.3). |
 | `alert.CommitExecutionBudget`, `alert.CommitLookback` | 1h, 7 days | `commit_unexecuted` (25.4). |
 | `alert.EvidenceLimit` | 20 | Message ids listed in an incident. |
-| `alert.ScanLimit` | 10,000 | Messages a rule examines per lane and evaluation. |
+| `alert.ScanLimit` | 10,000 | Candidates a message rule reads per lane and evaluation (25.3). |
 | `api.QueryTimeout` | 5s | Per request. |
 | `api.FlagScanLimit` | 10,000 | Candidates examined for a flag filter or a flag count (28.2). |
 | `api.StreamCoalesce` | 500ms | Hints for one object within this time are sent once (28.6). |
@@ -1129,7 +1172,7 @@ against real transactions, which are kept as golden fixtures in `fixtures/golden
 | Sent | `CCIPMessageSent` on the source OnRamp | `CCIPMessageSent` on the source OnRamp |
 | Source finality reached | Not an event. Inferred from the position of the source chain (22.3). | Same. |
 | Committed | Does not exist. | `CommitReportAccepted` on the destination OffRamp: a Merkle root over a range of sequence numbers. |
-| Verified | Happens off-chain, at the verifiers the message names. It leaves nothing on either chain before execution; the proofs appear in the calldata of the execution. **Not observable.** | Covered by the commit. |
+| Verified | Happens off-chain, at the verifiers the message names. The default Committee Verifier leaves nothing on either chain before execution; its proofs appear in the calldata of the execution. The protocol does not forbid a verifier that writes to a chain, and the service reads no signal of any particular verifier. **Not observed.** | Covered by the commit. |
 | Executed | `ExecutionStateChanged` on the destination OffRamp: success or failure, each attempt. | Same event, older layout. |
 
 The service therefore never reports a 2.0 message as "verified" or "waiting for verification" as a fact. Between source
@@ -1249,7 +1292,7 @@ The four bytes read as a big-endian integer `f`:
 | `0x00000000` | `finalized` | wait for the block to be final; the default |
 | `0x00010000` | `safe` | wait for the `safe` block |
 | `0x00000001` to `0x0000ffff` | `depth` | wait for that many blocks on top |
-| anything else | `finalized` | unassigned flag bits; CCIP's verifier falls back to finality, and so does the service |
+| anything else | `finalized` | unassigned flag bits; the default Committee Verifier falls back to finality, and so does the service |
 
 The raw bytes are kept beside the mode. Every 1.6 send has mode `finalized`.
 
@@ -1269,10 +1312,27 @@ lane, too little gas). The absence of an event therefore never shows that nobody
 messageId, uint64 sourceChainSelector, uint64 destChainSelector, uint64 sequenceNumber, uint64 nonce)`, then `address
 sender, bytes data, bytes receiver, bytes extraArgs, address feeToken, uint256 feeTokenAmount, uint256 feeValueJuels`,
 and `tokenAmounts` as `(address sourcePoolAddress, bytes destTokenAddress, bytes extraData, uint256 amount, bytes
-destExecData)[]`. The destination selector and the sequence number in the header must equal the topics. The message id
-is taken from the header. It is not recomputed: its preimage depends on the destination chain family, and the service
-has no use for a second opinion that it could only form for EVM destinations. The receiver is kept as emitted, in the
-destination's encoding. A 1.6 send does not name the source token, only the pool.
+destExecData)[]`. The destination selector and the sequence number in the header must equal the topics. The receiver
+is kept as emitted, in the destination's encoding. A 1.6 send does not name the source token, only the pool.
+
+The message id in the header is checked as the id of a 2.0 send is: the decoder computes it again from the event and
+the address that emitted the log, the way the OnRamp computed it (`Internal._hash` and `OnRamp.sol` of the 1.6.0
+contracts, `docs/research/chainlink-ccip.md`), and a different result fails the decode. With `abi.encode` in its
+standard form and every `keccak256` over the bytes shown:
+
+```
+metadata  = keccak256(abi.encode(keccak256("EVM2AnyMessageHashV1"),
+                                 uint64 sourceChainSelector, uint64 destChainSelector, address onRamp))
+fixed     = keccak256(abi.encode(address sender, uint64 sequenceNumber, uint64 nonce,
+                                 address feeToken, uint256 feeTokenAmount))
+messageId = keccak256(abi.encode(bytes32(0), metadata, fixed, keccak256(receiver), keccak256(data),
+                                 keccak256(abi.encode(tokenAmounts)), keccak256(extraArgs)))
+```
+
+`onRamp` is the emitting contract, `sourceChainSelector` the one in the header, `bytes32(0)` the leaf domain separator
+of the Merkle tree the message later becomes a leaf of, and `tokenAmounts` is encoded again from the decoded values,
+not cut out of the log. `feeValueJuels` and the header's own `messageId` are not part of the hash. The formula does
+not depend on the destination's chain family: it is the source contract that computes it.
 
 **Commit report.** No indexed topics. Data: `(MerkleRoot[] blessed, MerkleRoot[] unblessed, PriceUpdates)` with
 `MerkleRoot = (uint64 sourceChainSelector, bytes onRampAddress, uint64 minSeqNr, uint64 maxSeqNr, bytes32
@@ -1300,10 +1360,11 @@ the quarantine (20.7) and the label of its metric.
 |---|---|
 | `topics` | Wrong number of topics, or an indexed value with bytes above its width. |
 | `layout` | An offset, a length or a word of the data lies outside it or has bytes above its width; a packed field runs past the buffer or leaves bytes over. |
-| `message_id` | 2.0: the hash of the encoded message is not the message id in the topics. |
+| `message_id` | The message id computed from the event is not the one it carries: the hash of the encoded message for 2.0 (20.2), the hash of 20.5 for 1.6. |
 | `mismatch` | A field of the data disagrees with the topics or with the emitting contract (20.2 checks 2 to 4; the 1.6 header). |
 | `value` | A value the contract cannot emit or the service does not store: an execution state other than 2 or 3, a sequence number above `2^63 - 1`, `minSeqNr > maxSeqNr`, a token transfer of unknown version. |
 | `chain_selector` | Set by the projector, not the decoder: the send names another source chain than the one it was read from (22.1). |
+| `root_span` | Set by the projector, not the decoder: a commit report holds a root that covers more than `lifecycle.MaxRootSpan` sequence numbers (22.1). |
 
 ### 20.7 Logs that cannot be decoded
 
@@ -1319,17 +1380,33 @@ raw log is safely stored. The projector therefore **quarantines** it:
 - it counts the log in `sentinel_ccip_decode_failures_total`, and carries on with the rest of the batch.
 
 The same applies to a decoded send whose source selector is not the selector configured for the chain it was read
-from.
+from, and to a commit report with a root wider than the service follows (22.1).
 
-A quarantined log is decoded again when there is reason to expect a different result: at the start of each run of a
-chain's engine, for rows written by a different `ccip.DecoderVersion`, and on the operator's command `sentinel decode
-retry --chain <name>`, for all rows. `lifecycle.RetryQuarantined` does it in transactions that begin with
-`CheckFence`, at most `RetentionBatch` logs each: a log that now decodes is projected exactly as if it had just
-arrived (22.4) and its row is deleted; one that still fails is stamped with the current version. The
-quarantine holds canonical logs only: a row goes when its block is reverted (22.4 step 1). The incident resolves when
-the chain has no quarantined log left.
+A quarantined log is not only missing from one message. While a chain holds a quarantined log whose first topic is
+that of an execution event, the service has read an execution it cannot attribute to a message, and it judges no
+message bound for that chain late (25.1).
 
-`ccip.DecoderVersion` is a constant that changes with every change to decoding behaviour.
+A quarantined log is decoded again when there is reason to expect a different result: when its row was written by a
+different `ccip.DecoderVersion`, or when an operator asked for it. Retrying happens in one place only, at the start
+of each run of the chain's engine, before the run reads anything new, and inside transactions the engine opens the
+way it opens a write transaction (7.3): `CheckFence`, then the live cursor locked. A retry can therefore not overlap
+a rollback of the same block, which locks the same cursor. In each such transaction the engine calls the sink's
+`core.LogRetrier.RetryLogs` with the chain's recorded position, and the projector takes up at most `RetentionBatch`
+due rows in `(block_number, log_index)` order: it reads each raw log again, projects one that now decodes exactly as
+if it had just arrived in a batch (22.4 steps 2 to 8) and deletes its row, and stamps one that still fails with the
+current version, clearing the operator's mark. The engine repeats the transaction until the sink reports nothing
+due.
+
+The operator's command `sentinel decode retry --chain <name>` decodes nothing itself. In one transaction it revokes
+the chain's lease (`LeaseManager.Revoke`, as `chain resume` does, 7.7) and then marks every quarantined log of the
+chain (`lifecycle.RequestRetry`): the run that holds the lease ends at its next fence check, and the next run tries
+the marked logs first.
+
+The quarantine holds canonical logs only: a row goes when its block is reverted (22.4 step 1). The incident resolves
+when the chain has no quarantined log left.
+
+`ccip.DecoderVersion` is an untyped integer constant (`const DecoderVersion = 1`) that is raised with every change to
+decoding behaviour.
 
 Errors of any other kind (the database, a violated invariant in the projector itself) still fail the call and are
 handled by 7.3.
@@ -1348,9 +1425,9 @@ The service has to know which contracts to listen to. An operator configures one
 
 ### 21.1 Discovery
 
-Discovery runs under the chain's lease, before the engine starts and then every `registry.RefreshInterval`. All of its
-view calls go to one pinned provider and are made at one block, that provider's latest, so that they describe a single
-state of the chain.
+Discovery runs under the chain's lease every `registry.RefreshInterval`, the first time before the engine starts. All
+of its view calls go to one pinned provider and are made at one block, that provider's latest, so that they describe a
+single state of the chain.
 
 1. `Router.typeAndVersion()`. The type must be `Router`.
 2. `Router.getOffRamps()` gives pairs of source selector and OffRamp. Several OffRamps can serve one source.
@@ -1363,56 +1440,123 @@ state of the chain.
    |---|---|
    | `OnRamp 1.6.x`, `OffRamp 1.6.x` | supported, family 1.6 (a deployed 1.6 ramp may report `1.6.0` or `1.6.2-dev`) |
    | `OnRamp 2.0.x`, `OffRamp 2.0.x` | supported, family 2.0 |
-   | anything else, a revert, or an answer that does not parse | unsupported |
+   | `EVM2EVMOnRamp` or `EVM2EVMOffRamp` of any version; `OnRamp` or `OffRamp` below 1.6 | unsupported, reason `older_version` |
+   | any other type or version that parses | unsupported, reason `unknown_version` |
+   | a revert, or an answer that does not parse | unsupported, reason `unreadable` |
 
 5. `getStaticConfig()` of every supported ramp. Its first field, the ramp's own chain selector, must equal the selector
-   configured for the chain; otherwise the ramp is unsupported, because the configuration and the chain disagree about
-   which chain this is. The field `rmnRemote` is kept: it is the contract this ramp asks about curses (21.3).
+   configured for the chain; otherwise the ramp is unsupported (reason `selector_mismatch`), because the configuration
+   and the chain disagree about which chain this is. The field `rmnRemote` is kept: it is the contract this ramp asks
+   about curses (21.3).
+6. `getDynamicConfig()` of every supported OnRamp. Its first field is the FeeQuoter the ramp asks for the fee of a
+   send, in both families. `typeAndVersion()` of each distinct FeeQuoter must read `FeeQuoter 1.6.x` or `FeeQuoter
+   2.0.x`; the address is then kept on the OnRamp's row. In every other case it is left empty and the FeeQuoter's
+   answer in 21.3 is unknown.
+7. `Router.getArmProxy()`: the contract the Router itself asks about a global curse. It is kept on the Router's row;
+   a failed call leaves it empty.
 
-The result is stored in `contracts` (one row per address: role, family, the reported type and version, `rmnRemote`)
-and `lane_contracts` (one row per chain, role, remote selector and address). A pair the Router no longer returns is
-marked inactive and kept. An unsupported contract is recorded as such, is not indexed, and opens the incident
-`unsupported_contract`, which resolves when a later discovery no longer finds it. Ramps of CCIP 1.5 and earlier are
-the expected case.
+The result is stored in `contracts` (one row per address: role, family, the reported type and version, and what steps
+5 to 7 kept) and `lane_contracts` (one row per chain, role, remote selector and address). A pair the Router no longer
+returns is marked inactive and kept.
+
+An unsupported contract is recorded with its reason and is not indexed. A ramp of CCIP 1.5 or earlier
+(`older_version`) is the expected case, and nothing more happens: it carries messages of another format, which the
+service does not follow, and a 1.5 OffRamp executes only the messages of the one 1.5 OnRamp it was deployed for
+(`docs/research/chainlink-ccip.md`, claims 8 and 32). Any other reason opens the incident `unsupported_contract`,
+which resolves when a later discovery no longer finds the contract. An OffRamp of a kind the service does not know may
+well execute messages it follows, where it cannot see them: while the Router names one, the messages of its lanes are
+not judged late (25.1).
+
+**Confirmation.** The newest block can still be replaced, and with it what the Router said there. A contract that the
+Router named only on a block that was later abandoned is not a CCIP contract, and its logs must never be read as CCIP
+events. A pair is therefore recorded **unconfirmed**, with the number and hash of the block of the read that found it,
+and its ramp is not followed yet. A pair becomes confirmed, for good, in one of two ways:
+
+- the Router names it at a final block. Right after a discovery that left a pair unconfirmed, and then every
+  `registry.StatusInterval`, the registry asks `core.ChainView` what the chain's final block is (6.3; it does not
+  depend on an engine having run) and repeats steps 2 and 3 at that block for the selectors of the unconfirmed pairs.
+  A provider that no longer has the state of that block cannot answer, and that is not an error: the second way
+  remains;
+- the block of the read that found it has become final: it is at or below the chain's final block and the header the
+  provider serves at that height has the recorded hash.
+
+When that header has another hash, the read was made on a block that was replaced. If the newest discovery names the
+pair, the pair stays unconfirmed with the block of that discovery. If it does not, the Router named the pair on an
+abandoned fork only, and the row is deleted. Nothing was ever read from its ramp, so there is nothing to undo.
+
+The price is that a ramp is followed late: where the provider serves the state of the final block, within
+`StatusInterval` of the moment the block that named it became final, and otherwise one finality delay after the
+discovery that found it. The same holds for a first start, when nothing is confirmed yet: the chain's engine starts
+once the first ramp is confirmed, which takes seconds with a provider that serves the state of the final block and
+one finality delay with one that does not. The blocks that pass meanwhile are read when the filter gains the ramp
+(7.5), and 25.1 does not judge a message late while an OffRamp of its destination is known and not followed.
+
+**The list of OffRamps.** An execution on an OffRamp the service has not heard of is in no log it asks for. How far
+the service has seen a chain therefore depends on when it last read the Router's list (25.1). Every `StatusInterval`,
+at the block of the status check (21.3), the registry repeats step 2. If the answer names a pair that is not on
+record, it runs a discovery at once. Whenever a read of the list ends with every pair it named on record, whether
+they were there already or the discovery has just stored them, the registry records on the Router's row the block of
+the read, that block's time and its own clock (`ramps_read_block_number`, `ramps_read_block_time`, `ramps_read_at`).
+An OffRamp that the Router named and removed again between two reads is never seen; with reads a minute apart that is
+stated as a limitation, not handled.
 
 An operator can add ramps by hand (`extraContracts`, each with its role and family) for a ramp the Router no longer
-names. They are treated as discovered, except that steps 4 and 5 only warn.
+names. They are treated as discovered and confirmed, except that steps 4 and 5 only warn.
 
 ### 21.2 The filter
 
-A chain's log filter is the addresses of all supported ramps ever recorded for it, active or not, with the five topics
-of 20.1. Addresses are never removed: an execution can still arrive on an OffRamp after the Router stopped naming it.
+A chain's log filter is the addresses of all supported ramps with a confirmed pair, active or not, with the five
+topics of 20.1. Discovery never removes an address: an execution can still arrive on an OffRamp after the Router
+stopped naming it.
 
-When a discovery changes the set, the chain's engine is restarted with the new filter, and 7.5 back-fills the history
-of the new addresses. Until a newly deployed ramp is discovered its logs are not read live; they arrive with that
-back-fill, at most `RefreshInterval` plus one finality delay late.
+When the set changes, the chain's engine run ends and the next one starts with the new filter (7.5), which back-fills
+the history of the new addresses. While the set is empty the chain has no engine: its status stays `unknown`, with
+the reason.
 
-If the first discovery of a chain fails, the chain does not start: its status stays `unknown` with the reason, and
-discovery is retried with backoff. If a later discovery fails, the stored set stays in use.
+If the Router cannot be validated (step 1), the chain does not start either: its status stays `unknown` with the
+reason, and discovery is retried with backoff. If a later discovery fails, the stored set stays in use, and the
+record of the last read of the list (21.1) grows old with it.
 
 ### 21.3 Lane status
 
-Every `registry.StatusInterval` the registry reads, at the pinned provider's latest block, for each active pair whose
-remote selector is watched (21.1 step 3). Pairs with other chains are listed without a status: reading it for every
-lane of a large chain would cost hundreds of calls a minute, which public endpoints do not grant.
+Several contracts can stop a lane, and the service reads each of them. Every `registry.StatusInterval`, at the pinned
+provider's latest block, for each active, confirmed pair whose remote selector is watched (21.1 step 3):
 
-| Side | Enabled | Cursed |
-|---|---|---|
-| OnRamp, remote = destination `D` | `getDestChainConfig(D)`: the `router` field is not the zero address (1.6: the third of three values; 2.0: the first field of the struct) | `isCursed(bytes16(uint128(D)))` at the ramp's `rmnRemote` |
-| OffRamp, remote = source `S` | `getSourceChainConfig(S)`: `isEnabled` is true, and for 2.0 the `onRamps` list is not empty | `isCursed(bytes16(uint128(S)))` at the ramp's `rmnRemote` |
+| Gate | Side | Read | Column |
+|---|---|---|---|
+| The ramp's configuration | OnRamp, remote = destination `D` | `getDestChainConfig(D)`: the `router` field is not the zero address (1.6: the third of three values; 2.0: the first field of the struct) | `enabled` |
+| | OffRamp, remote = source `S` | `getSourceChainConfig(S)`: `isEnabled` is true, and for 2.0 the `onRamps` list is not empty | `enabled` |
+| The FeeQuoter's configuration | OnRamp | `getDestChainConfig(D)` at the ramp's FeeQuoter (21.1 step 6): the first field, `isEnabled`. The OnRamp calls the FeeQuoter while it prices every send (`getValidatedFee` in 1.6, `quoteGasForExec` in 2.0), and the FeeQuoter reverts for a destination it has not enabled. | `fee_quoter_enabled` |
+| A curse on the remote chain | both | `isCursed(bytes16(uint128(remote)))` at the ramp's `rmnRemote` | `cursed` |
+| A global curse, as the ramp sees it | both | `isCursed()` at the ramp's `rmnRemote`, once per distinct contract | `globally_cursed` |
+| A global curse, as the Router sees it | both | `isCursed()` at the contract `Router.getArmProxy()` returned (21.1 step 7). The Router checks it in `ccipSend` and in `routeMessage`, and only the global curse. | `router_cursed` |
 
-and once per distinct `rmnRemote`, `isCursed()`, which is true under a global curse. For 1.6 OffRamps it also reads
-`getDynamicConfig()` and keeps `permissionLessExecutionThresholdSeconds` (25.1).
+Pairs with other chains are listed without a status: reading it for every lane of a large chain would cost hundreds
+of calls a minute, which public endpoints do not grant. For 1.6 OffRamps the registry also reads `getDynamicConfig()`
+and keeps `permissionLessExecutionThresholdSeconds` (25.1).
 
 The answers are stored on the `lane_contracts` row with the block they were read at. They are **inferred** facts in
 the sense of section 1: read from the chain, but true only as of that block. An answer that could not be obtained
-(the call reverted, the contract behind an RMN proxy is of a kind that does not have the function, no provider) is
-stored as unknown, with the reason, and is never read as "enabled" or "not cursed".
+(the call reverted, the contract is of a kind that does not have the function, the FeeQuoter or the Router's contract
+is not known, no provider) is stored as unknown, with the reason, and is never read as "enabled" or "not cursed". An
+answer must also look like one: the return data of a FeeQuoter's `getDestChainConfig` is taken only when it consists
+of whole 32-byte words and its first word is 0 or 1.
 
-The curse is asked of the contract the ramp itself asks, not of the Router's `getArmProxy()`: the two are normally
-the same proxy, but the ramp's own reference is the one that decides whether it reverts
-(`docs/research/contract-views.md` 4.4). `isCursed(bytes16)` is true for every subject under a global curse, which is
-why the global answer is read separately.
+Rule `lane-status/v1` turns the answers of one side into two statements, and the API reports the rule with every
+answer it used:
+
+- **disabled** when a configuration gate of the side answered that it is; **enabled** when every configuration gate of
+  the side answered and none said so; otherwise unknown;
+- **cursed** when a curse gate of the side answered that it is; **not cursed** when all three answered and none said
+  so; otherwise unknown.
+
+A gate that blocks decides, whatever the others say or fail to say; a missing answer only ever turns "enabled" or
+"not cursed" into "unknown".
+
+The ramp's own RMN contract and the Router's are read separately because each decides for a different contract
+whether a call reverts, and nothing forces them to be the same proxy (`docs/research/contract-views.md` 4.4).
+`isCursed(bytes16)` is true for every subject under a global curse, which is why the global answer is read on its
+own.
 
 What a curse looks like otherwise depends on the version. A cursed 2.0 lane shows nothing in ramp logs: sends and
 executions revert. A cursed 1.6 lane shows reverted commits and executions that succeed while skipping the cursed
@@ -1421,14 +1565,45 @@ source. In both cases messages simply stop moving, which is why the status is re
 ### 21.4 Lanes
 
 A lane is a pair of selectors, written `<source>-<destination>` in decimal. The API's list of lanes is the union of the
-pairs in `lane_contracts` and the rows of `lanes`, which holds every pair an event was stored for (22.4). A lane's version is that of its
-ramps, and of its messages when no ramp is known. A lane can have an OnRamp side, an OffRamp side or both, according
-to which of its chains are indexed.
+pairs in `lane_contracts` and the rows of `lanes`, which holds every pair an event was stored for (22.4). A lane's
+version is that of its ramps, and of its messages when no ramp is known. A lane can have an OnRamp side, an OffRamp
+side or both, according to which of its chains are indexed, and a side can have several ramps: several OffRamps can
+serve one source, and a ramp the Router no longer names stays listed. The API lists each ramp of a side with whether
+the Router names it now and whether it is confirmed (21.1).
 
 ## 22. Message projection
 
 `internal/lifecycle` implements `core.LogSink`. It turns the events of section 20 into two kinds of rows: **event
-rows**, which record what was seen on a chain, and one **summary row** per message, which is computed from them.
+rows**, which record what was seen on a chain, and one **summary row** per message, which is computed from them. Its
+entry points:
+
+```go
+// Project is core.LogSink: everything one ingestion transaction changes for one chain (22.4).
+func (p *Projector) Project(ctx context.Context, tx pgx.Tx, change core.Change) error
+
+// RetryLogs is core.LogRetrier: quarantined logs that are due to be decoded again (20.7).
+func (p *Projector) RetryLogs(ctx context.Context, tx pgx.Tx, retry core.LogRetry) (more bool, err error)
+
+// PruneOrphaned deletes event rows that stopped being canonical before cutoff (22.6). Its method
+// value is a core.PruneFunc.
+func (p *Projector) PruneOrphaned(ctx context.Context, tx pgx.Tx, cutoff time.Time, limit int) (deleted int, err error)
+
+// RequestRetry marks every quarantined log of a chain to be decoded again (20.7).
+func RequestRetry(ctx context.Context, tx pgx.Tx, chain core.ChainID) (marked int, err error)
+
+// Fold computes the summary of one message from its rows (22.2). ok is false when rows holds
+// neither a send nor an execution: such a message has no summary.
+func Fold(rows Rows) (summary Summary, ok bool)
+
+// Rows is every send and execution row of one message, canonical or not, and the canonical
+// commit roots that cover it. Summary is one row of the messages table, without its two
+// bookkeeping times.
+type Rows struct {
+	Sends      []SendRow
+	Executions []ExecutionRow
+	Roots      []RootRow
+}
+```
 
 ### 22.1 Event rows
 
@@ -1441,55 +1616,75 @@ that chain's engine, and by the retention job.
 Besides the decoded fields (section 20) every event row has:
 
 - `canonical` and `orphaned_at`, with the meaning they have on `raw_logs`;
-- `final` and `final_at`: the block is at or below the chain's recorded finalized block (22.3);
-- on sends only, `ready` and `ready_at`: the finality the message asked for has been reached (22.3). The row also
-  keeps which condition was met (`ready_by`: `finalized`, `safe` or `depth`) and the recorded block that met it
-  (`ready_block_number`). A send that is final is ready, and the table refuses a row that says otherwise;
+- `final`: the block is at or below the chain's recorded finalized block (22.3);
+- on sends only, `ready`: the finality the message asked for has been reached (22.3). The row keeps which condition
+  was met (`ready_by`: `finalized`, `safe` or `depth`), the recorded block that met it (`ready_block_number`), when
+  the service recorded it, on the chain's clock and on its own (`ready_head_time`, `ready_observed_at`), and whether
+  it saw the send become ready (`ready_witnessed`). A send that is final is ready, and the table refuses a row that
+  says otherwise;
 - `observed_at` and `observed_source`: the time of the transaction that first stored the row, and whether it came from
   the live stream, a backfill or a repair;
 - the selector of the chain it was emitted on (`source_selector` on sends, `dest_selector` on executions and roots),
   taken from the chain's configuration, so that rows of different chains can be matched without a join.
 
-A send whose `source_selector` field does not equal the selector configured for the chain it was read from is
-quarantined like a log that does not decode (20.7): either the configuration or the contract is not what it claims to
-be.
+Two decoded events are quarantined like a log that does not decode (20.7).
+
+- A send whose `source_selector` field does not equal the selector configured for the chain it was read from: either
+  the configuration or the contract is not what it claims to be (reason `chain_selector`).
+- A commit report with a root that covers more than `lifecycle.MaxRootSpan` sequence numbers (reason `root_span`),
+  as a whole. Storing a root folds the summary of every known message it covers (22.5), so a root of unlimited width
+  would be a transaction of unlimited size. CCIP's commit process limits a root to its configured tree size
+  (`MaxMerkleTreeSize`, `commit/plugin.go` of `chainlink-ccip` at the commit in `docs/research/SOURCES.md`), but the
+  value in force on a lane cannot be read from the chain. The service therefore has a limit of its own, well above
+  any tree the proof format is built for, and reports what exceeds it instead of dropping it silently.
 
 ### 22.2 The summary row
 
 Table `messages` has one row per message id. It is what the API lists, filters and sorts, and every column of it,
 apart from the two times that say when the row was created and last written, is a function of the message's event rows
-and of nothing else: `lifecycle.Fold` is a pure function from the event rows of
-one message to its summary. It reads no clock, no configuration and no database. That is the property the rest of this
-section relies on, and the one the tests attack: for any set of event rows, any order of arrival, any split into
-transactions and any number of repetitions produce the same summary.
+and of nothing else: `lifecycle.Fold` is a pure function from the event rows of one message to its summary. It reads
+no clock, no configuration and no database. That is the property the rest of this section relies on, and the one the
+tests attack: for any set of event rows, any order of arrival, any split into transactions and any number of
+repetitions produce the same summary.
 
-`Fold` takes every event row of the message, canonical or not, and the canonical commit roots that cover it (22.5).
-It is exported with plain Go inputs and outputs so that it can be tested, and fuzzed, without a database.
+`Fold` takes every send and execution row of the message, canonical or not, and the canonical commit roots that
+cover it (22.5). It is exported with plain Go inputs and outputs so that it can be tested, and fuzzed, without a
+database. Wherever it speaks of the first or the last row it means the order `(chain_id, block_number, log_index,
+block_hash)`, with `root_index` last for commit roots. That order is total, so the result cannot depend on the order
+in which the rows were read.
 
-1. No rows: there is no summary (the row is deleted).
-2. No canonical row: state `orphaned`. So that what was seen on the abandoned fork can still be shown, the other
-   fields are computed as in 3 from the rows that were orphaned last: the send with the greatest `orphaned_at` (among
-   equals, the last by block number and log index), and the executions that share the greatest `orphaned_at` among
-   the executions. There is no commit root, and `reorged` is true.
+1. No send and no execution row: there is no summary (the row is deleted).
+2. None of them canonical: state `orphaned`, and `reorged` is true. So that what was seen on the abandoned fork can
+   still be shown, the other fields are computed by rule 3 from the rows that were orphaned last, as if they were
+   canonical: the sends that share the greatest `orphaned_at` among the sends, and the executions that share the
+   greatest `orphaned_at` among the executions. There is no commit root, and no fact of 22.3: an orphaned row has
+   none.
 3. Otherwise the canonical rows decide:
    - **The send.** The canonical send, if there is one. Should there be more than one (which the protocol rules out,
-     because the message id commits to the source chain, the OnRamp and the sequence number), the first by `(chain_id,
-     block_number, log_index)` is used and the summary carries the anomaly `duplicate_send`.
-   - **Executions.** Canonical execution rows that agree with the send on the source selector and whose chain is the
-     send's destination. A row that disagrees does not count and adds the anomaly `selector_mismatch`: a genuine
-     OffRamp cannot produce it, because the message id commits to both selectors. Without a send every canonical
-     execution counts. The attempts are ordered by `(block_number, log_index)`. The **deciding execution** is the
-     first success, or else the last failure. More than one success adds the anomaly `multiple_success`.
-   - **The commit root** (1.6). The first canonical root covering the message, by `(block_number, log_index,
-     root_index)`.
+     because the message id commits to the source chain, the OnRamp and the sequence number), the first is used and
+     the summary carries the anomaly `duplicate_send`.
+   - **Lane and version.** Those of the send. Without a send, those of the first canonical execution: its source
+     selector, the selector of the chain it was seen on, and its version.
+   - **Executions.** A canonical execution **counts** when it agrees with the lane and the version: its source
+     selector is the lane's, the chain it was seen on is the lane's destination, and its version is the summary's. A
+     row that disagrees on a selector does not count and adds the anomaly `selector_mismatch`; one that agrees on
+     both selectors and not on the version does not count and adds `version_mismatch`. A genuine OffRamp produces
+     neither, because the message id commits to both selectors and to the contracts of one family. The counted
+     executions are the attempts, in order. The **deciding execution** is the first success, or else the last
+     failure. More than one success adds the anomaly `multiple_success`.
+   - **The commit root** (1.6). The first canonical root covering the message.
    - **The state**, by the precedence in section 23.
    - `reorged` is true when the message has at least one row that is not canonical.
 
+The anomalies are the constants of `core.Anomaly`, listed in the order of `core.Anomalies`. None of them changes the
+state.
+
 The summary stores, for each of the send, the root and the deciding execution: the chain, the block number and hash,
 the log index, the transaction hash and the block time. It stores the facts of 22.3 copied from those rows (whether
-each of the three is final, whether the send is ready, and when the service saw it become ready), the number of
-attempts and of failed attempts, the times of the first and the last attempt, and `ordering_time`: the block time of
-the send, or of the first attempt when the send was not observed. Lists are ordered by `(ordering_time, message_id)`.
+each of the three is final; whether the send is ready, the two times at which that was recorded and whether it was
+witnessed), the number of attempts and of failed attempts, the times of the first and the last attempt, and
+`ordering_time`: the block time of the send, or of the first attempt when the send was not observed. Lists are ordered
+by `(ordering_time, message_id)`.
 
 Latencies are not stored. They are differences between stored times and are computed where they are shown (28.3
 and 28.4).
@@ -1497,63 +1692,98 @@ and 28.4).
 ### 22.3 Facts that depend on how far a chain has come
 
 Two facts about an event are not carried by any log. They follow from the position of the chain, which the engine
-reports in `Change.Advance` and, for logs read below the finalized block, in the batch.
+reports in `Change.Advance` and, for the logs of a batch, in the batch itself (the recorded finalized height and the
+block time of the recorded head).
 
 **Final.** An event is final when its block number is at or below the finalized block recorded for its chain under
 the chain's finality policy (6.1, section 24).
 
-**Ready.** A send is ready when the source-side condition its message asked for holds. This is the earliest moment at
-which CCIP's off-chain components may act on the message.
+**Ready.** A send is ready when the source-side condition its message asked for holds at a recorded position. This is
+the earliest moment at which CCIP's default verifier, the Committee Verifier, may attest to the message; in 1.6 it is
+the earliest moment at which the commit process may include it.
 
 | Requested finality (20.3) | Ready when |
 |---|---|
 | Finalized (the default, and every 1.6 message) | the send is final |
-| Safe | the recorded safe block is at or above the send's block, or the send is final. On a chain without a safe tag: the send is final. |
+| Safe | the recorded safe block is at or above the send's block, or the send is final. Where no safe block is recorded, because no provider of the chain serves the tag: the send is final. |
 | A depth of `N` blocks | the recorded head is at least `N` blocks above the send's block (`head - block >= N`), or the send is final |
 
-These are the conditions CCIP's own verifier applies (`docs/research/message-semantics.md` section 3). One thing it does
-in addition is not modelled: after a reorganisation it waits for full finality for the sequence numbers the
-reorganisation touched, whatever those messages asked for. A message sent with a depth on a lane that has just been
-reorganised can therefore be reported ready earlier than CCIP treats it so.
+`ready_by` names the condition that was met: the one the message asked for when it holds, `finalized` otherwise.
 
-Both facts carry a time, and the time is honest about what the service saw. It is the service's clock at the moment
-the fact was recorded (`Change.At`), and it is recorded only when the service watched the fact become true:
+These are the conditions the Committee Verifier applies (`docs/research/message-semantics.md` section 3). Two things
+are not modelled, and both can only make CCIP later than the service expects, never earlier:
 
-- the row was stored by an earlier transaction, so the service has seen it while the fact did not hold, and
-- the position before this one was recorded at most `lifecycle.MaxObservationGap` earlier
-  (`ChainAdvance.PreviousObservedAt`).
+- after a reorganisation the verifier waits for full finality for the sequence numbers the reorganisation touched,
+  whatever those messages asked for. A message sent with a depth on a lane that has just been reorganised can be
+  reported ready earlier than CCIP treats it so;
+- a 2.0 message can require further verifiers, and each decides for itself when it attests. Their rules are not
+  public state. A message that needs one can be ready here and still be waiting there, and the service cannot tell.
 
-In every other case the fact is recorded without a time: the event was already final or ready when it was first read
-(a backfill, a catch-up after downtime, a repair), or the service was away while it happened. A missing time means
-"at some earlier moment the service did not see", and such an event contributes no sample to finality latency.
+**A fact is the record of an observation.** `final` and `ready` say that the condition held at a position the service
+recorded. A fact is recorded once and stands for as long as its row is canonical. A later position does not withdraw
+it: not when the head falls back below the depth that was asked for, not when the safe block moves back, and not when
+an operator rewinds the chain (7.7). That is what the fact stands for. A verifier that saw the condition hold has
+attested, and nothing in CCIP withdraws an attestation because the source chain's head moved afterwards
+(`docs/research/message-semantics.md` section 3). The message itself is another matter: when the send's own block is
+reverted, the row stops being canonical and its facts go with it, and a row that becomes canonical again starts
+without them, as a new row would.
 
-A recorded time is an upper bound on the true one. It lags by at most the poll interval of the chain plus whatever
-delay the provider has in advancing its own `finalized` and `safe` tags.
+**When.** Readiness is recorded together with the moment the service recorded it, and the moment is kept on two
+clocks, because 25.1 needs both.
 
-Recorded facts are never derived again (the obligation on `core.LogSink`): a row that is final stays final with its
-time, whatever later positions say, including the first position after an operator rewound the chain. They are cleared
-only when the row stops being canonical. A row that becomes canonical again starts without them, as a new row would.
+- `ready_head_time` is the block time of the source chain's recorded head at that moment (`ChainAdvance.HeadTime`, or
+  `LogBatch.HeadTime` when the fact comes from a batch alone). It is the chain's own clock, and no fault of the
+  service's clock touches it. It is not always late: on a chain whose head stands still while its finalized block
+  advances it lies before the moment the condition began to hold.
+- `ready_observed_at` is the service's clock in the transaction that recorded the fact (`Change.At`). It is never
+  earlier than the moment the condition began to hold, as far as the service's clock is right.
+
+**Witnessed.** `ready_witnessed` says that the service saw the send become ready. All of these hold:
+
+- the fact was recorded from a position (`Change.Advance`);
+- a position was recorded before it, at most `lifecycle.MaxObservationGap` earlier (`PreviousObservedAt`);
+- the condition did not hold at that earlier position, judged by its blocks (`PreviousHead`, `PreviousSafe`,
+  `PreviousFinalized`) exactly as the table above judges the current ones. A send in a block above the earlier head
+  was not ready then, whenever its row was stored. Where the earlier position lacks a block the judgement needs (no
+  finalized block, or no safe block for a message that asked for `safe`), the condition is not known not to have
+  held.
+
+The moment then lies between the two positions. In every other case the fact is recorded unwitnessed: it comes from a
+batch alone (a backfill, a repair, a retried log); there is no earlier position or it is too old (a first start, a
+restart after downtime, the first position after a rewind); or the condition already held at the earlier position and
+the row was only recorded now (a row that arrived late, or one left over by 22.4 step 3).
+
+Witnessed is a statement about positions, not about processes: two consecutive recorded positions at most
+`MaxObservationGap` apart bracket the moment, whether or not a process was running between them. A restart shorter
+than the gap therefore changes nothing, and the error a witnessed time can hide is bounded by the gap plus whatever
+delay the provider has in advancing its own `finalized` and `safe` tags. An unwitnessed time says only "not later
+than this": the send may have been ready long before. Only witnessed sends contribute samples of source finality
+latency (28.4), and wherever the API shows the time of an unwitnessed one it says so.
 
 `source_finalized` is an **inferred** state: no CCIP contract announces it. Rule `source-ready/v1`, with these inputs,
-is what the API reports for it: the send's block, the requested finality, the recorded block that satisfied it, the
-finality policy of the chain, and the time above.
+is what the API reports for it: the send's block, the requested finality, the condition that was met and the recorded
+block that met it, the finality policy of the chain, the two times, and whether the moment was witnessed.
 
 ### 22.4 Project
 
 `Project` is called once per transaction (7.3) and does the following, in this order.
 
 1. **Revert.** For the blocks in `Change.Reverted`: event rows of those block hashes that are canonical are marked
-   `canonical = FALSE` with `orphaned_at = Change.At`, and their `final` and `ready` facts are cleared. Quarantine rows
-   of those blocks (20.7) are deleted.
-2. **Apply.** Each log of the batch is decoded by its first topic (20.1). A log that does not decode is quarantined
-   (20.7) and the rest of the batch goes on. Each decoded event is inserted; a row that exists and is canonical is left
-   exactly as it is; a row that exists and is not canonical becomes canonical again and starts afresh. A new or
-   restored row that is final or ready by the positions known to this transaction (the batch's finalized height, and
-   the position in `Change.Advance` when there is one) is recorded as such without a time: the service never saw it in
-   any other condition.
-3. **Advance.** With the position in `Change.Advance`: canonical rows of the chain that were stored by an earlier
-   transaction, are not yet final and whose block is at or below the finalized block become final; canonical sends
-   stored earlier that are not yet ready and satisfy 22.3 become ready. Whether a time is recorded follows 22.3.
+   `canonical = FALSE` with `orphaned_at = Change.At`, and their facts are cleared. Quarantine rows of those blocks
+   (20.7) are deleted.
+2. **Apply.** Each log of the batch is decoded by its first topic (20.1). A log that does not decode, and a decoded
+   event that 22.1 refuses, is quarantined (20.7) and the rest of the batch goes on. Each decoded event is inserted; a
+   row that exists and is canonical is left exactly as it is; a row that exists and is not canonical becomes canonical
+   again and starts afresh. When the change carries no position, the batch's own is used (`FinalizedKnown`): every
+   canonical row of the batch's logs that is not final and lies at or below `FinalizedNumber` becomes final, and a
+   send among them that is not ready becomes ready by finality, unwitnessed, with `LogBatch.HeadTime` and `Change.At`
+   as its two times. When the change carries a position, step 3 does all of it.
+3. **Advance.** With the position in `Change.Advance`: canonical rows of the chain that are not final and lie at or
+   below the finalized block become final; canonical sends that are not ready and satisfy 22.3 become ready, with the
+   times and the witnessed mark of 22.3. Rows inserted in step 2 are among them. At most `lifecycle.AdvanceBatch`
+   rows of each table are taken, oldest first by `(block_number, log_index)`; the rest are taken at the positions that
+   follow (the engine records one at every poll, 7.3), where they are unwitnessed by the rule of 22.3, because their
+   condition already held at the position before.
 4. **Lanes.** Insert a row into `lanes` for every pair of source and destination selector among the touched event
    rows that has none, in ascending order of `(source_selector, dest_selector)`. Then lock, in the same order
    (`FOR UPDATE`), the rows of the lanes for which this transaction touched a 1.6 send, a 1.6 execution or a commit
@@ -1569,6 +1799,10 @@ finality policy of the chain, and the time above.
    `updated_at` moves only when something about the message did.
 8. **Announce.** One notification per lane with a changed summary (28.6). It is delivered if and when the transaction
    commits.
+
+The work of one call is bounded by its inputs: a batch holds at most `MaxLogsPerBatch` logs unless it is a single
+block (7.2), a commit root covers at most `MaxRootSpan` messages, and a position takes at most `AdvanceBatch` rows of
+each table.
 
 Locks are taken in one order everywhere: the lease row, the cursor, the chain's own rows (event rows in
 `(block_number, log_index)` order where a statement changes more than one), lanes in `(source_selector,
@@ -1615,11 +1849,11 @@ what the detector of 25.4 looks for.
 ### 22.6 Retention
 
 Event rows that are not canonical are deleted `maintenance.OrphanedLogRetention` after they were orphaned, like the raw
-logs they came from (9.4). `lifecycle.PruneOrphaned(ctx, tx, cutoff, limit)` selects at most `limit` such rows in
-`(chain_id, block_number, log_index)` order with `FOR UPDATE SKIP LOCKED`, deletes them, and runs steps 6 and 7 for
-their messages, so a summary whose last row disappears is deleted with it and one that keeps canonical rows loses its
-`reorged` mark. Deleting rows that are not canonical cannot change which root covers which message, so it needs no
-lane lock. Quarantined logs (20.7) go when their raw log goes.
+logs they came from (9.4). `PruneOrphaned` selects at most `limit` such rows in `(chain_id, block_number, log_index)`
+order with `FOR UPDATE SKIP LOCKED`, deletes them, and runs steps 6 and 7 for their messages, so a summary whose last
+row disappears is deleted with it and one that keeps canonical rows loses its `reorged` mark. Deleting rows that are
+not canonical cannot change which root covers which message, so it needs no lane lock. Quarantined logs (20.7) go when
+their raw log goes.
 
 ## 23. The message state machine
 
@@ -1632,29 +1866,42 @@ which the evidence arrived.
 | State | Means | Evidence | Provenance | Versions |
 |---|---|---|---|---|
 | `sent` | The source OnRamp accepted the message. | A canonical `CCIPMessageSent`. | observed | 1.6, 2.0 |
-| `source_finalized` | The source-side condition the message asked for has been reached: CCIP's off-chain components may act on it. | The send is ready (22.3). | inferred, rule `source-ready/v1` | 1.6, 2.0 |
+| `source_finalized` | The source-side condition the message asked for has been reached: the earliest moment at which CCIP's default verifier (in 1.6, its commit process) may act on the message. | The send is ready (22.3). | inferred, rule `source-ready/v1` | 1.6, 2.0 |
 | `committed` | The destination OffRamp accepted a commit report whose range covers the message's sequence number. | A canonical commit root covering the message (22.5). | observed | 1.6 |
-| `failed` | Execution was attempted on the destination and failed, and no successful execution has been seen. | A canonical `ExecutionStateChanged` with state 3 (failure), and none with state 2. | observed | 1.6, 2.0 |
-| `executed` | Execution succeeded on the destination. | A canonical `ExecutionStateChanged` with state 2 (success). | observed | 1.6, 2.0 |
+| `failed` | The destination OffRamp recorded a failed execution, and no successful one has been seen. | A counted canonical `ExecutionStateChanged` with state 3 (failure), and none with state 2. | observed | 1.6, 2.0 |
+| `executed` | Execution succeeded on the destination. | A counted canonical `ExecutionStateChanged` with state 2 (success). | observed | 1.6, 2.0 |
 | `orphaned` | Every event of the message was seen only on blocks that are no longer canonical. | Event rows, none of them canonical. | observed | 1.6, 2.0 |
 
 The state is the highest that has evidence, in this order: `executed`, `failed`, `committed`, `source_finalized`,
 `sent`. `orphaned` applies only when no row is canonical.
 
-Three things about the table are deliberate.
+Five things about the table are deliberate.
 
+- **`source_finalized` is about the default verifier.** The conditions of 22.3 are those of the Committee Verifier.
+  A 2.0 message can require further verifiers, each of which decides for itself when it attests, by rules that are not
+  public state. The state therefore says "the default verifier may act", not "CCIP may execute".
 - **`committed` claims exactly what was seen.** The report proves that a root over the range was accepted. That the
   message is a leaf of that root follows from how CCIP builds reports, and the service does not verify it: it has no
   Merkle proof before execution.
-- **There is no `verified` state.** In 2.0 verification happens off-chain and leaves nothing on either chain before
-  execution (section 19). Between `source_finalized` and `executed` the service knows only that no execution has been
-  seen.
+- **`failed` claims exactly what was recorded.** In 1.6 only the DON's execution or, after the waiting period, a
+  manual one reaches the OffRamp, both with a proof against a committed root, so a recorded failure is a failure of
+  the message's own execution. In 2.0 `execute` is open to anyone, and the contract's own comments say that the
+  recorded state `FAILURE` "cannot be relied upon to mean that the message execution failed due to an error in the
+  message processing": a call with wrong verifier data is recorded as a failure too (`OffRamp.sol` at the 2.0 commit
+  of `docs/research/SOURCES.md`, the comments on `getExecutionState` and `execute`). The state says that the OffRamp
+  recorded a failure and no success has been seen since. It does not say that the message, its receiver or its
+  verifiers are at fault, and no text of the API or of an alert may say so. 25.3 counts such failures accordingly.
+- **There is no `verified` state.** In 2.0 verification happens off-chain. The default Committee Verifier and the
+  other verifiers the documentation describes leave nothing on either chain before execution (section 19), and the
+  service consumes no signal that is specific to one verifier. Between `source_finalized` and `executed` it knows only
+  that no execution has been seen.
 - **Lateness is not a state.** Whether a message is late is a judgement against thresholds an operator chose; it is
   reported as flags (25.1), beside the state, never instead of it.
 
-`source_finalized` is the one inferred state. Wherever the API reports it, it reports the rule and its inputs: the
-send's block, the finality the message asked for, the recorded block that satisfied the condition, the chain's finality
-policy with its source (section 24), and when the service recorded it, or that it did not see it happen.
+`source_finalized` is the one inferred state. Wherever the API reports it, it reports the rule and its inputs (22.3):
+the send's block, the finality the message asked for, the condition that was met and the recorded block that met it,
+the chain's finality policy with its source (section 24), the two times at which the service recorded it, and whether
+it saw it happen.
 
 ### 23.2 Transitions
 
@@ -1662,7 +1909,7 @@ policy with its source (section 24), and when the service recorded it, or that i
 |---|---|---|
 | none | `sent` | A send is stored. |
 | none | `executed`, `failed` | An execution is stored for a message whose send was never seen: the source chain is not indexed, or the send lies before the first indexed block. |
-| `sent` | `source_finalized` | The send becomes ready (22.3). |
+| `sent` | `source_finalized` | The send is recorded ready (22.3). |
 | `sent`, `source_finalized` | `committed` | A root covering the message is stored (1.6). |
 | `sent`, `source_finalized`, `committed` | `failed` | A failed attempt is stored. |
 | any but `executed` | `executed` | A successful execution is stored. From `failed` this is a retry: by the DON or by hand in 1.6, by anyone in 2.0. |
@@ -1690,11 +1937,12 @@ For one message the API returns a timeline (28.3). It is built from the event ro
 everything that was seen, including what a reorganisation removed:
 
 - the send, with its block, transaction and log;
-- source finality: reached (with the rule, its inputs and the time, or the statement that the time was not observed),
-  or pending;
+- source finality: reached, with the rule, its inputs, the two times at which the service recorded it and whether it
+  saw it happen (22.3); or pending;
 - for 1.6, the commit;
 - for 2.0, one entry `verification` with status `not_observable`, so that the gap is visible and explained;
 - every execution attempt in order, failed ones included, with the return data and, when known, the details of 27;
+  an execution that did not count (22.2) is listed with the anomaly that excluded it;
 - rows that are no longer canonical, marked as such.
 
 Every entry carries its provenance, the reference to its evidence (chain, block number and hash, transaction, log
@@ -1706,11 +1954,12 @@ These hold for every sequence of ingestion transactions, and the tests of `inter
 check them:
 
 1. The summary of a message equals `Fold` of its event rows. In particular it does not depend on the order in which
-   the rows were stored, on how they were split into transactions, or on how often a log was delivered.
-2. A message with a canonical successful execution is `executed`, whatever else is stored.
-3. Reverting blocks and applying the same blocks again gives the summary it had before, except for the times of
-   finality and readiness, which are recorded afresh.
+   the rows were stored or read, on how they were split into transactions, or on how often a log was delivered.
+2. A message with a counted canonical successful execution is `executed`, whatever else is stored.
+3. Reverting blocks and applying the same blocks again gives the summary it had before, except for the facts of 22.3,
+   which are recorded afresh with new times.
 4. No committed summary lacks a state, and no summary exists for a message without event rows.
+5. A fact of 22.3, once recorded, stays for as long as its row is canonical, whatever positions follow.
 
 ## 24. Finality per chain
 
@@ -1719,45 +1968,55 @@ Section 6.1 defines the two policies. This section says which one each chain get
 The policy answers one question: from which moment may CCIP's off-chain components treat a source block as final? The
 best public evidence is how Chainlink's own node software is configured for each chain, because CCIP 1.6 reads source
 chains through it (`docs/research/chainlink-node.md` section 3), and what the CCIP documentation says about each chain
-(`docs/research/official-docs.md` section 5). Both agree for every chain below.
+(`docs/research/official-docs.md` section 5). For the seven mainnets the two agree. The documentation's table does not
+cover testnets: their policies come from the node's configuration alone. The policy of a local development chain is
+synthetic and says nothing about any network.
 
-| Chain | Chain id | Selector | Policy | Safe tag | Evidence |
+| Chain | Preset | Chain id | Selector | Policy | Evidence |
 |---|---|---|---|---|---|
-| Ethereum | 1 | 5009297550715157269 | `tag` | yes | node: `FinalityTagEnabled = true`; docs: "Finality tag" |
-| Arbitrum One | 42161 | 4949039107694359620 | `tag` | yes | the same |
-| Base | 8453 | 15971525489660198786 | `tag` | yes | the same |
-| OP Mainnet | 10 | 3734403246176062136 | `tag` | yes | the same |
-| Polygon PoS | 137 | 4051577828743386545 | `depth`, 500 blocks | no | node: `FinalityTagEnabled = false`, `FinalityDepth = 500`, with the comment that the tag has been violated on this chain; docs: "Block depth (500 blocks)" |
-| Avalanche C-Chain | 43114 | 6433500567565415381 | `tag`, offset 2 | no | node: tag enabled, `FinalizedBlockOffset = 2`; docs: "Finality tag" |
-| BNB Smart Chain | 56 | 11344663589394136015 | `tag`, offset 2 | no | the same |
-| Ethereum Sepolia | 11155111 | 16015286601757825753 | `tag` | yes | node defaults for the testnet |
-| Arbitrum Sepolia | 421614 | 3478487238524512106 | `tag` | yes | the same |
-| Base Sepolia | 84532 | 10344971235874465080 | `tag` | yes | the same |
-| OP Sepolia | 11155420 | 5224473277236331295 | `tag` | yes | the same |
-| Avalanche Fuji | 43113 | 14767482510784806043 | `tag`, offset 2 | no | the same |
-| Local development chain | configured | configured | `tag` | yes | the development node derives both tags from the head |
+| Ethereum | `ethereum-mainnet` | 1 | 5009297550715157269 | `tag` | node: `FinalityTagEnabled = true`; docs: "Finality tag" |
+| Arbitrum One | `arbitrum-mainnet` | 42161 | 4949039107694359620 | `tag` | the same |
+| Base | `base-mainnet` | 8453 | 15971525489660198786 | `tag` | the same |
+| OP Mainnet | `optimism-mainnet` | 10 | 3734403246176062136 | `tag` | the same |
+| Polygon PoS | `polygon-mainnet` | 137 | 4051577828743386545 | `depth`, 500 blocks | node: `FinalityTagEnabled = false`, `FinalityDepth = 500`, with the comment that the tag has been violated on this chain; docs: "Block depth (500 blocks)" |
+| Avalanche C-Chain | `avalanche-mainnet` | 43114 | 6433500567565415381 | `tag`, offset 2 | node: tag enabled, `FinalizedBlockOffset = 2`; docs: "Finality tag" |
+| BNB Smart Chain | `bsc-mainnet` | 56 | 11344663589394136015 | `tag`, offset 2 | the same |
+| Ethereum Sepolia | `ethereum-sepolia` | 11155111 | 16015286601757825753 | `tag` | node configuration for the testnet |
+| Arbitrum Sepolia | `arbitrum-sepolia` | 421614 | 3478487238524512106 | `tag` | the same |
+| Base Sepolia | `base-sepolia` | 84532 | 10344971235874465080 | `tag` | the same |
+| OP Sepolia | `optimism-sepolia` | 11155420 | 5224473277236331295 | `tag` | the same |
+| Avalanche Fuji | `avalanche-fuji` | 43113 | 14767482510784806043 | `tag`, offset 2 | the same |
+| Local development chain | none | configured | configured | `tag` | none: the development node derives both tags from the head |
 
-The safe tag is read only where it lies between the head and the final block and means something of its own: on
-Ethereum and on the three rollups. Elsewhere finality takes seconds, or the public endpoints do not serve the tag
-(Polygon), and a message that asks for `safe` is treated by the rule for finality (22.3). No message asks for it today:
-the documentation calls the flag reserved for future use.
+**The safe tag.** Every preset asks for the `safe` block (`SafeTag = true`), as the node's configuration does: its
+fallback and every chain file that was read set `SafeTagSupported = true`. Whether the tag is served is a property of
+the provider, not of the policy. A provider that refuses it costs nothing: the observation simply has no safe block
+(6.3), and a message that asks for `safe` is then judged by finality (22.3). Polygon's public endpoints refused the
+tag when they were measured on 2026-12-11 (`docs/research/official-docs.md` section 7). No message asks for `safe`
+today: the documentation calls the flag reserved for future use.
 
 Polygon is the case that shows why the policy is configured and not read from the chain. Its nodes serve a `finalized`
 tag, one public endpoint reported it one block behind the head, and CCIP does not trust it. The service follows CCIP,
 not the node.
 
 **What is not known.** In CCIP 2.0 the source chain is read by the verifiers of each message, which are separate
-software, and their per-chain settings are not in the public sources that were examined. The service assumes they
-wait as the node does. The counter of 23.2 is the check on that assumption.
+software. The Committee Verifier's source resolves each chain's defaults from that same node configuration: the CCIP
+fallback, then the node's file for the chain, then CCIP's file for it (`chainlink-ccv`,
+`integration/pkg/accessors/evmconfig/chaindefaults/README.md`, at the commit in `docs/research/SOURCES.md`). The
+policies above are therefore also its defaults. Which version runs in production, what it overrides at run time, and
+how any other verifier is configured are not public. The service assumes the defaults. The counter of 23.2 is the
+check on that assumption.
 
 **Timing defaults.** These are operator settings with defaults per chain, not protocol constants. `ExpectedFinality`
 is the larger of the time the CCIP documentation gives and the gap between head and final block measured through
-public endpoints on 2026-12-11, rounded up (`docs/research/official-docs.md` sections 5 and 7).
+public endpoints on 2026-12-11, rounded up (`docs/research/official-docs.md` sections 5 and 7); for the testnets,
+which the documentation does not cover, it is the measurement alone. It is used for `FinalityStallAfter` and shown
+by the API; no judgement about a message rests on it (25.1).
 
 | Chain | Block interval seen | `PollInterval` | `LiveLagBlocks` | `HeadStallAfter` | `ExpectedFinality` |
 |---|---|---|---|---|---|
 | Ethereum | 12 s | 6s | 5 | 3m | 16m |
-| Arbitrum One | 0.25 s | 2s | 240 | 5m | 19m |
+| Arbitrum One | 0.25 s | 2s | 240 | off | 19m |
 | Base | 0.2 s | 2s | 300 | 2m | 18m |
 | OP Mainnet | 2 s | 2s | 30 | 2m | 20m |
 | Polygon PoS | 1.5 s | 3s | 40 | 2m | 17m |
@@ -1769,13 +2028,14 @@ public endpoints on 2026-12-11, rounded up (`docs/research/official-docs.md` sec
 | OP Sepolia | 2 s | 2s | 30 | 2m | 26m |
 | Avalanche Fuji | 1 s | 2s | 60 | 2m | 10s |
 
-`LiveLagBlocks` is about one minute of blocks. `HeadStallAfter` is off for Arbitrum Sepolia because that chain produces
-a block only when there is a transaction, as the node's own configuration notes. `FinalityStallAfter` (25.3) defaults
-to three times `ExpectedFinality` and at least ten minutes.
+`LiveLagBlocks` is about one minute of blocks. `HeadStallAfter` is off for both Arbitrum chains: they produce a block
+only when there is a transaction, and the node's own configuration switches its equivalent check off for both
+(`NoNewHeadsThreshold = '0'`). A quiet period is not a stall there. `FinalityStallAfter` (25.3) defaults to three
+times `ExpectedFinality` and at least ten minutes.
 
-These rows are built in as **presets** (section 29), keyed by name, together with each chain's Router address from the
-CCIP directory. A preset is a starting point: every field can be overridden, and a chain that has no preset is
-configured in full.
+These rows are built in as **presets** (section 29), under the names in the first table, which are this project's own,
+together with each chain's Router address from the CCIP directory. A preset is a starting point: every field can be
+overridden, and a chain that has no preset is configured in full.
 
 ## 25. Detection
 
@@ -1783,47 +2043,129 @@ Section 22 records facts. This section draws conclusions from them: that a messa
 that a chain has stopped finalising. Every conclusion here is **inferred**, carries the rule that produced it and the
 facts it used, and can be reproduced from the stored rows.
 
+One principle governs the section: **the service says "late" only where it has looked.** That it has not seen an
+execution is evidence of lateness only where it would have seen one. Where it cannot tell, it says so, and "cannot
+tell" is never shown or alerted as "on time", nor as "late".
+
 ### 25.1 What "late" means
 
-A message cannot be late before CCIP may act on it, so the clock starts when the message is ready (22.3):
+**The clock starts when the message is ready** (22.3). A message cannot be late before CCIP may act on it.
 
-- `base` is `source_ready_at` when the service recorded that time. When the message is ready but the service did not
-  see it become so, `base` is an estimate and is labelled as one: `sent_at + ExpectedFinality` of the source chain
-  (section 24), or `sent_at` itself for a message that asked for a block depth;
+- `base` is the time at which the service recorded the message ready, on the source chain's clock
+  (`source_ready_head_time`). An estimate of that moment is never used: an estimate can lie before the moment itself,
+  and a judgement that starts too early is a false alarm. When the service did not witness the moment (22.3), the base
+  is an upper bound: the message may have been waiting for longer than the assessment says, never for less. The API
+  says which of the two it is.
 - `execution due = base + DelayedAfter`, `stalled at = base + StalledAfter`. Both periods are set per lane in the
   configuration, with defaults of 15 minutes and 2 hours. They are operator thresholds, not protocol constants: CCIP
   promises no execution time.
 
-Lateness is a statement about the destination chain, so it is judged by the destination chain's clock, and only when
-the service can actually see that chain. A message is assessed only if all of these hold:
+**How far the service has seen the destination.** Lateness is a statement about the destination chain: the message
+was not executed there. The service can make it only as far as it has read that chain. `core.DestinationFacts` lists
+what decides that, and `DestinationFacts.View` turns the facts into a `core.DestinationView`. The API and the alert
+evaluator each load the facts with a query of their own (section 3), and both leave the judgement to that one
+function.
 
-1. its send was observed, it is ready, and it has no successful execution;
-2. its destination chain is indexed, and that chain's status is `live`;
-3. it was sent at or after the destination chain's **coverage time**, because the execution of an older message may
-   lie where the service has not looked. The coverage time is the block time of the first block of the chain's live
-   stream (`ingest_cursors.from_block_time`). A backfill stream that reaches into the live stream's range (its last
-   block is at or above the live stream's first: the backlog of a late start, the history of a contract the filter
-   gained, 7.1 and 7.5) may hold the execution of any message sent before the stream existed. While such a stream is
-   unfinished the chain is **catching up**, and its coverage time is the time at which the newest of them was created.
-   History below the live stream's first block cannot hold the execution of a message sent after that block, so asking
-   for it changes nothing. `core.CoverageTime` computes both.
+| Fact | Read from |
+|---|---|
+| `Indexed` | the chain has a row in `chains` with `enabled` true (section 29) |
+| `Status` | `chain_state.status` |
+| the recorded head: `HeadKnown`, `HeadNumber`, `HeadTime`, `HeadObservedAt` | `chain_state.head_number`, `head_time`, `head_observed_at` |
+| the live stream: `LiveKnown`, `LiveNextBlock`, `LiveFromBlock`, `LiveFromTime` | the chain's live cursor: `next_block`, `from_block`, `from_block_time` |
+| `Unfinished` | the chain's backfill cursors that are not `complete`: `to_block`, `created_head_time` |
+| `RampsReadTime`, `RampsReadAt` | the Router's row in `contracts`: `ramps_read_block_time`, `ramps_read_at` (21.1) |
+| `UnfollowedOffRamp` | a row of `lane_contracts` with role `offramp` for the lane's source selector whose contract is supported and whose address is not among the `addresses` of the live cursor's `filter` (7.5) |
+| `UnreadableOffRamp` | an active row of `lane_contracts` with role `offramp` for the lane's source selector whose contract is unsupported for another reason than `older_version` (21.1) |
+| `QuarantinedExecution` | a row of `decode_failures` for the chain whose `topic0` is that of an execution event (20.1, 20.7) |
 
-Then, with `seen until` being the block time of the destination chain's recorded head:
+The view answers three questions.
+
+- *Until when has the service seen the chain?* `SeenUntil`, on the chain's clock, and `SeenAt`, on the service's. The
+  service has seen the chain up to its recorded head only when the live stream has ingested every block up to that
+  head (`next_block` is above `head_number`); a position is recorded before the blocks below it are read (7.3), so
+  the recorded head alone does not say so. And it has seen the chain only as far as it knows the chain's OffRamps: an
+  execution on an OffRamp that the Router named after the last read of its list is in no log the service asked for.
+  Both values are therefore the earlier of the recorded head and that read, each on its own clock, and both are
+  absent when the live stream is behind the head or either of the two is missing.
+- *From when is what it has seen complete?* `LiveFrom` is the block time of the first block of the live stream: the
+  service knows nothing of the chain before it, and never will unless asked. `CoverageFrom` is the chain's **coverage
+  time**. It equals `LiveFrom`, unless a backfill stream reaches into the live stream's range (its last block is at or
+  above the live stream's first: the backlog of a late start, the history of a contract the filter gained, 7.1 and
+  7.5). Such a stream may hold the execution of any message that was sent before the newest block of its range
+  existed. While one is unfinished the chain is **catching up**, and its coverage time is the latest
+  `created_head_time` among those streams: a message sent at or after it was sent when every block of those ranges
+  already existed, so its execution lies in blocks the live stream reads. History below the live stream's first block
+  cannot hold the execution of a message sent after that block, and asking for it changes nothing. A reaching stream
+  without a recorded head time, and an OffRamp that is on record and not followed yet, make the coverage time
+  unknown, with the chain catching up. `core.CoverageTime` computes it.
+- *Is there a hole the service knows of?* `Incomplete`: the chain holds a quarantined log of an execution event, which
+  may be the execution of any message (20.7), or the Router names an OffRamp for the lane's source chain that the
+  service cannot read.
+
+**Whether a message is judged.** The reason is the first of these that applies, and the API reports it with every
+message (`core.AssessmentReason`):
+
+| Reason | The message is not judged because |
+|---|---|
+| `executed` | it was executed: there is nothing to judge |
+| `orphaned` | no event of it is canonical |
+| `send_not_observed` | its send was never seen, so there is no time to measure from |
+| `not_ready` | CCIP may not act on it yet |
+| `destination_not_indexed` | its destination chain is not read |
+| `destination_not_live` | the destination's status is not `live`, or the service cannot say until when it has seen the chain |
+| `destination_incomplete` | the record of executions on the destination has a hole the service knows of |
+| `before_coverage` | it was sent before the destination's live stream began: its execution may lie in blocks that will never be read. This does not pass with time. |
+| `destination_catching_up` | it was sent before the destination's coverage time, or that time is unknown: its execution may lie in blocks that have not been read yet. This passes when the backfill completes. |
+| `assessed` | (the message is judged) |
+
+"Not flagged" must never be read as "on time" when the truth is "cannot tell".
+
+**The judgement.** A message that is judged is late when the service has seen the destination chain for the whole
+threshold after the message became ready, and found no execution. "For the whole threshold" is measured on two clocks,
+and both must agree:
 
 | Flag | Condition |
 |---|---|
-| `delayed` | `seen until >= execution due` |
-| `stalled` | `seen until >= stalled at` |
-| `manual_execution_eligible` | 2.0: the state is `failed` (anyone may execute a 2.0 message again). 1.6: the state is `failed`; or the state is `committed` and the block time of the destination's recorded head exceeds the block time of the commit by more than the OffRamp's `permissionLessExecutionThresholdSeconds` as last read by the registry (21.3). With the threshold unknown the flag is not set. |
-| `reorged` | the summary's `reorged` mark (22.2); not an assessment, and set regardless of conditions 1 to 3 |
+| `delayed` | `SeenUntil >= base + DelayedAfter` **and** `SeenAt >= source_ready_observed_at + DelayedAfter` |
+| `stalled` | the same, with `StalledAfter` |
+| `manual_execution_eligible` | 2.0: the state is `failed` (anyone may execute a 2.0 message again). 1.6: the state is `failed`; or the state is `committed` and `SeenUntil` exceeds the block time of the commit by more than the OffRamp's `permissionLessExecutionThresholdSeconds` as last read by the registry (21.3). With the threshold unknown, or `SeenUntil` absent, the flag is not set. |
+| `reorged` | the summary's `reorged` mark (22.2); not an assessment, and set whatever the reason |
 
-`manual_execution_eligible` is a statement about the contract's rules, not about lateness, and does not depend on
-conditions 2 and 3.
+`manual_execution_eligible` is a statement about the contract's rules, not about lateness, and does not depend on the
+reason either.
 
-A message that fails one of the conditions gets no lateness flag, and the API says why. The reason is the first of
-these that applies: `executed`, `orphaned`, `send_not_observed`, `not_ready`, `destination_not_indexed`,
-`destination_not_live`, `before_coverage`; when none does it is `assessed`. "Not flagged" must never be read as "on
-time" when the truth is "cannot tell".
+The first condition compares two block times: the destination chain's clock at the point up to which the service has
+seen it, with the source chain's clock when the message was recorded ready. The second compares two readings of the
+service's own clock, taken when it recorded those same two things. Each alone can make a message look late too early.
+
+- A chain's head can stand still while time passes: a chain that produces a block only when there is a transaction, a
+  quiet development chain. The block time taken when the message was recorded ready may then be older than that
+  moment, and a rule on block times alone would start the clock too early. The service's clock does not stand still.
+- The service's clock can be wrong. A constant error cancels in the difference of two readings. A step does not, and
+  neither does a machine that was suspended: a rule on the service's clock alone would count time in which nothing
+  was seen. The chains' block times do not step with it.
+
+**What remains.** These are the errors the rule can still make. The API states them where they apply, and
+`docs/limitations.md` lists them.
+
+- With a base that was not witnessed, a message is flagged later than it would be with the true one. Never earlier.
+- A witnessed base is exact to within `lifecycle.MaxObservationGap` plus whatever delay the provider has in advancing
+  its own tags (22.3).
+- On a destination chain that produces no block, no message becomes late: lateness is asserted only once a block
+  newer than the due time exists. A chain that has stopped is the business of `head_stalled` and `finality_stalled`
+  (25.3).
+- A false "late" needs two things at once: a source chain whose head stood still before the message was recorded
+  ready, and a step forward of the service's clock, by about the threshold, between the two readings. Or it needs
+  chain clocks that disagree by about the threshold (section 12).
+- An OffRamp that the Router named and removed again between two reads of its list (21.1) is never seen, and neither
+  is an execution on it.
+- Up to `registry.StatusInterval` passes between a block and the next read of the list, so a flag can appear that
+  much later than the thresholds alone would have it.
+
+**Order of reads.** Whoever applies the rule loads the destination facts first and the messages afterwards, or both in
+one snapshot. An execution in a block that the view counts as seen was stored by the transaction that moved the cursor
+past that block (7.3), so a reader that loads the view first finds it. The other order can pair an old list of
+messages with a newer view, and flag a message whose execution was stored in between.
 
 The rule is one pure function, `core.AssessMessage`, used by the alert evaluator and by the API alike, so a message
 cannot be late in one place and on time in the other. Its rule id is `execution-delay/v1`.
@@ -1834,15 +2176,21 @@ The `alerts` role runs one evaluator, a singleton under the lease `alerts/evalua
 `alert.EvaluateInterval` it evaluates each enabled rule. A rule reads the database and returns, per **key**, one of:
 
 - a **finding**: severity, title, summary, evidence;
-- **clear**: the condition does not hold;
-- **unknown**: the rule cannot tell for this key right now. The three rules about messages (`messages_delayed`,
-  `executions_failed`, `commit_unexecuted`) are unknown, not clear, for a key without a finding whose destination chain
-  is not `live` or is catching up (25.1): what they did not find may be where the service has not looked.
+- **clear**: the rule looked, and the condition does not hold;
+- **unknown**: the rule cannot tell for this key right now.
 
 For each rule, in one transaction that begins with `CheckFence`: a finding opens or refreshes the incident of that
 rule's kind and key (`IncidentStore.Open`); a clear key resolves it; an unknown key leaves it as it is. An incident is
 never resolved because the service lost sight of the thing it describes. A rule that fails is retried at the next
 interval and is counted (section 30); it does not affect the other rules.
+
+**Every message rule has a horizon.** It looks back a fixed time, its lookback (25.3). Evidence that is older stops
+counting: without that, a message that will never be executed would keep an incident open for ever, and a rule's work
+would grow without bound. When the only evidence of an open incident has aged out, nothing was fixed, and the incident
+must not say so: it is resolved with the resolution `expired`, where every other resolution is `cleared` (9.3). To
+tell the two apart, a rule that finds nothing for a key with an open incident asks once more without the lower bound
+of its lookback, for one row; if there is one, the resolution is `expired`. The notification says which it is
+(section 26).
 
 The evaluator owns the incident kinds of its rules and never touches the kinds the indexer opens itself
 (`all_providers_down`, `chain_halted`, `reorg_beyond_finality`, `reconciliation_mismatch`, `unsupported_contract`,
@@ -1852,30 +2200,87 @@ The evaluator owns the incident kinds of its rules and never touches the kinds t
 
 | Kind | Key | Finding when | Severity |
 |---|---|---|---|
-| `messages_delayed` | lane | at least one message of the lane is `delayed` | `warning`; `critical` once one is `stalled` |
-| `executions_failed` | lane | at least one message of the lane is in state `failed` and its last attempt is younger than `FailedLookback` | `warning` |
+| `messages_delayed` | lane | at least one message of the lane that was recorded ready within `DelayedLookback` is `delayed` | `warning`; `critical` once one is `stalled` |
+| `executions_failed` | lane | at least one message of the lane is in state `failed`, and its failure has stood for `FailedAfter` and is younger than `FailedLookback` | `warning` |
 | `commit_unexecuted` | destination chain and source selector | 25.4 | `warning` |
 | `finality_stalled` | chain | the chain's policy is `tag` and the block time of the recorded head exceeds that of the recorded finalized block by more than the chain's `FinalityStallAfter` | `critical` |
 | `head_stalled` | chain | the chain's `HeadStallAfter` is not zero, a head is recorded, and the service's clock is ahead of the block time of the recorded head by more than `HeadStallAfter` | `warning` |
-| `lane_cursed` | lane; `chain:<selector>` for a global curse | the registry's last status check found the curse on either side (21.3) | `critical` |
-| `lane_disabled` | lane | the registry's last status check found the lane disabled on either side (21.3) | `info` |
+| `lane_cursed` | lane; `chain:<selector>` for a global curse | rule `lane-status/v1` answers "cursed" for either side (21.3) | `critical` |
+| `lane_disabled` | lane | rule `lane-status/v1` answers "disabled" for either side (21.3) | `info` |
 
 The evidence of a lane finding is the number of affected messages, the oldest of them, and up to
 `alert.EvidenceLimit` message ids, oldest first. Individual messages do not get incidents: an outage that delays ten
 thousand messages is one incident per lane, not ten thousand alerts.
 
+**The three message rules** (`messages_delayed`, `executions_failed`, `commit_unexecuted`) work lane by lane, for the
+lanes whose destination chain is indexed, with the destination view of 25.1, which they load first.
+
+- A key is **unknown** when its destination cannot be judged at all: the status is not `live`, `SeenUntil` is absent,
+  the view is incomplete, or `LiveFrom` or the coverage time is unknown.
+- Otherwise the rule selects **candidates** in SQL, by the same comparisons `core.AssessMessage` makes, on stored
+  columns and through an index, oldest first, at most `alert.ScanLimit` rows. `core.AssessMessage` is then applied to
+  each candidate and is what decides; the SQL only keeps the work small.
+- A key with a finding among its candidates is a finding. When the limit was reached, the evidence says that its count
+  is a lower bound.
+- A key without one is **clear**, unless the chain is catching up or the limit was reached, in which case it is
+  unknown: what the rule did not find may be where it has not looked.
+
+The candidates of `messages_delayed`, with `seenUntil`, `seenAt` and `coverageFrom` taken from the view:
+
+```sql
+SELECT ... FROM messages
+WHERE source_selector = $source AND dest_selector = $dest
+  AND source_ready AND state IN ('source_finalized', 'committed', 'failed')
+  AND source_ready_head_time   <= $seenUntil - $delayedAfter
+  AND source_ready_observed_at <= $seenAt - $delayedAfter
+  AND source_ready_head_time   >= $seenUntil - $delayedLookback
+  AND sent_at >= $coverageFrom
+ORDER BY source_ready_head_time, message_id
+LIMIT $scanLimit
+```
+
+The candidates of `executions_failed`:
+
+```sql
+SELECT ... FROM messages
+WHERE source_selector = $source AND dest_selector = $dest
+  AND state = 'failed'
+  AND exec_time <= $seenUntil - $failedAfter
+  AND exec_time >= $seenUntil - $failedLookback
+  AND exec_time >  $coverageFrom
+  AND (version = '1.6' OR send_chain_id IS NOT NULL)
+ORDER BY exec_time, message_id
+LIMIT $scanLimit
+```
+
+`exec_time` of a message in state `failed` is the block time of its last failed attempt (22.2). The rule counts a
+failure only when all of these hold:
+
+- it has stood for `FailedAfter`, on the destination chain's clock. A failure is often followed by a retry, and in 2.0
+  a failure may be the record of somebody's incorrect call, which the executor's own attempt follows (23.1);
+- the attempt lies after the destination's coverage time: an older failure may have been followed by a success in
+  blocks that have not been read;
+- for a 2.0 message, its send was observed. Anyone can have a 2.0 OffRamp record a failure for a message that was
+  never sent, so a failure without a send is shown with its message and never counted for a lane. A 1.6 failure needs
+  a committed root and a proof, and counts without a send.
+
+A finding of `executions_failed` says that the OffRamp recorded failures which nothing has followed. It does not say
+whose fault they are (23.1).
+
 `finality_stalled` compares two block times of the same chain, so it needs no clock of the service and no assumption
 about the chain's block interval. `FinalityStallAfter` defaults to three times the chain's `ExpectedFinality`, and not
 less than ten minutes. Under a `depth` policy the final block moves with the head by construction, so the rule does not
-apply. `head_stalled` is the one rule that compares a chain's clock with the service's own; it is `unknown`, not clear,
-while the chain's status is `degraded` or `halted`, because then it is the service that is not looking.
+apply.
 
-The two lane-status rules are `unknown` for a side whose status the registry could not read. Chain health otherwise
-(providers, lag, reorganisations) is reported through metrics and the chain's status, not through incidents: an
-incident is for something a person should look at.
+`head_stalled` is the one rule that compares a chain's clock with the service's own, and it is wrong by whatever the
+service's clock is wrong: a clock that runs ahead by more than `HeadStallAfter` opens the incident on every chain at
+once, which is how to recognise it. The rule is `unknown`, not clear, while the chain's status is `degraded` or
+`halted`, because then it is the service that is not looking. It is switched off for chains that produce blocks only
+on demand (section 24).
 
-The message rules read the lane's messages that are not yet executed, oldest first, at most `alert.ScanLimit` of them,
-and apply `core.AssessMessage` to each. When the limit is reached the evidence says that the count is a lower bound.
+The two lane-status rules are `unknown` for a side for which rule `lane-status/v1` answers "unknown" (21.3). Chain
+health otherwise (providers, lag, reorganisations) is reported through metrics and the chain's status, not through
+incidents: an incident is for something a person should look at.
 
 Each rule can be disabled and its thresholds changed in the configuration (section 29). `GET /api/v1/alerts/rules`
 lists the rules as configured; the configuration file is the only way to change them.
@@ -1887,10 +2292,15 @@ covers sequence numbers `min..max` of one source chain; each of them must eventu
 event that names its sequence number. A sequence number that stays without any execution attempt is a message that is
 stuck after commit, found without ever having seen it sent.
 
-For each canonical root on an indexed chain whose status is `live`, emitted at or after that chain's coverage time
-(25.1), not older than `CommitLookback` and older than `CommitExecutionBudget` by the chain's own clock: count the sequence
-numbers in `min..max` that have no canonical execution row, successful or not, from the same OffRamp for that source
-selector. A count above zero is a finding. The evidence names the roots and the first missing sequence numbers.
+For a destination chain that can be judged (25.3) and a source selector, the rule takes the canonical roots of that
+source on that chain whose block time is after the chain's coverage time, at most `CommitLookback` and at least
+`CommitExecutionBudget` before `SeenUntil`, oldest first, at most `alert.ScanLimit` of them. For each it counts the
+sequence numbers in `min..max` that have no canonical execution row, successful or not, from the same OffRamp for that
+source selector. A count above zero is a finding. The evidence names the roots and the first missing sequence numbers.
+Every time in this rule is a block time of the destination chain.
+
+The work is bounded: a root covers at most `lifecycle.MaxRootSpan` sequence numbers (22.1), and the count for one root
+is one range scan of an index (`message_executions_sequence`).
 
 A sequence number that has only failed attempts is not missing; its message has a summary in state `failed` and is the
 business of `executions_failed`.
@@ -1905,8 +2315,10 @@ Delivery has two stages, both outbox consumers in the `alerts` role, and neither
 
 1. **Routing.** A worker claims messages of topic `incident`, reads the incident, and for every configured channel
    whose filter accepts it (minimum severity, kinds, data source) enqueues one message of topic `alert/<channel>`
-   with the key of the incident message it is routing, in the transaction that acknowledges that message. Enqueue is
-   idempotent on the key, so routing the same transition twice creates nothing new.
+   with the key of the incident message it is routing. The enqueues of one incident message are one transaction.
+   After it has committed, and only then, the worker acknowledges the incident message (`Outbox.Ack`, which is a
+   transaction of its own, 9.2). A crash between the two leaves the incident message claimed; when its visibility
+   period ends it is routed again, and because enqueue is idempotent on the key, the second routing creates nothing.
 2. **Sending.** A worker per channel claims its topic and delivers. The incident is read at delivery time, so a retry
    sends the current state; the transition and its time come from the message.
 
@@ -1916,6 +2328,10 @@ Channels:
 |---|---|
 | `log` | One structured log line at a level that follows the severity. |
 | `webhook` | `POST` of a JSON document (`AlertNotification` in `api/openapi.yaml`) to a configured URL, with `Idempotency-Key: <topic>/<key>`. When a signing secret is configured, `X-Sentinel-Signature: sha256=<hex>` carries the HMAC-SHA256 of the body. |
+
+A notification of a resolved incident says how it ended: `cleared`, when the condition no longer holds, or `expired`,
+when its evidence aged out of the rule's horizon and nothing is known to have been fixed (25.2). A receiver that
+closes tickets on "resolved" can tell the two apart.
 
 A webhook delivery succeeds on any 2xx status. 408, 429 and 5xx, timeouts and connection errors are retried with
 full-jitter backoff, honouring `Retry-After`; any other status is permanent and the message is buried at once with
@@ -1955,14 +2371,31 @@ express: what the values mean, where they come from, and how the server behaves.
 - The API is read-only: every operation is a `GET`. It has no authentication, because everything it serves is derived
   from public chain data; an operator who does not want it public puts it behind a proxy (`docs/threat-model.md`).
 - Errors are `application/problem+json`. Unknown query parameters and malformed values are `400`, not ignored.
-- Chain selectors and token amounts are decimal strings. Hashes and addresses are lowercase `0x` hex. A receiver or
-  token address of another chain family is hex of whatever length that family uses. Times are RFC 3339 in UTC.
-- Lists are paged by an opaque cursor that encodes the sort key of the last row and a digest of the filters; a cursor
-  used with other filters is `400`. `limit` defaults to 50 and may not exceed 200. A page can be shorter than `limit`
-  and still have a `nextCursor`; a list has ended when `nextCursor` is `null`.
+- Chain selectors and token amounts are decimal strings, and so are the ids of incidents, reorganisations and
+  reconciliation runs: none of them is safe as a JSON number. Hashes and addresses are lowercase `0x` hex. A receiver
+  or token address of another chain family is hex of whatever length that family uses. Times are RFC 3339 in UTC.
 - Every object derived from chain data carries `dataSource` (section 31). Every field that can be inferred carries its
   provenance, and an inferred value comes with the rule that produced it and that rule's inputs.
 - Each request runs under `api.QueryTimeout`. Responses carry `Cache-Control: no-store` and `X-Request-Id`.
+
+**Paging.** Lists are paged by an opaque cursor, and `limit` defaults to 50 and may not exceed 200.
+
+- The cursor encodes the sort key of the last row the server **examined** and a digest of the filters; a cursor used
+  with other filters is `400`. With a filter the server applies after reading (a flag, 28.2), the last row examined
+  need not be one it returned, which is what lets the next request go on from there.
+- A page can be shorter than `limit`, or empty, and still have a `nextCursor`. A list has ended when, and only when,
+  `nextCursor` is `null`.
+- A list is read live. There is no snapshot across pages, and the data changes while a client pages through it:
+
+  | Sort | What a client paging through can see |
+  |---|---|
+  | `sentAt_desc` | A message stored after the first page lies ahead of the cursor and is not returned in this pass. |
+  | `sentAt_asc` | A message stored meanwhile is returned when the pass reaches it. |
+  | either | A message's place changes when its send is first stored after one of its executions, or when a reorganisation moves its send to another block. Such a message can be returned twice or missed once. |
+  | `updatedAt_desc` | A summary that changes moves to the front. One that changes before the pass reaches it is missed in this pass; none is returned twice. |
+
+  A client that needs every message reads again from the start, or follows the event stream (28.6) and fetches what
+  it names. `updatedAt_desc` exists for exactly that: read from the front until a row that was seen before.
 
 `internal/api` reads every table and writes none. It holds its own read-only queries; ownership of a table (section
 3) is about who writes it.
@@ -1983,47 +2416,87 @@ express: what the values mean, where they come from, and how the server behaves.
 | `q` | 32 bytes of hex: a message id or a transaction hash. 20 bytes: a sender or receiver. Anything else is `400`. |
 | `sort` | `sentAt_desc` (default), `sentAt_asc`: by `(orderingTime, messageId)`. `updatedAt_desc`: by `(updatedAt, messageId)`. |
 
-`flags` and `assessment` are computed when the request is served, by `core.AssessMessage` with the lane's thresholds
-and the destination chain's recorded head; they are not stored, because they change as time passes without any event.
-A filter on `delayed`, `stalled` or `manual_execution_eligible` selects candidates in SQL (messages that are not yet
-executed) and applies the function to each, reading further candidates until the page is full or `api.FlagScanLimit`
-rows have been examined.
+A summary in the list carries its `flags` and a short `assessment`: the rule id and the reason of 25.1. Both are
+computed when the request is served, by `core.AssessMessage` with the lane's thresholds and the destination view of
+the lane (25.1); they are not stored, because they change as time passes without any event. The server loads the
+views first and the messages afterwards (25.1, "Order of reads").
+
+A filter on `reorged` is a stored column. A filter on `delayed`, `stalled` or `manual_execution_eligible` selects
+candidates in SQL (messages that are not yet executed, through the same index the page would use without the flag)
+and applies the function to each, reading further candidates until the page is full or `api.FlagScanLimit` rows have
+been examined in this request. The cursor then names the last candidate examined (28.1).
 
 ### 28.3 Messages: one message
 
 `GET /api/v1/messages/{messageId}` returns the summary and:
 
 - what the send carried: fee token and amount, token transfers (amount delivered, amount requested, source pool,
-  token addresses), payload length, the finality the message asked for (mode, depth, raw bytes), the OnRamp;
+  token addresses), payload length, the finality the message asked for (mode, depth, raw bytes), the OnRamp. All of it
+  is absent when the send was not observed;
+- **source readiness** (22.3, rule `source-ready/v1`), always labelled inferred: whether the message is ready; the
+  condition that was met and the recorded block that met it; the two times at which the service recorded it,
+  `readyHeadTime` on the source chain's clock and `readyObservedAt` on its own; `witnessed`; and the rule's other
+  inputs: the send's block, the requested finality, and the chain's finality policy with its `source`, which is
+  `preset` for a built-in policy (section 24 gives its evidence) and `configured` for one an operator set;
 - the **timeline** of 23.4;
 - **events**: every event row of the message, canonical or not, with chain, block number and hash, transaction, log
   index, contract, event name, and the flags `canonical` and `final`;
-- **expectations** (25.1): the base time and whether it is an estimate, when execution is due, when the message
-  counts as stalled, the rule id, and the reason when the message is not assessed;
-- **latency**, in seconds, each present only when both of its ends are known: source finality (`sourceReadyAt -
-  sentAt`), commit (`committedAt - sentAt`), execution after readiness, and end to end (`executedAt - sentAt`);
+- **expectations** (25.1, rule `execution-delay/v1`), always labelled inferred: the reason; and when the reason is
+  `assessed`, `base`, `baseWitnessed`, `executionDue` and `stalledAt`. In every case the inputs that are not facts of
+  the message: the lane's two thresholds and the destination view (`status`, `seenUntil`, `seenAt`, `liveFrom`,
+  `coverageFrom`, `catchingUp`, `incomplete`);
+- **latency**, in whole seconds, each present only when both of its ends are known:
+
+  | Latency | Definition | Provenance |
+  |---|---|---|
+  | `endToEnd` | `executedAt - sentAt` | observed: two block times |
+  | `commit` (1.6) | `committedAt - sentAt` | observed |
+  | `sourceFinality` | `readyHeadTime - sentAt`, two block times of the source chain. Present only when the readiness was witnessed (22.3): otherwise the later end is only an upper bound. | inferred, `source-ready/v1` |
+  | `executionAfterReady` | `executedAt - readyHeadTime`, counted as zero when negative (an execution the service saw before it recorded the message ready). With a readiness that was not witnessed it is a lower bound and is marked `lowerBound`. | inferred, `source-ready/v1` |
+
 - anomalies recorded by the fold (22.2).
 
-Times that are block timestamps (`sentAt`, `committedAt`, `executedAt`) are observed. `sourceReadyAt` is a time on
-the service's clock (22.3), and the latencies that use it are labelled inferred.
+Times that are block timestamps (`sentAt`, `committedAt`, `executedAt`, `readyHeadTime`) are on the clock of the chain
+they come from. A latency between two chains assumes those clocks agree (section 12).
 
 ### 28.4 Lanes and statistics
 
-`GET /api/v1/lanes` lists lanes (21.4): the two chains, whether each is indexed, the versions seen, the OnRamp and the
-OffRamps with what they report as type and version, the status of each side as last read (enabled, cursed, the block
-and time of the reading, or why it is unknown), and counts for a window: messages, not yet executed, failed, delayed,
-and the median and 95th percentile of end-to-end latency.
+`GET /api/v1/lanes` lists lanes (21.4). For each: the two chains and whether each is indexed; the versions seen;
+`onRamps` and `offRamps`, each ramp with what it reports as type and version, whether it is supported and if not why
+(21.1), whether the Router names it now (`active`) and whether it is confirmed (21.1); and for each watched ramp the
+status of its side as rule `lane-status/v1` gives it (21.3): the answer of each gate (`enabled`, `feeQuoterEnabled`,
+`cursed`, `globallyCursed`, `routerCursed`, each true, false or unknown), the two conclusions (`enabled`, `disabled`
+or `unknown`; `cursed`, `not_cursed` or `unknown`), the block and the time of the reading, and the reason for
+whatever is unknown. Then the counts for a window of `windowSeconds` (default 86,400, at most 30 days): messages, not
+yet executed, failed, delayed, and the median and 95th percentile of end-to-end latency.
 
-`GET /api/v1/stats/overview` gives the totals a landing page needs: messages by state, messages not yet executed,
-delayed and stalled (a lower bound when `api.FlagScanLimit` was reached, and marked as one), open incidents by
-severity, chains by status.
+`GET /api/v1/stats/overview` gives the totals a landing page needs, over everything stored and without a window:
+messages by state, messages not yet executed, delayed and stalled, open incidents by severity, chains by status.
 
-`GET /api/v1/stats/latency` gives the distribution of one latency for a lane or for all lanes, over a window of at
-most 30 days: the count, the 50th, 90th, 95th and 99th percentiles, and a histogram with fixed bucket bounds of 5, 10,
-30, 60, 120, 300, 600, 900, 1,200, 1,800, 3,600, 7,200, 14,400, 43,200 and 86,400 seconds. The stages are
-`end_to_end`, `source_finality`, `commit` and `execution_after_ready`, as in 28.3. A message contributes to the window
-in which its later end falls. Percentiles are computed in the database from the stored times when the request is
-served; nothing is pre-aggregated.
+Wherever a count depends on a flag (`delayed`, `stalled`), it is computed like the rule of 25.3, lane by lane, and is
+a pair of a number and `lowerBound`. `lowerBound` is true when `api.FlagScanLimit` was reached for some lane, and
+also when some lane could not be judged at all: a count of messages that are known to be late says nothing about
+those that cannot be judged.
+
+`GET /api/v1/stats/latency` gives the distribution of one latency over a window of at most 30 days, for one lane
+(`sourceSelector` and `destSelector` together) or for all lanes (neither; one without the other is `400`): the count,
+the 50th, 90th, 95th and 99th percentiles, and a histogram with fixed bucket bounds of 5, 10, 30, 60, 120, 300, 600,
+900, 1,200, 1,800, 3,600, 7,200, 14,400, 43,200 and 86,400 seconds.
+
+| Stage | Sample | Counted in the window in which this falls |
+|---|---|---|
+| `end_to_end` | `exec_time - sent_at` of messages in state `executed` whose send was observed | `exec_time` |
+| `source_finality` | `source_ready_head_time - sent_at` of messages whose readiness was witnessed | `source_ready_head_time` |
+| `commit` | `committed_at - sent_at` of 1.6 messages with a commit and an observed send | `committed_at` |
+| `execution_after_ready` | `exec_time - source_ready_head_time`, zero when negative, of executed messages whose readiness was witnessed | `exec_time` |
+
+Every sample is a difference of two block timestamps, in whole seconds. A window ends at the server's clock when the
+request is served and selects by block time. Percentiles are **nearest rank** (`percentile_disc`), so each is a value
+that was actually measured; with no sample they are `null`. They are computed in the database from the stored times
+when the request is served: nothing is pre-aggregated. Statistics over all lanes are computed lane by lane (a lateral
+join from `lanes`), so that every query here is served by an index that leads with the lane. Unwitnessed readiness is
+left out of the two stages that depend on it, because its time is only a bound (22.3); the response says how many
+messages were left out for that reason.
 
 `GET /api/v1/alerts/rules` lists the rules of 25.3 as configured, with thresholds, and the names and types of the
 delivery channels. It never shows a channel's URL.
@@ -2032,7 +2505,10 @@ delivery channels. It never shows a channel's URL.
 
 The operations for chains, providers, sync streams, reorganisations, reconciliation runs, incidents, liveness and
 readiness serve the tables of part one as they are. Readiness is `200` when the database answers and its schema is the
-version the binary expects. `IncidentKind` in the API is exactly `core.IncidentKind` (25.2, 25.3).
+version the binary expects. `IncidentKind` in the API is exactly `core.IncidentKind` (25.2, 25.3). An incident's
+`status` is `open` or `resolved`, and a resolved one says how it ended (`resolution`: `cleared` or `expired`, 25.2).
+A provider's last error carries the kind of section 5, `canceled` included. `GET /api/v1/meta` reports `dataMode`
+(section 31), the version of the binary and of the schema.
 
 ### 28.6 The event stream
 
@@ -2046,8 +2522,9 @@ How a hint travels:
 1. The transaction that changes a row calls `pg_notify` on the channel `sentinel_events` with a small JSON payload
    (`core.Hint`) that names a topic and the object. PostgreSQL delivers it when and only if the transaction commits,
    and delivers identical payloads of one transaction once. For `chain_state` (topic `chain`), `provider_status`
-   (`provider`), `ingest_cursors` (`sync`), `reorgs` (`reorg`), `incidents` (`incident`) and the status columns of
-   `lane_contracts` (`lane`) a trigger does this, so the packages that write those tables know nothing of the stream.
+   (`provider`), `ingest_cursors` (`sync`), `reorgs` (`reorg`), `incidents` (`incident`) and `lane_contracts`
+   (`lane`: its status columns, its confirmation, and a pair that is added or deleted) a trigger does this, so the
+   packages that write those tables know nothing of the stream.
    For message summaries the projector does it (22.4 step 8): one notification per lane and transaction, with the
    number of summaries changed and at most 20 of their ids.
 
@@ -2069,10 +2546,10 @@ How a hint travels:
 | `sync.updated` | a cursor of a chain moved | chain selector |
 | `reorg.detected` | a reorganisation was recorded | reorg id, chain selector |
 | `incident.updated` | an incident opened, changed or resolved | incident id |
-| `lane.updated` | the status of a lane's contracts was read and differs | lane id |
+| `lane.updated` | a lane's contracts or their status changed | lane id |
 | `message.updated` | a summary changed | message id, lane id |
 | `messages.changed` | more summaries of a lane changed than one hint lists | lane id, count |
-| `resync` | hints may have been lost | none; the client refetches what it shows |
+| `resync` | hints may have been lost | `{}`; the client refetches what it shows |
 
 `resync` is the first event of every stream, and is sent again when the listening connection was re-established and
 when a client's buffer (256 events) overflowed, in which case the buffer is dropped. There is no replay and
@@ -2087,22 +2564,19 @@ per chain per second, so the cost is expected to be small; it has not been measu
 ## 29. The configuration file
 
 One YAML file configures every role. `sentinel run --config <file>` reads it; `sentinel config check --config <file>`
-validates it and prints the effective configuration with every secret replaced by `<set>` or `<unset>`.
+validates it and prints the effective configuration with every secret replaced by `<set>` or `<unset>`. All processes
+of one deployment are started with the same file: the lane thresholds, for one, are read by the API and by the alert
+evaluator, and two files would make them disagree about which message is late.
 
 ```yaml
 database:
-  urlEnv: SENTINEL_DATABASE_URL       # or url:
-  maxConns: 20
+  urlEnv: SENTINEL_DATABASE_URL
 http:
   listen: 127.0.0.1:8080
-  staticDir: ""                       # serve the dashboard from this directory; empty: API only
-  corsOrigins: []
 log: { level: info, format: json }
 
 chains:
   - preset: ethereum-mainnet          # section 24: ids, finality, timing, router
-    start: finalized                  # or { block: N }, or { headMinus: N }
-    remoteSelectors: []               # lanes to watch whose other chain is not configured here
     providers:
       - name: publicnode
         url: https://ethereum-rpc.publicnode.com
@@ -2114,10 +2588,8 @@ chains:
   - name: local-a                     # a chain without a preset is configured in full
     chainId: 31337
     selector: "3379446385462418246"
-    displayName: Local A
     networkType: local
-    dataSource: simulated
-    finality: { mode: tag, tagOffset: 0, safeTag: true }
+    finality: { mode: tag }
     router: "0x5FbDB2315678afecb367f032d93F642f64180aa3"
     pollInterval: 500ms
     liveLagBlocks: 20
@@ -2125,19 +2597,15 @@ chains:
     expectedFinality: 10s
     providers: [ { name: anvil, url: http://127.0.0.1:8545 } ]
 
-lanes:
-  defaults: { delayedAfter: 15m, stalledAfter: 2h }
-  overrides:
+alert:
+  delayedAfter: 15m
+  stalledAfter: 2h
+  lanes:
     - { source: ethereum-mainnet, dest: arbitrum-mainnet, delayedAfter: 25m }
-
-alerts:
-  evaluateInterval: 30s
   rules:
-    executions_failed: { lookback: 24h }
-    commit_unexecuted: { budget: 1h, lookback: 168h }
     lane_disabled: { enabled: false }
   channels:
-    - { name: log, type: log, minSeverity: info }
+    - { name: log, type: log }
     - name: ops
       type: webhook
       urlEnv: SENTINEL_WEBHOOK_URL
@@ -2146,67 +2614,140 @@ alerts:
       dataSources: [live]
 ```
 
-Further top-level keys, `rpc`, `ingest`, `coord`, `registry`, `lifecycle`, `alert`, `api` and `maintenance`, override
-the defaults of section 17 by parameter name in lower camel case (`rpc: { maxAttempts: 6 }`); the per-provider and
-per-chain fields shown above override them for one provider or chain.
+### 29.1 Keys
 
-Rules:
+Every key the file can contain is listed here. Any other key is an error, at every level.
 
-- Unknown keys are errors, at every level. So is a duplicate chain name, chain id or selector. Validation reports
-  every problem it finds, not the first.
-- Durations are Go duration strings. Addresses are 20-byte hex. Selectors are decimal strings.
+**Top level.**
+
+| Key | Contents |
+|---|---|
+| `database` | `url` or `urlEnv`, exactly one. `maxConns` (default 20). |
+| `http` | `listen` (default `127.0.0.1:8080`). `staticDir`: serve the dashboard from this directory (default empty: API only). `corsOrigins` (default none). |
+| `log` | `level`: `debug`, `info`, `warn` or `error` (default `info`). `format`: `json` or `text` (default `json`). |
+| `chains` | The chains to index, one entry each. |
+| `rpc`, `chain`, `ingest`, `coord`, `maintenance`, `registry`, `lifecycle`, `alert`, `api` | The parameters of section 17 with that prefix, each under its name in lower camel case: `rpc: { maxAttempts: 6 }`, `alert: { scanLimit: 5000 }`. A parameter that section 17 gives per chain is set on the chain. |
+| `alert.lanes`, `alert.rules`, `alert.channels` | Below. |
+
+**A chain.** With a `preset`, every key marked ● comes from section 24 and may be overridden. Without one, those keys
+are required unless a default is given.
+
+| Key | | Meaning |
+|---|---|---|
+| `preset` | | A chain of section 24, by the name its table gives. |
+| `name` | ● | Unique short name (`[a-z0-9-]`, at most 32 characters), used in metrics, logs, lease names and commands. |
+| `chainId`, `selector` | ● | The EVM chain id; the CCIP chain selector as a decimal string. |
+| `displayName` | ● | Default: the name. |
+| `networkType` | ● | `mainnet`, `testnet` or `local`. |
+| `dataSource` | ● | `live` or `simulated` (section 31). Default: `simulated` for `local`, `live` otherwise. |
+| `finality` | ● | `{ mode: tag, tagOffset: 0, safeTag: true }` or `{ mode: depth, depth: N, safeTag: true }` (6.1). `tagOffset` defaults to 0 and `safeTag` to true. |
+| `router` | ● | Address of the chain's Router (21.1). |
+| `pollInterval`, `liveLagBlocks`, `headStallAfter`, `expectedFinality` | ● | Section 24. `headStallAfter: 0s` switches the rule `head_stalled` off for the chain. |
+| `finalityStallAfter` | | Default: three times `expectedFinality`, and not less than ten minutes (25.3). |
+| `start` | | Where the live stream begins when the chain is first started (7.1): `finalized` (the default), `{ block: N }` or `{ headMinus: N }`. It has no effect once the chain has a live cursor. |
+| `remoteSelectors` | | Selectors of chains that are not configured, whose lanes with this chain are discovered all the same (21.1 step 3). Default: none. |
+| `extraContracts` | | Ramps added by hand (21.1), each `{ address, role, family, remoteSelector }` with `role` `onramp` or `offramp` and `family` `"1.6"` or `"2.0"`. Default: none. |
+| `providers` | | The chain's JSON-RPC endpoints, in order of preference. |
+
+**A provider.**
+
+| Key | Meaning |
+|---|---|
+| `name` | Unique within the chain; the only thing by which the service refers to the provider (5.2). |
+| `url` or `urlEnv` | Exactly one. `url` is for keyless public endpoints. |
+| `optional` | Only with `urlEnv`: the provider is left out when the variable is not set. Default: false, and an unset variable is an error. |
+| `hideHost` | The host name is a secret too (5.2). Default: false. |
+| `timeout`, `ratePerSecond`, `burst`, `maxConcurrency`, `maxBatch`, `maxRange`, `maxResponseBytes` | Override the `rpc` parameter of the same name for this provider. |
+
+**Lane thresholds.** `alert.delayedAfter` and `alert.stalledAfter` hold for every lane. An entry of `alert.lanes`,
+`{ source, dest, delayedAfter, stalledAfter }`, overrides one or both for one lane; `source` and `dest` are chain
+names or decimal selectors.
+
+**Rules.** `alert.rules` maps a rule kind of 25.3 to `{ enabled }`. Every rule is enabled by default. A rule's
+thresholds are the `alert` parameters of section 17.
+
+**A channel** (section 26).
+
+| Key | Meaning |
+|---|---|
+| `name` | Unique. |
+| `type` | `log` or `webhook`. |
+| `minSeverity` | `info` (default), `warning` or `critical`. |
+| `kinds` | Incident kinds to deliver. Default: all. |
+| `dataSources` | `live`, `simulated` or both. Default: both. |
+| `urlEnv` | `webhook`: the variable that holds the URL. Required. |
+| `secretEnv` | `webhook`: the variable that holds the signing secret. Without it, deliveries are not signed. |
+
+### 29.2 Rules
+
+Validation reports every problem it finds, not the first.
+
+- Durations are Go duration strings (`90s`, `168h`). Addresses are 20-byte hex. Selectors are decimal strings.
+- A chain name, a chain id and a selector are unique among the chains; a provider name within its chain; a channel
+  name; a lane among `alert.lanes`.
 - **Secrets never appear in the file.** A database URL, a provider URL that carries a key, a webhook URL and a signing
-  secret are named by environment variable (`...Env`). A literal `url` is for keyless public endpoints: one that
-  contains user information or a query string is rejected. A provider whose key is part of the host name sets
-  `hideHost: true` (5.2).
+  secret are named by environment variable (`...Env`). A literal `url` that contains user information or a query
+  string is rejected.
 - `networkType: local` requires `dataSource: simulated`, and `mainnet` and `testnet` require `live` (section 31).
-- A finality policy has a `depth` only under `mode: depth` and a `tagOffset` only under `mode: tag` (6.1).
+- A finality policy has a `depth`, of at least one, under `mode: depth` only, and a `tagOffset` under `mode: tag`
+  only (6.1).
 - A chain needs at least one provider that is not optional, or one optional provider whose variable is set.
-- `delayedAfter` must be shorter than `stalledAfter`. `coord.deliveryTimeout` may be at most half of
-  `coord.outboxVisibility`. `lifecycle.maxObservationGap` must be at least three times the longest `pollInterval`.
+- For every lane, `delayedAfter` is at least one minute and at most `stalledAfter`. `alert.delayedLookback` is longer
+  than every `stalledAfter`, `alert.failedLookback` longer than `alert.failedAfter`, and `alert.commitLookback` longer
+  than `alert.commitExecutionBudget`.
+- `coord.deliveryTimeout` is at most half of `coord.outboxVisibility`.
+- `lifecycle.maxObservationGap` is at least twice the longest `pollInterval`: a shorter one would discard the
+  positions of a chain that is being followed normally, and no message of it would ever be witnessed (22.3).
+- The role `indexer` needs at least one chain. The roles `api` and `alerts` read the chains from the same file.
 
 `internal/config` owns the file format and the presets. It maps the file onto the configuration structs of the other
-packages and is the only package that reads the environment. At start-up the indexer role writes the configured chains
-to table `chains` (the file is the source of truth) and refuses to start when a stored chain's selector or finality
-policy differs from the file, unless `--accept-chain-change` is given: a changed policy changes what "final" meant for
-data that is already stored.
+packages and is the only package that reads the environment.
+
+At start-up the indexer role writes the configured chains to table `chains`: the file is the source of truth. A
+stored chain that the file no longer names is kept with `enabled` false; its data stays, nothing follows it, and for
+25.1 it is not indexed. The role refuses to start when a stored chain's selector or finality policy differs from the
+file, unless `--accept-chain-change` is given: a changed policy changes what "final" meant for data that is already
+stored.
 
 ## 30. Protocol metrics
 
 In addition to section 16. `source` and `dest` are chain names where the chain is configured and decimal selectors
 otherwise; both are bounded by the lanes of the indexed chains.
 
-| Metric | Type | Labels |
-|---|---|---|
-| `sentinel_ccip_events_total` | counter | `chain`, `event` (`send`, `commit_root`, `execution`), `version` |
-| `sentinel_ccip_decode_failures_total` | counter | `chain`, `reason` (a fixed set of reason codes) |
-| `sentinel_ccip_quarantined_logs` | gauge | `chain` |
-| `sentinel_lifecycle_project_duration_seconds` | histogram | `chain`, `source` |
-| `sentinel_lifecycle_summaries_written_total` | counter | `chain` |
-| `sentinel_messages_pending` | gauge | `source`, `dest`, `state` (`sent`, `source_finalized`, `committed`, `failed`) |
-| `sentinel_message_execution_latency_seconds` | histogram | `source`, `dest`, `version` |
-| `sentinel_message_finality_latency_seconds` | histogram | `chain` |
-| `sentinel_messages_executed_before_ready_total` | counter | `source`, `dest` |
-| `sentinel_lifecycle_enrichment_total` | counter | `chain`, `outcome` |
-| `sentinel_registry_discoveries_total` | counter | `chain`, `outcome` |
-| `sentinel_registry_contracts` | gauge | `chain`, `role`, `supported` |
-| `sentinel_registry_status_checks_total` | counter | `chain`, `outcome` |
-| `sentinel_lane_side_status` | gauge (0 or 1) | `chain`, `role`, `remote`, `status` (`enabled`, `disabled`, `cursed`, `unknown`) |
-| `sentinel_alert_evaluations_total` | counter | `rule`, `outcome` (`ok`, `error`) |
-| `sentinel_alert_evaluation_duration_seconds` | histogram | `rule` |
-| `sentinel_alert_deliveries_total` | counter | `channel`, `outcome` (`ok`, `retry`, `buried`) |
-| `sentinel_alert_delivery_duration_seconds` | histogram | `channel` |
-| `sentinel_http_requests_total` | counter | `route`, `status` |
-| `sentinel_http_request_duration_seconds` | histogram | `route` |
-| `sentinel_stream_clients` | gauge | |
-| `sentinel_stream_events_total` | counter | `event` |
-| `sentinel_stream_resyncs_total` | counter | `reason` (`connect`, `overflow`, `listener`) |
+| Metric | Type | Labels | Counts or measures |
+|---|---|---|---|
+| `sentinel_ccip_events_total` | counter | `chain`, `event` (`send`, `commit_root`, `execution`), `version` | Event rows inserted. A log that is delivered again and changes nothing is not counted; one that reappears after a reorganisation, in another block, is. |
+| `sentinel_ccip_decode_failures_total` | counter | `chain`, `reason` (the reason codes of 20.7) | Logs put into quarantine, once per log. |
+| `sentinel_ccip_quarantined_logs` | gauge | `chain` | Logs in quarantine now, read from the database on each scrape. |
+| `sentinel_lifecycle_project_duration_seconds` | histogram | `chain`, `source` (the batch source of 7.4) | The time one call of `Project` took. |
+| `sentinel_lifecycle_summaries_written_total` | counter | `chain` | Summary rows inserted or changed. A fold that reproduces the stored row is not counted. |
+| `sentinel_messages_pending` | gauge | `source`, `dest`, `state` (`sent`, `source_finalized`, `committed`, `failed`) | Messages in that state now, read from the database on each scrape. |
+| `sentinel_message_execution_latency_seconds` | histogram | `source`, `dest`, `version` | `exec_time - sent_at` of a message that a live batch moved to `executed` and whose send is known. |
+| `sentinel_message_finality_latency_seconds` | histogram | `chain` | `source_ready_head_time - sent_at` of a message whose readiness was witnessed (22.3), when it is recorded. |
+| `sentinel_messages_executed_before_ready_total` | counter | `source`, `dest` | Messages recorded as executed while not recorded ready (23.2), once per message. |
+| `sentinel_lifecycle_enrichment_total` | counter | `chain`, `outcome` (`ok`, `retry`, `gave_up`) | Attempts to fetch the transaction of an execution (section 27). |
+| `sentinel_registry_discoveries_total` | counter | `chain`, `outcome` (`ok`, `error`) | Discovery runs (21.1). |
+| `sentinel_registry_contracts` | gauge | `chain`, `role`, `supported` | Contracts on record. |
+| `sentinel_registry_unconfirmed_pairs` | gauge | `chain` | Pairs waiting for confirmation (21.1). |
+| `sentinel_registry_status_checks_total` | counter | `chain`, `outcome` (`ok`, `error`) | Status checks (21.3), each with its read of the Router's OffRamp list. |
+| `sentinel_registry_ramps_read_age_seconds` | gauge | `chain` | The service's clock minus `ramps_read_at`: how old the knowledge of the chain's OffRamps is (25.1). Absent while there is none. |
+| `sentinel_lane_side_status` | gauge (0 or 1) | `chain`, `role`, `remote`, `status` (`enabled`, `disabled`, `cursed`, `unknown`) | The conclusions of rule `lane-status/v1` for a side (21.3). |
+| `sentinel_alert_evaluations_total` | counter | `rule`, `outcome` (`ok`, `error`) | Evaluations of a rule. |
+| `sentinel_alert_evaluation_duration_seconds` | histogram | `rule` | The time one evaluation took. |
+| `sentinel_alert_keys` | gauge | `rule`, `result` (`finding`, `clear`, `unknown`) | Keys by the result of the last evaluation (25.2). A rule that says `unknown` for most of its keys is not watching anything. |
+| `sentinel_alert_deliveries_total` | counter | `channel`, `outcome` (`ok`, `retry`, `buried`) | Delivery attempts. |
+| `sentinel_alert_delivery_duration_seconds` | histogram | `channel` | The time one delivery attempt took. |
+| `sentinel_http_requests_total` | counter | `route`, `status` | Requests served. |
+| `sentinel_http_request_duration_seconds` | histogram | `route` | The time from the first byte of a request read to the last of its response written; streams are not measured. |
+| `sentinel_stream_clients` | gauge | | Open event streams of this process. |
+| `sentinel_stream_events_total` | counter | `event` | Events sent to clients, one per client. |
+| `sentinel_stream_resyncs_total` | counter | `reason` (`connect`, `overflow`, `listener`) | `resync` events sent, one per client. |
 
-The two latency histograms count what the process saw happen: an execution stored by a live batch for a message whose
-send is known, and a readiness whose time was recorded (22.3). They restart with the process and count a reorganised
+The two latency histograms count what the process saw happen. They restart with the process and count a reorganised
 execution again when it reappears; the API's statistics (28.4), computed from stored times, are the figures of record.
-`sentinel_messages_pending` is read from the database on each scrape through an index that covers only messages that
-are not yet executed. `route` is the path template of the OpenAPI document, never the path as requested.
+The gauges that are read from the database on each scrape use indexes that cover only what they count (the messages
+that are not yet executed, the quarantine), and a scrape that cannot read them within two seconds reports the gauge
+as absent, not as zero. `route` is the path template of the OpenAPI document, never the path as requested.
 
 ## 31. Simulated and live data
 
@@ -2215,7 +2756,7 @@ The label is stored with the chain and follows everything derived from it:
 
 - a message, a lane, a reorganisation, a provider status and an incident carry the `dataSource` of their chain; a
   message or lane with one simulated side is simulated;
-- `GET /api/v1/meta` reports `dataMode`: `live`, `simulated`, or `mixed` when the database holds both;
+- `GET /api/v1/meta` reports `dataMode`: `live`, `simulated`, or `mixed` when chains of both kinds are configured;
 - alert notifications carry it, and a channel can be limited to one kind (section 26);
 - the dashboard shows it on every page, not only where it is convenient: a banner while any simulated data is in
   view, and a mark on each simulated row.
@@ -2241,10 +2782,20 @@ with the real selectors and return layouts:
 | `SimRMN` | RMN remote | `isCursed(bytes16)`, `isCursed()`, and an owner who curses and lifts. |
 | `SimReceiver` | a receiving application | Succeeds, or reverts on request, so that failed executions and retries can be produced. |
 
-The contracts are not copied from Chainlink's, which are published under a licence that does not permit that here
-(`docs/research/chainlink-local.md` section 6); they share only event and function signatures. Chainlink Local was
-considered and does not fit: its simulator runs both sides in one transaction on one chain and emits neither
-`CCIPMessageSent` nor `ExecutionStateChanged` (same note, section 4).
+The contracts are written for this project and contain no code of Chainlink's. That is a choice, not a claim about
+what the law requires. Chainlink's ramps, Router and FeeQuoter are published under the Business Source License 1.1,
+which allows copying and non-production use; a copy would remain under that licence, with its notice, inside a
+repository that is otherwise MIT, and the project prefers one licence throughout. Chainlink's codec libraries and
+client interfaces are MIT and could have been reused with their notices; they are not, so that the harness and the
+decoders (20.8) do not share code that could hide the same mistake in both. What the project's contracts have in
+common with Chainlink's is the signatures of events and functions, which they must have to stand in for them. Whether
+a declaration of such a signature is a derivative work is a legal question this document does not answer; it is
+listed for the publication decision (`docs/research/chainlink-local.md` section 6, `docs/adr/0021`).
+
+Chainlink Local was considered and does not fit (same note, sections 4 and 5). Its local mode runs both sides in one
+transaction on one chain, without ramps, and emits neither `CCIPMessageSent` nor `ExecutionStateChanged`. Its fork
+mode uses the real contracts, but inside one test process: its forks are not reachable over JSON-RPC, so a separate
+indexer cannot follow them.
 
 So that nobody reads more into a green run than it shows:
 
@@ -2313,8 +2864,9 @@ Because public endpoints limit history, the default start is the final block at 
 explicit choice.
 
 No test in `make verify`, `make integration` or `make e2e` touches the internet. `make live-check` is a separate,
-opt-in command that runs discovery and a short read against the public endpoints and reports what it found; its
-output is evidence that live mode works on the day it was run, and is recorded with its date.
+opt-in command (`sentinel live-check`) that runs discovery and a short read against the public endpoints, writes
+nothing anywhere, and reports what it found; its output is evidence that live mode works on the day it was run, and is
+recorded with its date.
 
 ## 33. The benchmark
 
