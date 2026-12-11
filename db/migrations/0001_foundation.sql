@@ -30,7 +30,9 @@ CREATE TABLE chains (
     safe_tag            BOOLEAN       NOT NULL DEFAULT FALSE,
     enabled             BOOLEAN       NOT NULL DEFAULT TRUE,
     updated_at          TIMESTAMPTZ   NOT NULL,
-    CHECK (finality_mode <> 'depth' OR finality_depth > 0)
+    -- A policy carries only the parameter of its mode.
+    CHECK ((finality_mode = 'depth') = (finality_depth > 0)),
+    CHECK (finality_mode = 'tag' OR finality_tag_offset = 0)
 );
 
 COMMENT ON TABLE chains IS

@@ -107,10 +107,12 @@ const (
 type FinalityPolicy struct {
 	Mode FinalityMode
 	// Depth is the number of confirmations in depth mode: the final block is
-	// head.Number - Depth.
+	// the block the upstream reports as latest, minus Depth. It is zero in
+	// tag mode.
 	Depth uint64
 	// TagOffset is subtracted from the height of the "finalized" block in tag
-	// mode. Some chains are configured with a small safety margin.
+	// mode. Some chains are configured with a small safety margin. It is zero
+	// in depth mode.
 	TagOffset uint64
 	// SafeTag reports whether the chain serves a meaningful "safe" block tag.
 	// When false, Observation.Safe is nil.
@@ -158,9 +160,11 @@ type Reorg struct {
 	// when BeyondFinality is true it is the zero BlockRef.
 	Ancestor BlockRef
 	// Orphaned lists the stored blocks that are no longer canonical,
-	// ascending. It is never empty.
+	// ascending. It is never empty. When BeyondFinality is true it starts
+	// with the recorded finalized block, followed by every stored block.
 	Orphaned []BlockRef
-	// OldTip is the stored tip before the reorganisation.
+	// OldTip is the stored tip before the reorganisation. When BeyondFinality
+	// is true and the window is empty it is the recorded finalized block.
 	OldTip BlockRef
 	// NewHead is the head the upstream reported.
 	NewHead BlockRef
@@ -175,8 +179,15 @@ type Reorg struct {
 
 // Depth is the number of block heights from the old tip down to, but not
 // including, the surviving ancestor: an upper bound on how many blocks were
-// replaced.
+// replaced. Beyond finality there is no surviving ancestor, and the depth
+// counts down to and including the recorded finalized block.
 func (r Reorg) Depth() uint64 {
+	if r.BeyondFinality {
+		if len(r.Orphaned) == 0 || r.OldTip.Number < r.Orphaned[0].Number {
+			return 0
+		}
+		return r.OldTip.Number - r.Orphaned[0].Number + 1
+	}
 	if r.OldTip.Number <= r.Ancestor.Number {
 		return 0
 	}
@@ -190,6 +201,11 @@ type ChainView interface {
 	// caller has normally pinned to one provider. It reads the stored window
 	// but never writes it. KindInconsistent when the upstream's answers
 	// contradict each other.
+	//
+	// An observation that reports no reorganisation beyond finality, from an
+	// upstream whose head is at or above the recorded finalized block, has
+	// compared that block, or a stored block that descends from it, with what
+	// the upstream serves.
 	Observe(ctx context.Context, client ChainClient) (Observation, error)
 }
 
@@ -224,9 +240,11 @@ type ChainPosition struct {
 	SafeKnown bool
 	Safe      BlockRef
 
-	FinalizedKnown      bool
-	Finalized           BlockRef
-	FinalizedTime       time.Time
+	FinalizedKnown bool
+	Finalized      BlockRef
+	FinalizedTime  time.Time
+	// FinalizedObservedAt is when this finalized block was first recorded. It
+	// does not move while the finalized block stays the same.
 	FinalizedObservedAt time.Time
 
 	// Verified is the highest block that was read again after it became final
@@ -269,6 +287,12 @@ type PositionUpdate struct {
 // BlockWindowWriter changes the stored block window and the recorded position.
 // Every method runs inside the caller's transaction, so that blocks, logs,
 // cursors and derived state change together or not at all.
+//
+// The window has one writer at a time and the callers see to that: a
+// transaction that appends, orphans, prunes, rewinds or records a position
+// holds the chain's live cursor row. The methods take no lock beyond the rows
+// they change, and never one on the chain's row in the chains table, which
+// every insert that references the chain shares.
 type BlockWindowWriter interface {
 	// Append stores blocks as canonical. Headers must be ascending, with
 	// distinct heights, all above the stored tip. Wherever two adjacent
@@ -295,7 +319,8 @@ type BlockWindowWriter interface {
 	SetStatus(ctx context.Context, tx pgx.Tx, chain ChainID, status ChainStatus, reason string, at time.Time) error
 	// SetVerified records that every block up to the given height was read
 	// again after it became final and matches what is stored. It never moves
-	// backwards.
+	// backwards. KindInvalidRequest when no position has been recorded for
+	// the chain.
 	SetVerified(ctx context.Context, tx pgx.Tx, chain ChainID, through uint64, at time.Time) error
 	// Rewind clears the recorded safe and finalized blocks, which the next
 	// observation records afresh, and lowers the verified height to at most

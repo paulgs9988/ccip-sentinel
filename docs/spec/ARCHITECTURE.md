@@ -298,7 +298,8 @@ Each chain has a `core.FinalityPolicy`, set in configuration with the source tha
   that matters (the configured policy for each chain is listed in the protocol part of this document).
 
 On a chain shorter than the distance to subtract (`Depth` or `TagOffset` exceeds the height it is taken from), the final
-block is block 0.
+block is block 0. A policy carries only the parameter of its mode: `Depth` is zero under `tag` and `TagOffset` is zero
+under `depth`. Under `depth` the distance is taken from the block the upstream reported as `latest`.
 
 The finalized block never moves backwards. An upstream that reports an older final block than the recorded one is
 lagging, and the recorded block stands.
@@ -333,6 +334,13 @@ Invariants:
    recorded finalized block beneath it.
 3. The live cursor's `next_block` is greater than the height of the stored tip.
 
+The window has one writer at a time, and its callers see to that: every transaction that appends to it, orphans or
+prunes blocks, rewinds, or records a position holds the row of the chain's live cursor (7.3 step 2). `internal/chain`
+takes no lock of its own; `SetStatus` and `SetVerified` change one row of `chain_state` and need no more than that
+row's own lock. Nothing locks a row of `chains`: every insert that references a chain holds a key-share lock on that
+row until its transaction ends, so a stronger lock there would make unrelated transactions of the chain wait for one
+another.
+
 ### 6.3 Observation
 
 `ChainView.Observe(ctx, client)` looks at the chain once, through a client the caller has pinned, and returns a
@@ -341,25 +349,38 @@ Invariants:
 1. Read the head (`latest`), the finalized block per policy, and the safe block when the policy says the chain has one.
    The three answers can come from different backends of one provider and need not agree. If the finalized or the safe
    block is above the reported head, the head was the stale answer, and the highest of the three is used as the head. A
-   safe block below the finalized block is raised to it. An upstream that refuses the `safe` tag (`KindUnsupported`)
-   yields an observation without a safe block; any other failure of these reads is returned.
+   safe block below the finalized block is raised to it. Two answers at one height with different hashes contradict
+   each other: `KindInconsistent`. So is, here and in every later step, a header whose number is not the one asked for
+   or whose hash is zero. An upstream that refuses the `safe` tag (`KindUnsupported`) yields an observation without a
+   safe block; any other failure of these reads is returned.
 2. Apply monotonicity: if a finalized block `R` is recorded and the upstream's is lower, use `R`, with the recorded
    hash and time.
 3. Check `R` where nothing else covers it. If the upstream's finalized block is at `R`'s height and has another hash,
-   the finalized block was replaced. If the window is empty and the upstream's finalized block is above `R`, read the
-   upstream's block at `R`'s height (one more request): another hash there means the same. In both cases return a
-   `Reorg` with `BeyondFinality`. With a non-empty window no extra read is needed, because the stored tip descends
-   from `R` and steps 5 to 7 compare it. An upstream whose head is below `R` cannot be asked at all: `R` stands, and
+   the finalized block was replaced. Otherwise, if no stored block is at or below the upstream's head (the window is
+   empty, or the upstream is behind all of it) and that head is at or above `R`, read the upstream's block at `R`'s
+   height (one more request): another hash there means the same. In both cases return a `Reorg` with
+   `BeyondFinality`. Where a stored block is compared (steps 5 to 7) no extra read is needed, because every stored
+   block descends from `R` (7.2 step 6). An upstream whose head is below `R` cannot be asked at all: `R` stands, and
    the caller sees a head below its own position.
 4. If the window is empty, there is nothing more to check.
 5. If the head is below the stored tip, the upstream is behind. Compare the newest stored block at or below the head: a
    match means "no reorganisation visible from here", and the observation is returned as it is (the caller treats it as
-   stale); a mismatch is handled as in step 7.
+   stale); a mismatch is handled as in step 7. When no stored block is at or below the head, step 3 has compared `R`,
+   and the observation is returned as it is.
 6. Otherwise compare the block at the tip's height with the tip. Equal hash: no reorganisation.
 7. On a mismatch, walk the window downwards in batches (`BlockWindow.Descending`, `HeadersByNumbers`) to the first
-   stored block whose hash still matches. That block is the `Ancestor`. If no stored block matches, the ancestor is the
-   recorded finalized block, provided its hash still matches; if it does not, `BeyondFinality`. `Orphaned` is every
-   stored block above the ancestor.
+   stored block whose hash still matches. That block is the `Ancestor`. The batches grow: 1, 4, 16, and from then on
+   `chain.WalkBatchSize` stored blocks. Most reorganisations are a block or two deep, and finding that out should not
+   cost a rate-limited endpoint 64 headers. If no stored block matches, the ancestor is the recorded finalized block,
+   provided its hash still matches; if it does not, `BeyondFinality`. `Orphaned` is every stored block above the
+   ancestor.
+
+A `Reorg` beyond finality has no ancestor. Its `Orphaned` is `R` followed by every stored block, and its `OldTip` is the
+stored tip, or `R` when the window is empty.
+
+Whatever path an observation took, if it reports no reorganisation beyond finality and the upstream's head is at or
+above `R`, it has compared `R`, or a stored block that descends from `R`, with what the upstream serves. 7.4 relies on
+this.
 
 ### 6.4 What an observation does and does not prove
 
@@ -408,14 +429,17 @@ The engine for a chain runs this loop while it holds the chain's lease.
    range is read again with the smaller span, unless the range is a single block, which is written whole. On
    `KindUnsupported` release the pin and start the loop again: the pool has set that provider aside (5.2).
 6. Fetch the headers of the distinct blocks that contain logs (`HeadersByNumbers`; the anchor already covers its own
-   height). Every log's block hash must equal the hash of the header at its height. A mismatch means the upstream
-   changed its mind between the two reads: `KindInconsistent`, abandon the cycle, observe again. Set each log's
-   `BlockTime` from its header.
+   height), and in the same call the header at the height of the stored tip, or of the recorded finalized block when
+   the window is empty. Every log's block hash must equal the hash of the header at its height, and that last header
+   must have the stored hash: the range was then read from a chain that contains what is already stored, which is what
+   lets one comparison per observation vouch for the whole window (6.2). A mismatch means the upstream changed its
+   mind between two reads: `KindInconsistent`, abandon the cycle, observe again. Set each log's `BlockTime` from its
+   header.
 7. Run the write transaction (7.3).
 8. If the stream is at the head, sleep for the poll interval (jittered); otherwise continue immediately.
 
 While the range lies entirely at or below the recorded finalized block the engine is reading history: it skips steps 2
-and 3 except for a periodic refresh, and appends nothing to the window.
+and 3 except for a periodic refresh, compares nothing with stored blocks in step 6, and appends nothing to the window.
 
 ### 7.3 The write transaction
 
@@ -444,6 +468,9 @@ transaction without steps 3, 5 and 7, against its own cursor, and its `Change` h
 The sink is called once per transaction, with everything the transaction changes for the chain, so that it can take
 its own locks in one pass after the engine's (the protocol part of this document says which). No transaction of the
 engine calls it twice.
+
+Every insert that references `chains` takes a key-share lock on the chain's row. No statement of the service takes a
+lock that conflicts with it (6.2), so those locks are not part of the order.
 
 Either all of this happens or none of it. A crash before the commit leaves the cursor where it was, and the range is
 read again on restart; because inserts are keyed by the log's identity and the sink is idempotent, reading a range twice
@@ -485,15 +512,17 @@ out the provider. It asks for a second opinion (`PinOther`) and observes again t
 provider that is behind settles nothing, because it may simply not have seen the replacement yet: the second provider
 counts only if its head is not older than the first provider's head by more than `MaxHeadLag`, measured on block
 timestamps. One that is behind is released and the next is asked (`PinOther` avoiding both). A provider agrees with the
-record when the header it serves at the height of the recorded finalized block has the recorded hash; what its own
-`finalized` tag says plays no part, because a tag that is behind contradicts nothing (6.3).
+record when its observation reports no reorganisation beyond finality: such an observation has compared the recorded
+finalized block, or a stored block that descends from it, with what the provider serves (6.3). What the provider's own
+`finalized` tag says plays no part, because a tag that is behind contradicts nothing.
 
 - A current second provider agrees with the recorded finalized block: the first one was wrong. `Distrust` it, keep
   the second provider's observation, and carry on. Nothing halts. Should it be the second provider that was wrong, the
   contradiction returns as soon as it catches up, and the engine halts then; in the meantime it has stored only data
   that agrees with what it already had.
 - The second provider also contradicts the record, or no other current provider is left: the engine changes no data.
-  In one transaction it records the reorganisation with `beyond_finality = TRUE`, halts the live stream
+  In one transaction it records the reorganisation with `beyond_finality = TRUE` (its `depth` counts the heights from
+  the old tip down to and including the recorded finalized block), halts the live stream
   (`halt_kind = 'finality_violation'`), sets the chain to `halted` and opens a `reorg_beyond_finality` incident. What
   the service already reported as final is in doubt, and a person has to decide what happens next (7.7). The node
   software behaves the same way (`docs/research/chainlink-node.md`).
@@ -852,7 +881,9 @@ What the kit guarantees, because tests in every package lean on it:
   is counted. `Run` is for code that waits on the clock again each time it wakes (a renewal loop, a poller): it waits
   until `waiters` waits are pending, jumps to the earliest deadline or to the end of `d`, whichever comes first, and
   repeats, so such a loop runs as often as it would in real time. Timers follow `core.Timer` exactly, including one
-  created or reset with a duration of zero or less, which fires at once, as it does on the system clock.
+  created or reset with a duration of zero or less, which fires at once, as it does on the system clock. The value a
+  timer delivers is its deadline, which after a long jump is earlier than the clock's time; code that needs the current
+  time asks the clock.
 - **Chain.** A block's hash is a function of the script: chain id, seed, height, parent, timestamp and contents. A
   labelled transaction's hash is a function of chain id, seed and label, not of its block, so the same label mined
   again after a reorganisation is the same transaction in a new block; an unlabelled log is its own transaction, whose
@@ -936,6 +967,13 @@ label is the configured chain name. No label ever holds a URL, a hash, an addres
 | `sentinel_retention_deleted_rows_total` | counter | `table` |
 | `sentinel_db_pool_acquired_connections`, `sentinel_db_pool_idle_connections`, `sentinel_db_pool_max_connections` | gauge | |
 
+The gauges of a chain's position and status (`sentinel_chain_head_block` to `sentinel_chain_status`) come from a
+collector in `internal/chain` that reads `chain_state` when it is scraped, so every process reports the committed
+values, whichever process holds the chain's lease. `sentinel_chain_reorgs_total` and
+`sentinel_chain_finality_violations_total` count detections by observations; the `reorgs` table is the record of
+events. The depth histogram takes ordinary reorganisations only. An observation that ends because its context was
+cancelled is not counted.
+
 ## 17. Configuration
 
 Defaults for the parameters named in this document. Each is a field of the owning package's configuration struct.
@@ -959,6 +997,7 @@ Defaults for the parameters named in this document. Each is a field of the ownin
 | `rpc.HistoryFloorSlack` | 1,000 blocks | A refusal this close to the head is not a history limit. |
 | `rpc.MaxResponseBytes` | 64 MiB | Response body limit. |
 | `rpc.StatusWindow` | 5m | Window of the health statistics. |
+| `chain.WalkBatchSize` | 64 | Stored blocks compared per request, at most, while looking for the ancestor of a reorganisation (6.3). |
 | `ingest.PollInterval` | per chain | Delay between live cycles at the head; jittered by ±10%. |
 | `ingest.InitialSpan`, `ingest.MaxSpan` | 2,000, 10,000 blocks | Range read size. |
 | `ingest.MaxLogsPerBatch` | 5,000 | Above this the span shrinks. |
