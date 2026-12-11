@@ -80,5 +80,5 @@ Must now be true:
 - Every log carries a block hash; the client rejects a log without one (§5.1 point 3, `KindInconsistent`).
 - Derived state never keys on block number alone. `core.BlockRef` exists because "a height alone is ambiguous across
   reorganisations" (`internal/core/types.go`).
-- `LogSink.Apply` is idempotent, because a restored log is applied again (§7.3 step 5, ADR 0005).
+- `LogSink.Project` is idempotent, because a restored log is projected again (§7.3 step 6, ADR 0005).
 - Retention deletes only rows with `canonical = FALSE`; a canonical log is never deleted.

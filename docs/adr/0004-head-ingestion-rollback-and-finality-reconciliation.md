@@ -30,11 +30,12 @@ Three mechanisms, all inside the chain engine and under the chain's lease:
 
 1. **Ingest at the head.** The live stream reads up to the current head each cycle and commits what it read (§7.2,
    §7.3). Blocks above the finalized block are appended to the block window (ADR 0003). Each recorded position is
-   handed to the sink as `LogSink.Advanced` with head, safe and finalized blocks (§7.3 step 7, §10), so derived state
-   can say how far each event has come, not only whether it is final.
+   handed to the sink in the same transaction, as the `Advance` part of `LogSink.Project`, with head, safe and
+   finalized blocks (§7.3 step 6, §10), so derived state can say how far each event has come, not only whether it is
+   final.
 2. **Roll back on reorganisation.** A `core.Reorg` that is not beyond finality is applied in one transaction: orphan
-   stored blocks above the ancestor, mark their logs non-canonical, `LogSink.Revert` the affected blocks, record a
-   `reorgs` row, move the cursor to `ancestor + 1` (§7.4). The next cycles re-read the range on the new fork.
+   stored blocks above the ancestor, mark their logs non-canonical, hand the affected blocks to `LogSink.Project` as
+   `Reverted`, record a `reorgs` row, move the cursor to `ancestor + 1` (§7.4). The next cycles re-read the range on the new fork.
 3. **Reconcile at finality.** Once blocks are final, the reconciler reads them again through `PinOther`, so the second
    read comes from a different provider, or from the same one when it is the only usable provider, and compares by
    identity and content. A difference is acted on only if a second read confirms it; the repair runs in one fenced
@@ -75,8 +76,9 @@ block below `verified_number` has been read twice, once after finality, and matc
 
 Worse:
 
-- Three code paths (live, rollback, reconcile) must agree on the sink contract. `Revert` must undo exactly what `Apply`
-  derived, and also anything derived from the head or safe block in `Advanced` (§10, `core.LogSink`).
+- Three code paths (live, rollback, reconcile) must agree on the sink contract. Reverting a block must undo exactly
+  what its logs derived, and also anything derived for it from the head or safe block of a recorded position (§10,
+  `core.LogSink`).
 - Derived state above the finalized height is provisional, and the API must say so through provenance (§1).
 - A wrong finality policy is not caught until it is violated; then the chain stops until an operator acts (ADR 0013).
 

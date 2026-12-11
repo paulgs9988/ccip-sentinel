@@ -48,9 +48,9 @@ still final: what was derived at or below it stands. The command runs the rollba
 ancestor, taking the orphaned blocks from `raw_logs` because the window no longer holds them, calls
 `BlockWindowWriter.Rewind` and sets the cursor to the next block. `Rewind` clears the recorded safe and finalized
 blocks until the next observation records them afresh and lowers the verified height; the chain then continues as one
-followed for the first time from the next block. The first `LogSink.Advanced` afterwards carries a zero
-`PreviousFinalized`, and because `Advanced` must be idempotent the sink keeps facts it already holds, with their
-original times (§7.7, `core.LogSink`).
+followed for the first time from the next block. The first position the sink receives afterwards carries a zero
+`PreviousFinalized`, and because a recorded fact is never derived a second time the sink keeps what it already holds,
+with the original times (§7.7, `core.LogSink`).
 
 **Lease revocation** makes the command safe while engines run: `Revoke` increments the token, so whichever process
 holds the lease fails its next fence check or renewal, drops what it has in memory, and the next holder starts from the

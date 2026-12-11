@@ -397,15 +397,21 @@ One transaction per range, `READ COMMITTED`, in this order (the order is the loc
 4. Insert the logs: `INSERT ... ON CONFLICT (chain_id, block_hash, log_index) DO UPDATE SET canonical = TRUE,
    orphaned_at = NULL WHERE NOT raw_logs.canonical`. A log that is already stored and canonical is left alone; a log
    whose block was orphaned and is canonical again is restored.
-5. `LogSink.Apply` with every log of the range, new or not, and the finalized height.
-6. `BlockWindowWriter.SetPosition`, and `SetStatus` when the status changed.
-7. `LogSink.Advanced` with the recorded head, safe and finalized blocks and the previously recorded finalized block.
-8. If the finalized block advanced: `BlockWindowWriter.Prune` through the finalized height.
-9. Advance the cursor to `to + 1`.
-10. Commit.
+5. `BlockWindowWriter.SetPosition`, and `SetStatus` when the status changed.
+6. `LogSink.Project`, once, with a `core.Change` that carries the batch (every log of the range, new or not, and the
+   finalized height) and the position just recorded (head, safe and finalized blocks, the finalized block recorded
+   before, and when the previous position was recorded).
+7. If the finalized block advanced: `BlockWindowWriter.Prune` through the finalized height.
+8. Advance the cursor to `to + 1`.
+9. Commit.
 
 When there is nothing to read (`from > head`) the engine still records the position, in a transaction that consists of
-steps 1, 2, 6, 7, 8 and 10, at most once per poll.
+steps 1, 2, 5, 6, 7 and 9, at most once per poll; its `Change` has no batch. A backfill segment is written by the same
+transaction without steps 3, 5 and 7, against its own cursor, and its `Change` has no position.
+
+The sink is called once per transaction, with everything the transaction changes for the chain, so that it can take
+its own locks in one pass after the engine's (the protocol part of this document says which). No transaction of the
+engine calls it twice.
 
 Either all of this happens or none of it. A crash before the commit leaves the cursor where it was, and the range is
 read again on restart; because inserts are keyed by the log's identity and the sink is idempotent, reading a range twice
@@ -418,10 +424,10 @@ persists the chain becomes `degraded` (7.7). Any other failure of the write tran
 including `KindUnknown`: it is not known to pass by itself. One transient database error counts as well: a statement
 of the write transaction that the server cancelled for running longer than `coord.TxStatementTimeout`
 (`store.IsStatementTimeout`). It says the range is more work than one transaction may do, so the span is halved (7.6)
-and, when that does not help, the stream halts like any other range that keeps failing instead of retrying for ever. After `PoisonAttempts` consecutive counted failures on the
-same range the stream halts (`status = 'halted'`, `halt_kind = 'range_failed'`, with the reason), the chain is set to
-`halted` and a `chain_halted` incident opens. The engine never skips a range to get past an error; 7.7 says how a halted
-stream resumes.
+and, when that does not help, the stream halts like any other range that keeps failing instead of retrying for ever.
+After `PoisonAttempts` consecutive counted failures on the same range the stream halts (`status = 'halted'`,
+`halt_kind = 'range_failed'`, with the reason), the chain is set to `halted` and a `chain_halted` incident opens. The
+engine never skips a range to get past an error; 7.7 says how a halted stream resumes.
 
 ### 7.4 Rollback
 
@@ -431,7 +437,7 @@ For a `Reorg` that is not beyond finality, one transaction:
 2. `BlockWindowWriter.Orphan(above = ancestor height)`.
 3. `UPDATE raw_logs SET canonical = FALSE, orphaned_at = $now WHERE chain_id = $1 AND canonical AND block_number >
    $ancestor RETURNING block_number, block_hash`.
-4. `LogSink.Revert` with the distinct blocks of those logs.
+4. `LogSink.Project` with the distinct blocks of those logs as `Reverted`.
 5. Insert a `reorgs` row: `depth = old tip height - ancestor height`, with the counts of orphaned blocks and logs.
 6. Set the cursor to `ancestor height + 1`.
 7. Commit.
@@ -520,9 +526,9 @@ A stream halts for one of two reasons, and they end differently.
   finalized block, which is the one in doubt. Naming it is the operator's statement that the chain up to and including
   it is still final: what was derived at or below it stands, and the chain continues as one followed for the first
   time from the next block. The recorded safe and finalized blocks are cleared until the next observation, so the first
-  `LogSink.Advanced` after a rewind carries no previous finalized block; the sink keeps what it already has
-  (`Advanced` is idempotent). The verified height is lowered to that block if it was above it, and reconciliation
-  carries on from there: what it had already verified is not read again.
+  position that reaches the sink after a rewind carries no previous finalized block; the sink keeps what it already
+  has (a fact it has recorded is never derived a second time). The verified height is lowered to that block if it was
+  above it, and reconciliation carries on from there: what it had already verified is not read again.
 
   Choosing the block is the operator's decision, and `sentinel chain inspect --chain <name>` supplies the evidence for
   it. The command changes nothing: it walks the block hashes stored for the chain (`raw_logs`) downward from the
@@ -554,10 +560,11 @@ It runs inside the chain engine, under the same lease. For each pass:
    in both reads is acted on. If the two reads disagree with each other, record `inconclusive`, change nothing, and
    try the range again later; one bad answer from a provider must not be able to destroy good data.
 6. To repair, in one transaction that begins with `CheckFence`: every block hash that appears in a difference is
-   **affected**. Mark all stored logs of affected block hashes that the chain does not have as non-canonical and
-   `LogSink.Revert` those blocks; insert the chain's logs at the affected heights with source `reconcile` and
-   `LogSink.Apply` them; record a `repaired` run with the counts; open a `reconciliation_mismatch` incident with the
-   range and the log identities as evidence; move `verified` to `to`.
+   **affected**. Mark all stored logs of affected block hashes that the chain does not have as non-canonical; insert
+   the chain's logs at the affected heights with source `reconcile`; call `LogSink.Project` once, with the affected
+   blocks as `Reverted` and the confirmed read of the whole range as the batch, so that the derived state of those
+   blocks is rebuilt from what the chain has; record a `repaired` run with the counts; open a
+   `reconciliation_mismatch` incident with the range and the log identities as evidence; move `verified` to `to`.
 
 `chain_state.verified_number` is therefore a statement about data quality: every block at or below it was read at least
 twice, at least once after it became final, and the store matches.
@@ -654,12 +661,13 @@ them.
 
 ## 10. Projection seam
 
-`core.LogSink` is the boundary between this foundation and everything that understands CCIP. The engine hands it
-canonical logs (`Apply`), tells it which blocks stopped being canonical (`Revert`), and tells it how far the chain has
-come each time it records a new position (`Advanced`: head, safe and finalized block), always inside the transaction in
-which the engine records the same facts. The sink's
-obligations (idempotent, order-insensitive across chains, reversible, no side effects outside the transaction) are
-stated on the interface.
+`core.LogSink` is the boundary between this foundation and everything that understands CCIP. It has one method,
+`Project`, which the engine calls once in every transaction that changes what is known about a chain, with a
+`core.Change`: the blocks that stopped being canonical, the canonical logs of the range just stored, and the position
+just recorded (head, safe and finalized block). Any of the three can be absent. The call happens inside the
+transaction in which the engine records the same facts. The sink's obligations (idempotent, order-insensitive across
+chains, reversible, no side effects outside the transaction) are stated on the interface; the protocol part of this
+document says how the message projector meets them.
 
 ## 11. Failure model
 

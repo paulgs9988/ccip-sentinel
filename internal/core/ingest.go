@@ -55,52 +55,73 @@ type ChainAdvance struct {
 	// position of a chain, and on the first one after an operator rewound it.
 	// It equals Finalized when the finalized block did not move.
 	PreviousFinalized BlockRef
+	// PreviousObservedAt is when the position before this one was recorded,
+	// or the zero time when there was none. A sink uses the distance to
+	// ObservedAt to tell a transition it watched from one that happened while
+	// the service was not looking.
+	PreviousObservedAt time.Time
+}
+
+// Change is everything one ingestion transaction changes for one chain. The
+// engine hands it to the sink once, after it has stored the raw logs, updated
+// the block window and recorded the position, and before it commits.
+//
+// The parts take effect in the order of the fields: blocks are reverted, then
+// the batch is applied, then the position is taken into account. A block that
+// is listed in Reverted and whose logs are in the batch ends up canonical.
+type Change struct {
+	ChainID ChainID
+	// At is the time of the transaction on the service's clock.
+	At time.Time
+	// Reverted lists blocks that are no longer canonical, because a
+	// reorganisation orphaned them, because reconciliation found their stored
+	// logs to be wrong, or because an operator rewound the chain. Their raw
+	// logs are already marked non-canonical.
+	Reverted []BlockRef
+	// Batch is the range of canonical logs the transaction stores; nil when it
+	// stores none. Every log of the range is present, whether or not it was
+	// stored before.
+	Batch *LogBatch
+	// Advance is the position the transaction records; nil when it records
+	// none (a rollback, a backfill segment, a repair).
+	Advance *ChainAdvance
 }
 
 // LogSink turns canonical logs into derived state. The message lifecycle
 // projector is the production implementation.
 //
-// Every method runs inside the transaction in which the ingestion engine
-// stores the raw logs, updates the block window and advances its cursor. Raw
-// data and derived state therefore commit together or not at all, and a crash
-// at any point leaves nothing half-applied.
+// Project runs inside the transaction in which the ingestion engine stores the
+// raw logs, updates the block window and advances its cursor. Raw data and
+// derived state therefore commit together or not at all, and a crash at any
+// point leaves nothing half-applied. It is called exactly once per
+// transaction, with everything that transaction changes, so that a sink can
+// take the locks it needs in one pass and in one order.
 //
 // A sink must be:
 //
 //   - idempotent: the same log can be applied more than once (a replay after
 //     a crash, a block that was orphaned and became canonical again, a repair
-//     by reconciliation);
-//   - order-insensitive across chains: logs of different chains arrive in
+//     by reconciliation), and the same position can be delivered more than
+//     once. A fact that is already recorded is kept as it is, with its
+//     original time; it is not derived a second time;
+//   - order-insensitive across chains: changes of different chains arrive in
 //     any interleaving, so derived state must be a function of the set of
 //     canonical logs seen so far, not of their arrival order;
-//   - reversible: Revert must undo exactly what Apply derived from the logs
-//     of the given blocks.
+//   - reversible: for the blocks in Reverted it must undo exactly what it
+//     derived from their logs, including anything it derived for them from a
+//     head or safe block that has since been reorganised away.
+//
+// From Advance a sink derives facts that depend on how far the chain has come
+// rather than on a log: that a block has become final, that the safe block
+// has passed it, or that it has reached a given depth below the head. After an
+// operator rewinds a chain, PreviousFinalized is the zero BlockRef although
+// finality was reported before; what the sink already recorded stands.
 //
 // A sink must not commit or roll back the transaction, and must not perform
 // work whose effect outlives a rollback (network calls, notifications sent
 // directly). Side effects go through the Outbox.
 type LogSink interface {
-	// Apply records what follows from a batch of canonical logs.
-	Apply(ctx context.Context, tx pgx.Tx, batch LogBatch) error
-	// Revert removes what was derived from the logs of blocks that are no
-	// longer canonical, because a reorganisation orphaned them or because
-	// reconciliation found them to be wrong. The raw logs of those blocks are
-	// already marked non-canonical when Revert is called.
-	Revert(ctx context.Context, tx pgx.Tx, chain ChainID, orphaned []BlockRef, at time.Time) error
-	// Advanced is called whenever the engine records a new position for the
-	// chain, after any Apply in the same transaction. A sink uses it to derive
-	// facts that depend on how far the chain has come rather than on a log:
-	// that a block has become final, that the safe block has passed it, or
-	// that it has reached a given depth below the head. Because the head can
-	// be reorganised, anything derived from Head or Safe must be undone by
-	// Revert when the block it was derived for is orphaned.
-	//
-	// Advanced must be idempotent. The same position can be delivered more
-	// than once, and after an operator rewinds a chain PreviousFinalized is
-	// the zero BlockRef although finality was reported before. A fact that is
-	// already recorded is kept as it is, with its original time; it is not
-	// derived a second time.
-	Advanced(ctx context.Context, tx pgx.Tx, advance ChainAdvance) error
+	Project(ctx context.Context, tx pgx.Tx, change Change) error
 }
 
 // NopSink is a LogSink that derives nothing. It is useful for running the
@@ -109,8 +130,4 @@ type NopSink struct{}
 
 var _ LogSink = NopSink{}
 
-func (NopSink) Apply(context.Context, pgx.Tx, LogBatch) error { return nil }
-
-func (NopSink) Revert(context.Context, pgx.Tx, ChainID, []BlockRef, time.Time) error { return nil }
-
-func (NopSink) Advanced(context.Context, pgx.Tx, ChainAdvance) error { return nil }
+func (NopSink) Project(context.Context, pgx.Tx, Change) error { return nil }

@@ -17,18 +17,25 @@ the two sides disagreeing.
 ## Decision
 
 `core.LogSink` (`internal/core/ingest.go`) is the boundary between the indexing foundation and everything that
-understands CCIP (§10). The ingestion engine calls it inside the transaction in which it records the same facts:
+understands CCIP (§10). It has one method, `Project(tx, change)`, and the ingestion engine calls it exactly once in
+every transaction that changes what is known about a chain, inside that transaction. A `core.Change` has three parts.
+Any of them can be absent, and they take effect in this order:
 
-- `Apply(tx, batch)` with every canonical log of the range, new or already stored (§7.3 step 5);
-- `Revert(tx, chain, orphaned, at)` with the blocks whose logs were just marked non-canonical (§7.4 step 4, §8 step 6);
-- `Advanced(tx, advance)` whenever the engine records a new position, after any `Apply` in the same transaction, with
-  the recorded head, safe and finalized blocks and the previously recorded finalized block (`core.ChainAdvance`, §7.3
-  step 7). Anything derived from the head or safe block must be undone by `Revert` if that block is orphaned.
+- `Reverted`: the blocks whose logs were just marked non-canonical (§7.4 step 4, §8 step 6);
+- `Batch`: every canonical log of the range just stored, new or already stored (§7.3 step 6);
+- `Advance`: the position just recorded, with the head, safe and finalized blocks, the finalized block recorded before
+  and the time the previous position was recorded (`core.ChainAdvance`). Anything derived from the head or safe block
+  must be undone when that block is reverted.
 
 The write transaction's order is fixed and is the lock order: fence check, cursor `FOR UPDATE`, block window append,
-log insert, `Apply`, position, `Advanced`, prune, cursor advance, commit (§7.3). When there is nothing to read the
-engine still records the position, with `Advanced`, at most once per poll. Raw logs, cursor, block window and derived
-state commit together or not at all.
+log insert, position, `Project`, prune, cursor advance, commit (§7.3). When there is nothing to read the engine still
+records the position, and calls `Project` with the position alone, at most once per poll. Raw logs, cursor, block
+window and derived state commit together or not at all.
+
+The call is single because of what the projector has to lock. A message has events on two chains, so the rows that
+summarise messages are written by the transactions of both chains' engines. Each transaction must lock all of the
+summaries it touches in one sorted pass, or two engines can deadlock; that requires seeing everything the transaction
+changes at once.
 
 The sink's obligations are stated on the interface: idempotent; order-insensitive across chains (derived state is a
 function of the set of canonical logs, not of arrival order); reversible; no commit or rollback, and no side effect
@@ -59,12 +66,19 @@ engine whose input is a table instead of a chain.
 **Deduplication table in front of the projector.** It turns at-least-once into exactly-once only if it commits with the
 projection, which again means one transaction; and it still does not handle reverts.
 
+**One callback per step (apply, revert, advanced), in the same transaction.** This was the first shape of the
+interface. It has the same atomicity, but a repair transaction reverts blocks and applies logs, and a live transaction
+applies logs and then advances the position, so the projector would lock shared rows two or three times per
+transaction, in an order it cannot make consistent across the callbacks. Replaced by the single call on 2026-12-11,
+before any projector was built against it.
+
 ## Consequences
 
 Better:
 
 - At-least-once reading becomes exactly-once state with no deduplication table (§7.3, §11 rows 1 and 2).
-- Reorganisations are handled once, in the engine. The sink only implements `Revert`.
+- Reorganisations are handled once, in the engine. The sink only undoes what it derived from the blocks it is told
+  were reverted.
 - There is no projection lag to monitor: derived state is exactly as current as the cursor and the recorded position.
 
 Worse:
@@ -78,6 +92,7 @@ Worse:
 - Order-insensitivity across chains is a real constraint on the projector: a destination event may be applied before
   the source event of the same message (§11).
 
-Must now be true: every sink method is tested for idempotency, for `Apply` then `Revert` returning to the prior state,
-for `Advanced`-derived facts being reverted with their block, and for `Advanced` being idempotent, including a repeat
-with a zero `PreviousFinalized` after an operator rewind (ADR 0013).
+Must now be true: the sink is tested for idempotency of every part of a change, for a batch followed by the reversal
+of its blocks returning to the prior state, for facts derived from a position being reverted with their block, and for
+a repeated position changing nothing, including one with a zero `PreviousFinalized` after an operator rewind (ADR
+0013).
