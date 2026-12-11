@@ -324,7 +324,7 @@ paths:
                     logsRefetched: 120
                     missing: 0
                     extra: 0
-                    repaired: false
+                    outcome: match
                 nextCursor: eyJvIjoxfQ
         '400':
           "$ref": "#/components/responses/BadRequest"
@@ -1775,7 +1775,7 @@ components:
         - logsRefetched
         - missing
         - extra
-        - repaired
+        - outcome
       additionalProperties: false
       properties:
         id:
@@ -1817,9 +1817,13 @@ components:
           format: int64
           description: Logs stored but not on chain.
           minimum: 0
-        repaired:
-          type: boolean
-          description: Whether differences were repaired.
+        outcome:
+          type: string
+          description: "match: the stored logs equal the chain. repaired: a difference was confirmed by a second read and repaired. inconclusive: two reads disagreed, nothing was changed and the range will be read again."
+          enum:
+            - match
+            - repaired
+            - inconclusive
     ReconciliationPage:
       type: object
       description: A page of reconciliation runs, newest first.
@@ -1843,6 +1847,7 @@ components:
         - provider_outage
         - all_providers_down
         - chain_halted
+        - head_stalled
         - ingest_lag
         - deep_reorg
         - reorg_beyond_finality

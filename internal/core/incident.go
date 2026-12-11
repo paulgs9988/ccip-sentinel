@@ -48,6 +48,7 @@ const (
 	IncidentProviderOutage         IncidentKind = "provider_outage"
 	IncidentAllProvidersDown       IncidentKind = "all_providers_down"
 	IncidentChainHalted            IncidentKind = "chain_halted"
+	IncidentHeadStalled            IncidentKind = "head_stalled"
 	IncidentIngestLag              IncidentKind = "ingest_lag"
 	IncidentDeepReorg              IncidentKind = "deep_reorg"
 	IncidentReorgBeyondFinality    IncidentKind = "reorg_beyond_finality"

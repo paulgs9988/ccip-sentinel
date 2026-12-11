@@ -166,19 +166,21 @@ CREATE INDEX reorgs_chain_time ON reorgs (chain_id, detected_at DESC, id DESC);
 CREATE INDEX reorgs_time ON reorgs (detected_at DESC, id DESC);
 
 -- Results of re-reading finalized block ranges and comparing them with what
--- is stored.
+-- is stored. A difference is repaired only when a second read confirms it;
+-- when the two reads disagree nothing is changed and the pass is inconclusive.
 CREATE TABLE reconciliation_runs (
     id             BIGINT      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     chain_id       BIGINT      NOT NULL REFERENCES chains (chain_id),
     from_block     BIGINT      NOT NULL CHECK (from_block >= 0),
     to_block       BIGINT      NOT NULL,
     checked_at     TIMESTAMPTZ NOT NULL,
+    outcome        TEXT        NOT NULL CHECK (outcome IN ('match', 'repaired', 'inconclusive')),
     logs_stored    INTEGER     NOT NULL CHECK (logs_stored >= 0),
     logs_refetched INTEGER     NOT NULL CHECK (logs_refetched >= 0),
     missing        INTEGER     NOT NULL CHECK (missing >= 0),
     extra          INTEGER     NOT NULL CHECK (extra >= 0),
-    repaired       BOOLEAN     NOT NULL,
-    CHECK (to_block >= from_block)
+    CHECK (to_block >= from_block),
+    CHECK (outcome <> 'match' OR (missing = 0 AND extra = 0))
 );
 
 CREATE INDEX reconciliation_runs_chain_time ON reconciliation_runs (chain_id, checked_at DESC, id DESC);
