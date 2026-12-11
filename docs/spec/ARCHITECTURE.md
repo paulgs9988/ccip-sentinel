@@ -143,9 +143,11 @@ says what covers that case.
 `Call` is anchored too. It names the block by hash with `requireCanonical`, so an upstream either evaluates the call at
 exactly that block or fails; an answer that the block is unknown or not canonical is `KindNotFound`. An upstream that
 cannot parse the object form (an invalid-parameters error that says nothing about the block being unknown) is asked
-again by block number, together with the header of that number, read as in point 1. A header whose hash is not the
-requested one is `KindInconsistent`. The client remembers that an upstream needs the number form only once the number
-form has succeeded there, so an error that merely resembles a parse failure cannot switch it for good.
+again by block number, together with the header of that number, read as in point 1. A complaint about the shape of the
+parameter is a parse failure even when it names the hash field: "missing field", "unknown field", "cannot unmarshal",
+"invalid type", "expected a hex string". A header whose hash is not the requested one is `KindInconsistent`. The client
+remembers that an upstream needs the number form only once the number form has succeeded there, so an error that merely
+resembles a parse failure cannot switch it for good.
 
 ### 5.2 Provider pool
 
@@ -155,10 +157,13 @@ rate and burst, a concurrency limit, a request timeout, a batch size and, option
 **Selection.** Providers are ordered by state (usable first), then by observed head, then by latency. A provider whose
 head block is older, by block timestamp, than the newest head seen on the chain by more than `MaxHeadLag` is skipped
 while another is available. The lag is a duration because block times differ by a factor of sixty between chains, so no
-block count suits them all. `Pin` is sticky: it returns the same provider for as long as it stays usable and current, so
-that the service follows one view of the chain instead of alternating between two. `PinOther` returns a different
-provider for a second opinion (7.4, section 8) without changing what `Pin` returns. Both return `ErrNoProvider` when
-nothing qualifies.
+block count suits them all. The two heads were read at different moments, and a head read earlier is expected to be
+older by that much: the lag is the difference of the block timestamps minus the difference of the times at which the
+two heads were read, and not less than zero. Otherwise a standby provider that is probed every `ProbeInterval` would
+look behind merely because it was asked less recently. `Pin` is sticky: it returns the same provider for as long as it
+stays usable and current, so that the service follows one view of the chain instead of alternating between two.
+`PinOther` returns a different provider for a second opinion (7.4, section 8) without changing what `Pin` returns. Both
+return `ErrNoProvider` when nothing qualifies.
 
 **Health probe.** With a sticky pin the standby providers would never be exercised, and a failover would go to a
 provider last heard from hours ago. Every `ProbeInterval` the pool therefore reads the head from each provider that has
@@ -167,7 +172,15 @@ open circuit.
 
 **Rate limiting.** A token bucket per provider. A caller waits for a token, bounded by its context; it is not rejected.
 A batch takes one token per call it contains, because that is how providers count, and one slot of the concurrency
-limit. This is where back-pressure from a slow or limited provider reaches the ingestion loops.
+limit; a batch is never larger than the bucket's burst. This is where back-pressure from a slow or limited provider
+reaches the ingestion loops.
+
+A provider that answers with a rate-limit error is **paused**: no request is sent to it until the pause is over. The
+pause lasts as long as the provider's `Retry-After` says, capped by `MaxRetryAfter`. Without that value it lasts
+`min(MaxBackoff, BaseBackoff * 2^k)`, where `k` counts the rate-limit errors the provider has returned since its last
+success. A call that finds every candidate paused, and none otherwise unusable, waits for the shortest pause and tries
+again, which uses up one attempt; when its attempts are spent it fails with `KindRateLimited` and the remaining pause
+as its retry delay, so the caller knows to wait and not to give up.
 
 **Batches.** Calls that belong together (5.1) and multi-header reads travel as JSON-RPC batches of at most the
 provider's `MaxBatch` calls; a larger read is split. A provider that refuses batching as such is switched to single
@@ -179,10 +192,13 @@ A refusal is a reply to a batch that is not an array of answers to the calls sen
 5xx, and either mentions batches in its error message or carries JSON-RPC error `-32600` or `-32700` with a message
 that matches none of the classification table's message patterns. Every other error for a whole batch (a rate limit, a
 server error, a range limit) is classified as usual and is the result of each call in the batch; it says nothing about
-batching. An anchored read (5.1) is the exception to "each call": the provider objected to the read, not to the
-header that travelled with it, so the error is classified for the primary call (`eth_getLogs` or `eth_call`) and
-counted once, against that method. The anchor request shares the result and is not counted, or a single refused
-range would make `eth_getBlockByNumber` look unavailable on a provider that serves it.
+batching. It is the result of each call, but it is one event: one HTTP request failed. It counts once towards the
+circuit, once towards the health of each method the batch carried, and once per such method in the request counter. A
+batch of ten headers that meets one HTTP 503 is one fault, not ten. An anchored read (5.1) is narrower still: the
+provider objected to the read, not to the header that travelled with it, so the error is classified for the primary
+call (`eth_getLogs` or `eth_call`) and counted once, against that method. The anchor request shares the result and is
+not counted, or a single refused range would make `eth_getBlockByNumber` look unavailable on a provider that serves
+it.
 
 **Retries.** A failed call is retried when its error kind is retryable (`core.ErrorKind.Retryable`), on the next
 provider in order when there is one. The delay before attempt *n* is drawn uniformly from
@@ -190,15 +206,22 @@ provider in order when there is one. The delay before attempt *n* is drawn unifo
 least that value, capped by `MaxRetryAfter`. Attempts are bounded by `MaxAttempts` and by the context.
 `KindRangeTooLarge` and `KindResponseTooLarge` are never retried: the same request would fail again, and only the caller
 can ask for less. `KindUnsupported` is not retried on the same provider; a call that is not pinned moves on to the next
-provider without a delay.
+provider without a delay. A pinned call has no next provider, so it is retried only where the same provider may answer
+differently a moment later: `KindTransient`, `KindRateLimited`, `KindUnknown` and `KindInconsistent`. `KindNotFound`
+(the provider is behind), an open circuit and an unavailable method are returned to the caller at once; a few backoffs
+would not change them, and the caller is the one who can choose another provider.
 
 **Circuit breaker.** Per provider. Closed: requests flow. After `FailureThreshold` consecutive provider faults it opens:
 no requests for `OpenFor`, doubling on each consecutive trip up to `MaxOpenFor`. Then half-open: the next health probe
-is let through, preceded by the chain-id check; success closes the circuit, failure opens it again. Only provider faults
-count (`KindTransient`, `KindUnknown`, `KindInconsistent`). Errors caused by the request (`KindInvalidRequest`,
-`KindRangeTooLarge`, `KindResponseTooLarge`, `KindNotFound`, `KindCanceled`) do not, and neither does `KindRateLimited`,
-which pauses the provider until the delay has passed without declaring it broken. `Pinner.Distrust` opens the circuit
-directly.
+is let through, preceded by the chain-id check, and nothing else; success closes the circuit, failure opens it again.
+Only provider faults count (`KindTransient`, `KindUnknown`, `KindInconsistent`). Errors caused by the request
+(`KindInvalidRequest`, `KindRangeTooLarge`, `KindResponseTooLarge`, `KindNotFound`, `KindCanceled`) do not, and neither
+do `KindUnsupported`, which is handled per method (below), and `KindRateLimited`, which pauses the provider without
+declaring it broken. The run of faults is ended only by an answer: a success, or `KindNotFound`, which is a well-formed
+reply. Other errors that are not faults leave the count as it is, so a provider is not kept alive by requests that
+were cancelled. A trip is consecutive when the circuit had been closed for less than `MaxOpenFor` since the one before;
+a provider that fails again right after each recovery therefore stays out for longer each time.
+`Pinner.Distrust` opens the circuit directly, whether or not the client it names has been released.
 
 **Providers that cannot serve a request.** Three behaviours seen on public endpoints
 (`docs/research/official-docs.md`, section 7) are neither a rate limit nor a range limit, and treating them as either
@@ -215,12 +238,16 @@ them, because the provider's other answers keep resetting its count. They are ha
   and makes `eth_getLogs` unavailable on that provider immediately.
 - HTTP 401 and 403, and messages that ask for a key, a token or a paid plan, are `KindUnsupported`. So is a reply
   showing that the URL does not serve JSON-RPC at all: HTTP 404, 405 or 410, or a redirect, which the client does not
-  follow. When the refused
-  request named a block range, the pool remembers the highest refused block as that provider's **history floor** for
-  the cooldown period and sends requests at or below it elsewhere; a refusal that named no block, or a block within
+  follow. When the refused request named a block (the end of a range, the block of a call, the number of a header),
+  the pool remembers the highest refused block as that provider's **history floor** for that method for the cooldown
+  period and sends requests at or below it elsewhere; a refusal that named no block, or a block within
   `HistoryFloorSlack` of the provider's head, makes the method unavailable instead.
+- A provider that refuses a block tag (`safe`, `finalized`) does not serve that tag. That is recorded per provider and
+  tag for the cooldown period and reported in its status; it never counts against `eth_getBlockByNumber`, which the
+  provider serves. A pool whose chain needs the `finalized` tag (`RequireFinalizedTag`, set when the chain's finality
+  policy is `tag`) does not return such a provider from `Pin`.
 - A provider on which `eth_getLogs` or `eth_getBlockByNumber` is unavailable is not returned by `Pin` and is reported as
-  `degraded` with the reason.
+  `degraded` with the reason. A limit that was configured (a batch size of one) is not a degradation.
 
 **Error classification.** A table maps (HTTP status, JSON-RPC error code, message pattern) to a `core.ErrorKind`. The
 distinction that matters most is between "you are sending too many requests" and "this one request asks for too much":
@@ -244,16 +271,21 @@ recognise is `KindUnknown`. Three rules settle cases the codes leave open:
   timeout is a provider fault (`KindTransient`).
 
 **Chain identity.** A provider whose `eth_chainId` differs from the configured chain is disabled until restart and
-reported with `KindFatal`. A mistyped URL must not be able to feed one chain's logs into another chain's tables.
+reported with `KindFatal` in its status. A mistyped URL must not be able to feed one chain's logs into another chain's
+tables. A call that is not pinned moves on to the next provider, as it does for any provider it cannot use: one bad
+URL among good ones must not fail the chain. Only a pinned client returns the error.
 
 **Secrecy.** A provider URL never appears in an error, a log line, a metric label, the database or the API. The pool
-refers to a provider by name and by scheme and host. Transport errors are rewritten before they leave the package,
-because the standard HTTP client embeds the full URL in its error strings.
+refers to a provider by name and by scheme and host. A provider whose key is part of the host name is configured with
+`HideHost`, and is then referred to by name only. Transport errors are rewritten before they leave the package, because
+the standard HTTP client embeds the full URL in its error strings.
 
 **Limits.** Response bodies are read through a size limit; exceeding it is `KindResponseTooLarge`.
 
-The pool exposes `ProviderStatuses()`; the indexer role writes a snapshot to table `provider_status` at a fixed interval
-so that any API process can serve it.
+The pool exposes `ProviderStatuses()`. The process that holds a chain's lease writes a snapshot to table
+`provider_status` at a fixed interval, so that any API process can serve it; rows of providers that are no longer
+configured for the chain are deleted in the same transaction. A write that fails is counted and tried again at the next
+interval: the writer stops only when its context ends.
 
 ## 6. Following a chain
 

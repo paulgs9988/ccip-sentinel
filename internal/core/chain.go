@@ -84,10 +84,10 @@ type Pinner interface {
 	// usable provider.
 	PinOther(ctx context.Context, avoid ...ChainClient) (ChainClient, func(), error)
 	// Distrust reports that the provider behind client, which must have been
-	// obtained from this Pinner, served data that contradicts recorded final
-	// data while another provider confirmed the record. The provider is not
-	// selected again until it has passed its next health probes, as after a
-	// run of faults.
+	// obtained from this Pinner and may already have been released, served
+	// data that contradicts recorded final data while another provider
+	// confirmed the record. The provider is not selected again until it has
+	// passed its next health probes, as after a run of faults.
 	Distrust(client ChainClient, reason error)
 }
 
