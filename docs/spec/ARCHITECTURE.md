@@ -2059,8 +2059,10 @@ everything that was seen, including what a reorganisation removed:
   an execution that did not count (22.2) is listed with the anomaly that excluded it;
 - rows that are no longer canonical, marked as such.
 
-Every entry carries its provenance, the reference to its evidence (chain, block number and hash, transaction, log
-index), and whether its block is final.
+Every entry carries its provenance. An entry that is an event row also carries the reference to its evidence (chain,
+block number and hash, transaction, log index), whether the row is canonical and whether its block is final. The two
+entries that are not event rows, source finality and verification, have neither mark: nothing was stored for them
+that a reorganisation could take back by itself (22.3 says what happens to a recorded readiness).
 
 ### 23.5 Properties
 
@@ -2492,10 +2494,20 @@ express: what the values mean, where they come from, and how the server behaves.
   reconciliation runs: none of them is safe as a JSON number. Hashes and addresses are lowercase `0x` hex. A receiver
   or token address of another chain family is hex of whatever length that family uses. Times are RFC 3339 in UTC.
 - Every object derived from chain data carries `dataSource` (section 31). Every field that can be inferred carries its
-  provenance, and an inferred value comes with the rule that produced it and that rule's inputs.
+  provenance, and an inferred value comes with the rule that produced it and that rule's inputs. The one short form
+  is a message in a list (28.2), which names the rule and its outcome and leaves the inputs to the message's own
+  resource.
 - Each request runs under `api.QueryTimeout`. Responses carry `Cache-Control: no-store` and `X-Request-Id`.
+- These conventions are those of the operations under `/api/v1`. `/healthz`, `/readyz` and `/metrics` are for probes
+  and scrapers: they take no parameters and ignore any they are given. The first two answer with a small JSON object
+  and `Cache-Control: no-store`; a readiness that fails is `503` with the same object, which says what is not ready.
+  `/metrics` is the Prometheus text format.
 
-**Paging.** Lists are paged by an opaque cursor, and `limit` defaults to 50 and may not exceed 200.
+**Paging.** A list that grows with what the chains hold is paged by an opaque cursor: messages, lanes,
+reorganisations, reconciliation runs and incidents. `limit` defaults to 50 and may not exceed 200. A list that the
+configuration bounds is returned whole: chains, providers, sync streams, alert rules. Lanes are paged although the
+configuration bounds them too, because the bound is large: an OffRamp can serve every chain CCIP connects, and each
+lane of the list costs several queries (28.4). They are sorted by source selector, then destination selector.
 
 - The cursor encodes the sort key of the last row the server **examined** and a digest of the filters; a cursor used
   with other filters is `400`. With a filter the server applies after reading (a flag, 28.2), the last row examined
@@ -2533,10 +2545,13 @@ express: what the values mean, where they come from, and how the server behaves.
 | `q` | 32 bytes of hex: a message id or a transaction hash. 20 bytes: a sender or receiver. Anything else is `400`. |
 | `sort` | `sentAt_desc` (default), `sentAt_asc`: by `(orderingTime, messageId)`. `updatedAt_desc`: by `(updatedAt, messageId)`; it exists to follow changes (28.1) and takes no other filter: with one, the answer is `400`, because no index serves the combination. |
 
-A summary in the list carries its `flags` and a short `assessment`: the rule id and the reason of 25.1. Both are
-computed when the request is served, by `core.AssessMessage` with the lane's thresholds and the destination view of
-the lane (25.1); they are not stored, because they change as time passes without any event. The server loads the
-views first and the messages afterwards (25.1, "Order of reads").
+A summary in the list carries its `flags` and a short `assessment`: the rule id and the reason of 25.1, labelled
+inferred. Of the flags, `reorged` is a stored mark of something observed; `delayed`, `stalled` and
+`manual_execution_eligible` are what the rule concluded, and its inputs are in the message's own resource (28.3).
+Flags and assessment are computed when the request is served, by `core.AssessMessage` with the lane's thresholds and
+the destination view of the lane (25.1); they are not stored, because they change as time passes without any event.
+For the same reason no hint of the stream (28.6) announces that a message became late: a client that shows flags
+reads again on a timer. The server loads the views first and the messages afterwards (25.1, "Order of reads").
 
 A filter on `reorged` is a stored column. A filter on `delayed`, `stalled` or `manual_execution_eligible` selects
 candidates in SQL (messages that are not yet executed, through the same index the page would use without the flag)
@@ -2585,8 +2600,11 @@ they come from. A latency between two chains assumes those clocks agree (section
 status of its side as rule `lane-status/v1` gives it (21.3): the answer of each gate (`enabled`, `feeQuoterEnabled`,
 `cursed`, `globallyCursed`, `routerCursed`, each true, false or unknown), the two conclusions (`enabled`, `disabled`
 or `unknown`; `cursed`, `not_cursed` or `unknown`), the block and the time of the reading, and the reason for
-whatever is unknown. Then the counts for a window of `windowSeconds` (default 86,400, at most 30 days): messages, not
-yet executed, failed, delayed, and the median and 95th percentile of end-to-end latency.
+whatever is unknown. Then the figures for a window of `windowSeconds` (default 86,400, at most 30 days). The counts
+select the messages whose `orderingTime` lies in the window: how many there are, and how many of them are not yet
+executed, failed, and delayed as the request is served. The median and the 95th percentile of end-to-end latency are
+those of the stage `end_to_end` below for the same window, which selects by the time of the execution. A message
+sent before the window and executed within it is therefore in the percentiles and not in the counts.
 
 `GET /api/v1/stats/overview` gives the totals a landing page needs, over everything stored and without a window:
 messages by state, messages not yet executed, delayed and stalled, open incidents by severity, chains by status.
@@ -2622,8 +2640,20 @@ delivery channels. It never shows a channel's URL.
 ### 28.5 Chains, providers, incidents
 
 The operations for chains, providers, sync streams, reorganisations, reconciliation runs, incidents, liveness and
-readiness serve the tables of part one as they are. Readiness is `200` when the database answers and its schema is the
-version the binary expects. `IncidentKind` in the API is exactly `core.IncidentKind` (25.2, 25.3). An incident's
+readiness serve the tables of part one as they are, with these additions:
+
+- A chain's finality policy comes with its `source` (28.3) and with `expectedFinality` (section 24). Both are taken
+  from the configuration of the process that answers, which is the configuration of the deployment (section 29).
+- A chain's ingest position is that of its live stream: the next block to read, and how many blocks lie between the
+  recorded head and the last block read. It is absent while the chain has no live stream, which is the case until
+  its first ramp is confirmed (21.2). There is no lag in seconds: the block time of a cursor's position is not stored.
+- A sync stream is a row of `ingest_cursors`: its range, its next block, its status, and for a halted one the kind of
+  halt and the reason, because the kind decides whether the stream resumes by itself (7.7). For a backfill stream that
+  has made progress the API adds `blocksPerSecond`, the mean rate over the stream's whole life,
+  `(next_block - from_block) / (updated_at - created_at)`, pauses included, and for an active one `etaSeconds`, the
+  blocks that remain divided by that rate. Both are `null` otherwise, and always for a live stream.
+
+Readiness is `200` when the database answers and its schema is the version the binary expects. `IncidentKind` in the API is exactly `core.IncidentKind` (25.2, 25.3). An incident's
 `status` is `open` or `resolved`, and a resolved one says how it ended (`resolution`: `cleared` or `expired`, 25.2).
 A provider's last error carries the kind of section 5, `canceled` included. `GET /api/v1/meta` reports `dataMode`
 (section 31), the version of the binary and of the schema.
