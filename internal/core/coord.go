@@ -35,10 +35,15 @@ type Lease struct {
 type LeaseManager interface {
 	// Acquire takes the lease if it is free or expired. The returned lease
 	// has a token greater than any token issued for the name before.
-	// ErrLeaseHeld when another holder has an unexpired lease.
+	// ErrLeaseHeld when the lease is unexpired, whoever holds it, the caller
+	// included. Finding a lease held does not wait for a row lock.
 	Acquire(ctx context.Context, name, holder string, ttl time.Duration) (Lease, error)
 	// Renew extends a lease the caller still holds. ErrLeaseLost when the
-	// name is now held with a different token.
+	// name is now held with a different token or holder, and also when the
+	// lease has already expired by the caller's clock: a lease that ran out
+	// is lost whether or not anyone took it. The whole call is bounded by the
+	// time the lease has left; past that it fails and the lease counts as not
+	// renewed.
 	Renew(ctx context.Context, lease Lease, ttl time.Duration) (Lease, error)
 	// Release gives the lease up early. ErrLeaseLost when it was already
 	// lost; callers may ignore that.
@@ -50,6 +55,12 @@ type LeaseManager interface {
 	// the transaction back. Expiry is deliberately not part of the check: a
 	// holder whose lease has run out but has not been taken over is still the
 	// only writer.
+	//
+	// CheckFence also limits the transaction it is called in: before reading
+	// the row it sets statement_timeout and
+	// idle_in_transaction_session_timeout for the rest of the transaction, so
+	// that neither a slow statement nor a client that stops between two
+	// statements can hold the row lock, and with it a takeover, for long.
 	//
 	// The holder is compared as well as the token because the token alone is
 	// only unique while the database keeps every commit. After a failover
@@ -78,9 +89,12 @@ type LeaseRunner interface {
 	// If fn returns while the lease is still held, with nil or with an error
 	// other than ErrFenced and ErrLeaseLost, Run returns that result.
 	// Otherwise (the lease was lost, or fn reported ErrFenced or
-	// ErrLeaseLost) Run starts over: it waits, acquires the lease again with
-	// a new token and calls fn again. When ctx ends, Run waits for fn to
-	// return and returns ctx.Err().
+	// ErrLeaseLost) Run starts over: it waits one standby interval, acquires
+	// the lease again with a new token and calls fn again. When ctx ends, Run
+	// waits for fn to return and returns ctx.Err().
+	//
+	// The expiry is watched independently of the renewal: a renewal that
+	// does not return never delays the end of fn's context.
 	Run(ctx context.Context, name string, fn func(ctx context.Context, lease Lease) error) error
 }
 
@@ -109,6 +123,10 @@ type OutboxMessage struct {
 // consumer must give up on a delivery well before its claim can expire (a
 // delivery timeout of at most half the visibility period), or the same
 // message can be in flight twice.
+//
+// A consumer name identifies one worker of one process run. Two claims made
+// under the same name cannot be told apart, so a worker must never Ack, Retry
+// or Bury a delivery it has given up.
 type Outbox interface {
 	// Enqueue stores a message inside the caller's transaction. A second
 	// Enqueue with the same topic and key is a no-op.

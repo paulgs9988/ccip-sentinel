@@ -138,7 +138,8 @@ func transientSQLState(code string) bool {
 	case "40001", // serialization_failure
 		"40P01", // deadlock_detected
 		"55P03", // lock_not_available
-		"25006": // read_only_sql_transaction, seen while a server is being demoted
+		"25006", // read_only_sql_transaction, seen while a server is being demoted
+		"25P03": // idle_in_transaction_session_timeout: the server ended a transaction whose client stalled
 		return true
 	}
 	if len(code) < 2 {

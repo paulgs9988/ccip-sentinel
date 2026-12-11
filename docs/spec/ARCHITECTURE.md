@@ -536,10 +536,12 @@ A stream halts for one of two reasons, and they end differently.
   provider still serves with the same hash, together with the first one it does not. The former is the natural
   argument for `--rewind-to`.
 
-`chain resume` runs as one transaction that locks the cursor, refuses a stream that is not halted, makes its changes,
-resolves the incident and calls `LeaseManager.Revoke` on the chain's lease. The revocation is what makes the command
-safe to run while engines are up: whichever process holds the lease fails its next fence check or renewal, drops what it
-has in memory, and the next holder starts from the stored state.
+`chain resume` runs as one transaction that, in this order, calls `LeaseManager.Revoke` on the chain's lease, locks the
+cursor, refuses a stream that is not halted (rolling everything back, the revocation included), makes its changes and
+resolves the incident. The lease row comes first because it is first in the lock order of 7.3: an engine holds it
+before it asks for the cursor, and a command that took them the other way round could deadlock with it. The revocation
+is what makes the command safe to run while engines are up: whichever process holds the lease fails its next fence
+check or renewal, drops what it has in memory, and the next holder starts from the stored state.
 
 ## 8. Finality reconciliation
 
@@ -577,13 +579,21 @@ twice, at least once after it became final, and the store matches.
 `maintenance/retention`) and has a holder, an expiry and a **fencing token** that increases every time the lease changes
 hands. A holder name identifies one run of one process: it is random per process start.
 
-- `Acquire` inserts the row, or takes it over if it has expired, incrementing the token. Otherwise `ErrLeaseHeld`.
-- `Renew` extends the expiry if the caller's token and holder are still current. Otherwise `ErrLeaseLost`.
+- `Acquire` inserts the row, or takes it over if it has expired, incrementing the token. Otherwise `ErrLeaseHeld`,
+  also when the unexpired lease is the caller's own. Finding a lease live does not wait for a row lock: the expiry is
+  part of the statement that would take it.
+- `Renew` extends the expiry if the caller's token and holder are still current and the lease has not yet expired by
+  the caller's clock. Otherwise `ErrLeaseLost`: a lease that ran out is lost, whether or not anyone has taken it, and
+  its former holder acquires it again like anyone else. The whole call, from waiting for a connection to the commit,
+  is bounded by what is left of the lease; when that time is up it fails and the lease counts as not renewed.
 - `Release` expires the lease immediately. The row stays, so that the token never restarts.
 - `CheckFence(tx, lease)` runs `SELECT holder, fencing_token ... FOR SHARE` and compares both. The row lock makes a
   concurrent takeover wait until the checking transaction ends, so the check and the protected write are atomic with
   respect to a change of holder. Expiry is not part of the check: a holder whose lease has run out but has not been
-  taken over is still the only writer.
+  taken over is still the only writer. Before it reads the row, `CheckFence` sets `statement_timeout` and
+  `idle_in_transaction_session_timeout` to `TxStatementTimeout` for the rest of the transaction (`SET LOCAL`). The
+  first bounds every statement. The second makes the server end a transaction whose client stops between two
+  statements, so that the share lock of a frozen process cannot hold up a takeover for longer than that.
 - `Revoke(tx, name)` increments the token and expires the lease inside the caller's transaction. It is how an operator
   command invalidates whatever the current holder has in memory (7.7).
 
@@ -604,13 +614,15 @@ stops starting new work without waiting to be fenced. `core.LeaseRunner`, implem
 and every leased role runs under it, so that all of them behave alike when a lease is lost: it waits for the lease,
 trying every `StandbyInterval`; runs the role with a context that ends when the lease is lost or could not be renewed in
 time; releases the lease when the role returns; and starts over, with a new token, after a loss or after the role
-reports `ErrFenced`.
+reports `ErrFenced`. Before it starts over it waits one `StandbyInterval`, so that a role that is fenced every time
+cannot spin. The expiry is watched independently of the renewal: a renewal that does not return does not delay the
+moment at which the role's context ends.
 
 The share lock has a cost: `Renew` updates the lease row and waits behind every protected transaction that is open.
 Protected transactions are therefore kept short. Batch limits (7.6) keep them well under a second in normal operation,
-every statement in one runs under `TxStatementTimeout`, and `Renew` runs under a lock timeout so that it fails rather
-than wait past the holder's deadline. A transaction that outlives the lease can still commit safely, because a takeover
-has to update the same row and waits for it.
+every statement in one runs under `TxStatementTimeout` (set by `CheckFence`, above), and `Renew` is bounded by the
+remaining lifetime of the lease so that it fails rather than wait past the holder's deadline. A transaction that
+outlives the lease can still commit safely, because a takeover has to update the same row and waits for it.
 
 ### 9.2 Outbox
 
@@ -627,7 +639,9 @@ opens) is written as a row in the same transaction as the change. A delivery wor
 - A worker owns a message from the moment it claims it until another worker claims it, which can happen once the
   visibility period is over. `Retry` and `Bury` from a worker that no longer owns the message change nothing and return
   `ErrClaimLost`; `Ack` skips such a message. So that one message is not in flight twice, a worker abandons a delivery
-  after `DeliveryTimeout`, which may be at most half of `OutboxVisibility`.
+  after `DeliveryTimeout`, which may be at most half of `OutboxVisibility` (the configuration is rejected otherwise).
+  A consumer name identifies one worker of one process run. The table cannot tell two claims by the same name apart,
+  so a worker never acknowledges, retries or buries a delivery it has abandoned.
 
 ### 9.3 Incidents
 
@@ -637,8 +651,10 @@ transaction and enqueue an outbox message when the incident changes state, so an
 incident transition committed.
 
 A refresh replaces the severity, title, summary and evidence of the open incident. The messages have topic `incident`
-and key `<incident id>/opened`, `<incident id>/resolved`, or `<incident id>/escalated/<severity>` when a refresh raises
-the severity; a refresh that does not raise it enqueues nothing. The payload is a `core.IncidentEvent` (the id, the
+and key `<incident id>/opened`, `<incident id>/resolved`, or `<incident id>/escalated/<severity>/<t>` when a refresh
+raises the severity, where `t` is the time of the refresh in Unix milliseconds; a refresh that does not raise it
+enqueues nothing. The time is part of the key because a severity can fall and rise again, and the second rise is a new
+transition that must not be mistaken for a repetition of the first. The payload is a `core.IncidentEvent` (the id, the
 transition and the severity at that moment). The consumer reads the incident itself, so what it delivers is current. An
 incident that opens again after it was resolved is a new incident with a new id.
 
@@ -655,9 +671,11 @@ deletes what is past its period, at most `RetentionBatch` rows per transaction s
 | `raw_logs` that are not canonical | `OrphanedLogRetention` |
 
 Everything else is kept: reorganisations, incidents, buried messages, and reconciliation runs that repaired something or
-were inconclusive are the record of what went wrong. Each owning package exposes the delete for its own table
-(`coord.PruneOutbox`, `ingest.PruneReconciliationRuns`, `ingest.PruneOrphanedLogs`); `internal/maintenance` schedules
-them.
+were inconclusive are the record of what went wrong. Each owning package exposes the delete for its own table as a
+function that runs in the caller's transaction and takes the cutoff time and the batch limit, for example
+`coord.PruneOutbox(ctx, tx, cutoff, limit) (deleted int, err error)`; likewise `ingest.PruneReconciliationRuns` and
+`ingest.PruneOrphanedLogs`. `internal/maintenance` schedules them, each call in a transaction of its own that begins
+with `CheckFence` on the retention lease.
 
 ## 10. Projection seam
 

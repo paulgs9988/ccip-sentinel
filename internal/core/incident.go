@@ -61,7 +61,9 @@ const (
 
 // OutboxTopicIncident is the outbox topic on which incident transitions are
 // announced. The key of a message is "<incident id>/opened",
-// "<incident id>/resolved" or "<incident id>/escalated/<severity>".
+// "<incident id>/resolved" or "<incident id>/escalated/<severity>/<t>", where
+// t is the time of the escalation in Unix milliseconds: a severity can fall
+// and rise again, and each rise is a transition of its own.
 const OutboxTopicIncident = "incident"
 
 // IncidentTransition names what happened to an incident.

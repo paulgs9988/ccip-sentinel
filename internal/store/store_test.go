@@ -55,6 +55,7 @@ func TestClassify(t *testing.T) {
 		{name: "deadlock", err: &pgconn.PgError{Code: "40P01"}, kind: core.KindTransient},
 		{name: "connection loss", err: &pgconn.PgError{Code: "08006"}, kind: core.KindTransient},
 		{name: "shutdown", err: &pgconn.PgError{Code: "57P01"}, kind: core.KindTransient},
+		{name: "idle in transaction timeout", err: &pgconn.PgError{Code: "25P03"}, kind: core.KindTransient},
 		{name: "connection slots exhausted", err: &pgconn.PgError{Code: "53300"}, kind: core.KindTransient},
 		{name: "statement timeout", err: &pgconn.PgError{Code: "57014"}, kind: core.KindTransient},
 		{name: "lock timeout", err: &pgconn.PgError{Code: "55P03"}, kind: core.KindTransient},
