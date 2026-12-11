@@ -18,9 +18,12 @@ export default tseslint.config(
       "@typescript-eslint/consistent-type-imports": "error",
       "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_" }],
       "no-console": ["error", { allow: ["warn", "error"] }],
-      // noUncheckedIndexedAccess is on, so a `!` after an index is a deliberate, visible assertion.
-      "@typescript-eslint/no-non-null-assertion": "off",
     },
+  },
+  {
+    // Tests assert on fixtures they built themselves; a failed assertion is the guard.
+    files: ["src/**/*.test.{ts,tsx}", "src/test/**/*.{ts,tsx}"],
+    rules: { "@typescript-eslint/no-non-null-assertion": "off" },
   },
   {
     files: ["scripts/**/*.mjs", "eslint.config.js", "vite.config.ts"],

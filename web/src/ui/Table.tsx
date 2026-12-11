@@ -99,7 +99,8 @@ export function DataTable<T>(props: DataTableProps<T>) {
             <tr>
               {columns.map((c) => {
                 const active = sort?.id === c.id;
-                const ariaSort = active ? (sort?.dir === "asc" ? "ascending" : "descending") : c.sortValue || serverSorted ? "none" : undefined;
+                // Only the column the rows are sorted by carries aria-sort.
+                const ariaSort = active && c.sortValue ? (sort?.dir === "asc" ? "ascending" : "descending") : undefined;
                 return (
                   <th
                     key={c.id}

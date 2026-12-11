@@ -81,18 +81,33 @@ describe("DataTable", () => {
   it("sorts by a column and reports it with aria-sort", async () => {
     renderTable();
     const countHeader = screen.getByRole("columnheader", { name: /Count/ });
-    expect(countHeader).toHaveAttribute("aria-sort", "none");
+    const nameHeader = screen.getByRole("columnheader", { name: /Name/ });
+    expect(countHeader).not.toHaveAttribute("aria-sort");
+    expect(nameHeader).not.toHaveAttribute("aria-sort");
     await userEvent.click(within(countHeader).getByRole("button"));
     expect(countHeader).toHaveAttribute("aria-sort", "ascending");
+    expect(nameHeader).not.toHaveAttribute("aria-sort");
     expect(bodyNames()).toEqual(["Charlie", "Alpha", "Bravo"]);
     await userEvent.click(within(countHeader).getByRole("button"));
     expect(countHeader).toHaveAttribute("aria-sort", "descending");
     expect(bodyNames()).toEqual(["Bravo", "Alpha", "Charlie"]);
   });
 
+  it("never marks a column that cannot be sorted", () => {
+    renderTable({
+      columns: [columns[0]!, { id: "plain", header: "Plain", cell: (r: Row) => r.id }],
+      sort: { id: "plain", dir: "asc" },
+      onSortChange: vi.fn(),
+    });
+    expect(screen.getByRole("columnheader", { name: "Plain" })).not.toHaveAttribute("aria-sort");
+    expect(screen.getByRole("columnheader", { name: /Name/ })).not.toHaveAttribute("aria-sort");
+  });
+
   it("delegates sorting when controlled", async () => {
     const onSortChange = vi.fn();
     renderTable({ sort: { id: "name", dir: "desc" }, onSortChange });
+    expect(screen.getByRole("columnheader", { name: /Name/ })).toHaveAttribute("aria-sort", "descending");
+    expect(screen.getByRole("columnheader", { name: /Count/ })).not.toHaveAttribute("aria-sort");
     expect(bodyNames()).toEqual(["Alpha", "Bravo", "Charlie"]);
     await userEvent.click(within(screen.getByRole("columnheader", { name: /Name/ })).getByRole("button"));
     expect(onSortChange).toHaveBeenCalledWith({ id: "name", dir: "asc" });
