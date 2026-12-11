@@ -810,6 +810,11 @@ program's wiring hands it the four functions, each with the name of its table an
 in a fixed order, event rows before the raw logs of the same age, each call in a transaction of its own that begins
 with `CheckFence` on the retention lease.
 
+A pass begins every `RetentionInterval`. Within a pass a function is called again, each time in a new transaction,
+until a call deletes fewer rows than `RetentionBatch`, so a backlog of any size is worked off in bounded
+transactions. A function that fails is counted (`sentinel_retention_errors_total`), ends its own turn in this pass
+and does not stop the others.
+
 ## 10. Projection seam
 
 `core.LogSink` is the boundary between this foundation and everything that understands CCIP. It has one method,
@@ -1121,7 +1126,7 @@ label is the configured chain name. No label ever holds a URL, a hash, an addres
 | `sentinel_outbox_pending`, `sentinel_outbox_oldest_pending_age_seconds` | gauge | `topic` |
 | `sentinel_outbox_delivered_total`, `sentinel_outbox_retries_total`, `sentinel_outbox_buried_total` | counter | `topic` |
 | `sentinel_incidents_open` | gauge | `kind`, `severity` |
-| `sentinel_retention_deleted_rows_total` | counter | `table` |
+| `sentinel_retention_deleted_rows_total`, `sentinel_retention_errors_total` | counter | `table` |
 | `sentinel_db_pool_acquired_connections`, `sentinel_db_pool_idle_connections`, `sentinel_db_pool_max_connections` | gauge | |
 
 The gauges of a chain's position and status (`sentinel_chain_head_block` to `sentinel_chain_status`) come from a
@@ -1182,6 +1187,7 @@ Defaults for the parameters named in this document. Each is a field of the ownin
 | `maintenance.ReconcileRunRetention` | 7 days | Reconciliation runs that matched. |
 | `maintenance.OrphanedLogRetention` | 30 days | Raw logs that are no longer canonical. |
 | `maintenance.RetentionBatch` | 5,000 rows | Deleted per transaction. |
+| `maintenance.RetentionInterval` | 10m | Between two passes of the retention job (9.4). |
 | `registry.RefreshInterval` | 5m | Contract discovery is repeated (21.1). |
 | `registry.StatusInterval` | 60s | Lane status is read (21.3); the Router's list of OffRamps is read again and unconfirmed pairs are checked (21.1). |
 | `lifecycle.MaxObservationGap` | 30s | Two recorded positions further apart than this do not bracket a moment (22.3). Refused below twice the largest `ingest.PollInterval`. |
