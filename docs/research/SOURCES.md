@@ -26,6 +26,7 @@ is not evidence that the code at that commit runs in production; each research n
 | [chainlink-node.md](chainlink-node.md) | How the node integrates CCIP: log polling, finality configuration per chain, off-chain timing parameters |
 | [chainlink-local.md](chainlink-local.md) | What the local simulator models and what it does not; options for a local test harness |
 | [official-docs.md](official-docs.md) | Supported lanes and versions, selectors and addresses, documented finality, public APIs and their terms, public RPC behaviour, sample transactions |
+| [contract-views.md](contract-views.md) | View functions for contract discovery and lane status, curse checks by version and what a curse leaves on chain, lane configuration events |
 
 ## Reproducing a citation
 
