@@ -44,7 +44,7 @@ import (
 	"time"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
-	"github.com/paulgs9988/ccip-sentinel/internal/testkit" //nolint:depguard // This package is itself test infrastructure and must adapt testkit.Upstream.
+	"github.com/paulgs9988/ccip-sentinel/internal/testkit"
 )
 
 const BatchMethod = "$batch"

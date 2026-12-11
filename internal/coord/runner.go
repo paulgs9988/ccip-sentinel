@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	randv2 "math/rand/v2" //nolint:depguard // The v2 seeded generator is the injected jitter source required by section 12.
+	randv2 "math/rand/v2"
 	"sync"
 	"time"
 

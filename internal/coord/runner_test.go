@@ -3,7 +3,7 @@ package coord
 import (
 	"context"
 	"errors"
-	randv2 "math/rand/v2" //nolint:depguard // Tests inject the seeded v2 source required by the runner contract.
+	randv2 "math/rand/v2"
 	"runtime"
 	"sync"
 	"sync/atomic"

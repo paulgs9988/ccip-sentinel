@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand/v2" //nolint:depguard // Tests inject a reproducibly seeded jitter source.
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"sync"

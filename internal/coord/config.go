@@ -2,7 +2,7 @@ package coord
 
 import (
 	"fmt"
-	rand "math/rand/v2" //nolint:depguard // The v2 seeded generator is the injected jitter source required by section 12.
+	rand "math/rand/v2"
 	"time"
 )
 

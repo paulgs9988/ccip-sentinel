@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2" //nolint:depguard // The pool contract requires an injected rand/v2 source for jitter.
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"sort"
