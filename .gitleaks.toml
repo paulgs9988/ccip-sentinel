@@ -1,0 +1,14 @@
+title = "CCIP Sentinel gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Ignored development and dependency trees are outside the scanned source set."
+paths = [
+  '''^\.git/''',
+  '''^\.local/''',
+  '''^\.cache/''',
+  '''^node_modules/''',
+  '''^bin/''',
+]

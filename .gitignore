@@ -20,3 +20,7 @@ node_modules/
 *.swp
 .idea/
 .vscode/
+
+# Local reference sources and overrides
+/.local/
+*.local

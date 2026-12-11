@@ -1,0 +1,88 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - copyloopvar
+    - depguard
+    - durationcheck
+    - errcheck
+    - errorlint
+    - exhaustive
+    - forbidigo
+    - gocritic
+    - gosec
+    - govet
+    - ineffassign
+    - misspell
+    - nilerr
+    - noctx
+    - nolintlint
+    - revive
+    - rowserrcheck
+    - sqlclosecheck
+    - staticcheck
+    - unconvert
+    - unparam
+    - unused
+  settings:
+    depguard:
+      rules:
+        production-no-testkit:
+          files:
+            - "!**/*_test.go"
+          deny:
+            - pkg: github.com/paulgs9988/ccip-sentinel/internal/testkit
+              desc: test helpers must not enter production binaries
+        forbidden-dependencies:
+          deny:
+            - pkg: github.com/ethereum/go-ethereum
+              desc: the indexer uses narrow local EVM types instead of the full client
+            - pkg: math/rand
+              desc: use math/rand/v2 with an explicit seed for deterministic tests
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: ^time\.Now$
+          msg: use core.Clock
+        - pattern: ^time\.Since$
+          msg: use core.Clock
+        - pattern: ^time\.Until$
+          msg: use core.Clock
+        - pattern: ^time\.Sleep$
+          msg: use core.Clock
+        - pattern: ^time\.After$
+          msg: use core.Clock
+        - pattern: ^time\.Tick$
+          msg: use core.Clock
+        - pattern: ^time\.NewTimer$
+          msg: use core.Clock
+        - pattern: ^time\.NewTicker$
+          msg: use core.Clock
+        - pattern: ^time\.AfterFunc$
+          msg: use core.Clock
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    revive:
+      # These rules enforce API documentation, conventional error flow, and context placement.
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: error-return
+        - name: var-naming
+  exclusions:
+    rules:
+      # core.Clock is the sole adapter from wall-clock APIs to injectable time.
+      - path: internal/core/clock\.go
+        linters:
+          - forbidigo
+      # The time ban is scoped to internal packages; command wiring may use wall time.
+      - path: ^cmd/
+        linters:
+          - forbidigo
+      # ErrorKind deliberately uses default branches to remain forward compatible.
+      - path: internal/core/errors\.go
+        linters:
+          - exhaustive
