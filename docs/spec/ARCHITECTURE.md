@@ -98,10 +98,11 @@ YAML configuration file onto those structs is the job of `cmd/sentinel` and `int
 
 ## 4. Process model
 
-There is one binary, `sentinel`, with subcommands: `version`, `migrate up|status`, `run`, and `chain resume`. `run`
+There is one binary, `sentinel`, with subcommands: `version`, `migrate up|status`, `run`, `chain inspect` and
+`chain resume`. `run`
 starts the roles named by `--roles` (default: all): `indexer` (chain engines, reconcilers and the retention job),
-`alerts` (detectors and delivery), `api`. `chain resume` is the operator command for a chain that halted on a finality
-violation (7.7).
+`alerts` (detectors and delivery), `api`. `chain inspect` and `chain resume` are the operator commands for a chain that
+halted on a finality violation (7.7).
 
 Any number of processes may run at once. The API role is stateless. For the indexer role, a lease per chain decides
 which process ingests that chain (section 9); the others stand by and take over when the lease expires. The alert
@@ -328,7 +329,9 @@ The engine for a chain runs this loop while it holds the chain's lease.
 4. Choose a range: `from = next_block`, `to = min(head, from + span - 1)`. If `from > head`, record the position (7.3)
    and wait for the next poll.
 5. `logs, anchor = Logs(filter, from, to)`. On `KindRangeTooLarge` or `KindResponseTooLarge` shrink the span (7.6) and
-   try again. On `KindUnsupported` release the pin and start the loop again: the pool has set that provider aside (5.2).
+   try again. A read that returns more than `MaxLogsPerBatch` logs is treated the same way: it is discarded and the
+   range is read again with the smaller span, unless the range is a single block, which is written whole. On
+   `KindUnsupported` release the pin and start the loop again: the pool has set that provider aside (5.2).
 6. Fetch the headers of the distinct blocks that contain logs (`HeadersByNumbers`; the anchor already covers its own
    height). Every log's block hash must equal the hash of the header at its height. A mismatch means the upstream
    changed its mind between the two reads: `KindInconsistent`, abandon the cycle, observe again. Set each log's
@@ -400,7 +403,9 @@ finality policy is too optimistic for this chain, or the chain really did replac
 out the provider. It asks for a second opinion (`PinOther`) and observes again through that provider. The opinion of a
 provider that is behind settles nothing, because it may simply not have seen the replacement yet: the second provider
 counts only if its head is not older than the first provider's head by more than `MaxHeadLag`, measured on block
-timestamps. One that is behind is released and the next is asked (`PinOther` avoiding both).
+timestamps. One that is behind is released and the next is asked (`PinOther` avoiding both). A provider agrees with the
+record when the header it serves at the height of the recorded finalized block has the recorded hash; what its own
+`finalized` tag says plays no part, because a tag that is behind contradicts nothing (6.3).
 
 - A current second provider agrees with the recorded finalized block: the first one was wrong. `Distrust` it, keep
   the second provider's observation, and carry on. Nothing halts. Should it be the second provider that was wrong, the
@@ -436,15 +441,20 @@ Nothing in the engine queues without bound, and every stage waits for the one af
 - All of them share the provider pool, whose token buckets and concurrency limits make a slow or rate-limited provider
   slow the readers down instead of failing them.
 - All of them share the database pool, whose size bounds concurrent transactions.
-- The range span adapts. When the provider refuses the span as such (`KindRangeTooLarge`), the span returns to the
-  last span that succeeded, or to half when none has. When the range holds too much (`KindResponseTooLarge`, more than
-  `MaxLogsPerBatch` logs, or a statement timeout in the write transaction) it is halved. After each successful read it
-  grows by one eighth, and by at least one block, up to `MaxSpan`; for `SpanMemory` after a failure it does not grow
-  past the last span that succeeded before that failure. Against a limit the provider does not state, the stream
-  therefore settles just under the limit at the cost of one refused request, and tries a larger span once per
-  `SpanMemory`. The span belongs to the stream, not to a provider: after a failover it finds its level again within a
-  few reads. A single block that is refused as too large is the provider's problem when it is a range limit (5.2) and
-  counts against the range when it is a response limit (7.3).
+- The range span adapts, by these rules. `good` is the span of the stream's last successful read, on whichever
+  provider.
+  - A read fails with span `s` because the provider refuses the span as such (`KindRangeTooLarge`) or because the range
+    holds too much (`KindResponseTooLarge`, more than `MaxLogsPerBatch` logs, a statement timeout in the write
+    transaction). The ceiling becomes `good` if `good < s`, and `max(1, s/2)` otherwise, and it holds for `SpanMemory`
+    from this failure. The span becomes the ceiling in the first case and `max(1, s/2)` in the second.
+  - A read succeeds. The span grows by one eighth, and by at least one block, up to `MaxSpan` and, while a ceiling
+    holds, up to the ceiling.
+
+  Against a limit the provider does not state, a stream that has read successfully before therefore settles just under
+  the limit at the cost of one refused request, and tries a larger span once per `SpanMemory`; a stream that has not
+  yet succeeded halves until it does. Requiring `good < s` matters after a failover: a span that worked on the previous
+  provider and is refused by the new one is halved, not tried again. A single block that is refused as too large is
+  the provider's problem when it is a range limit (5.2) and counts against the range when it is a response limit (7.3).
 
 ### 7.7 Status, halting and resuming
 
@@ -468,7 +478,14 @@ A stream halts for one of two reasons, and they end differently.
   it is still final: what was derived at or below it stands, and the chain continues as one followed for the first
   time from the next block. The recorded safe and finalized blocks are cleared until the next observation, so the first
   `LogSink.Advanced` after a rewind carries no previous finalized block; the sink keeps what it already has
-  (`Advanced` is idempotent).
+  (`Advanced` is idempotent). The verified height is lowered to that block if it was above it, and reconciliation
+  carries on from there: what it had already verified is not read again.
+
+  Choosing the block is the operator's decision, and `sentinel chain inspect --chain <name>` supplies the evidence for
+  it. The command changes nothing: it walks the block hashes stored for the chain (`raw_logs`) downward from the
+  recorded finalized block, asks a provider for the header at each height, and prints the highest stored block the
+  provider still serves with the same hash, together with the first one it does not. The former is the natural
+  argument for `--rewind-to`.
 
 `chain resume` runs as one transaction that locks the cursor, refuses a stream that is not halted, makes its changes,
 resolves the incident and calls `LeaseManager.Revoke` on the chain's lease. The revocation is what makes the command
@@ -715,8 +732,8 @@ What the kit guarantees, because tests in every package lean on it:
   until `waiters` waits are pending, jumps to the earliest deadline or to the end of `d`, whichever comes first, and
   repeats, so such a loop runs as often as it would in real time. Timers follow `core.Timer` exactly.
 - **Chain.** A block's hash is a function of the script: chain id, seed, height, parent, timestamp and contents. A
-  transaction's hash is a function of its contents and not of its block, so specs mined again after a reorganisation
-  are the same transaction in a new block. The chain keeps `finalized <= safe <= head`. `Reorg` fails the test when it
+  labelled transaction's hash is a function of chain id, seed and label, not of its block, so the same label mined
+  again after a reorganisation is the same transaction in a new block; an unlabelled log is its own transaction. The chain keeps `finalized <= safe <= head`. `Reorg` fails the test when it
   would replace the finalized block; a test that means to violate finality says so with `ReorgFinalized`, which keeps
   the finalized height, so the block at that height changes.
 - **Upstream.** Every answer of one call comes from one view of the chain. A call that arrives with a context that has
