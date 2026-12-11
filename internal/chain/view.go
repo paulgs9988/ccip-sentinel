@@ -30,8 +30,9 @@ func (c Config) Validate() error {
 	if c.ChainName == "" {
 		return core.Errorf(core.KindInvalidRequest, "chain.view.config", "chain name is required")
 	}
-	if c.WalkBatchSize < 0 {
-		return core.Errorf(core.KindInvalidRequest, "chain.view.config", "walk batch size cannot be negative")
+	if c.WalkBatchSize < 0 || c.WalkBatchSize > 1024 {
+		return core.Errorf(core.KindInvalidRequest, "chain.view.config",
+			"walk batch size must be zero for the default or between 1 and 1024")
 	}
 	return nil
 }
@@ -101,6 +102,10 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 	if client == nil {
 		return core.Observation{}, core.Errorf(core.KindInvalidRequest, "chain.view.observe", "nil chain client")
 	}
+	if got := client.ChainID(); got != v.chain {
+		return core.Observation{}, core.Errorf(core.KindInvalidRequest, "chain.view.observe",
+			"client chain id %s does not match view chain id %s", got, v.chain)
+	}
 	observedAt := v.clock.Now()
 	position, positionKnown, err := v.window.Position(ctx, v.chain)
 	if err != nil {
@@ -115,6 +120,9 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 	if err != nil {
 		return core.Observation{}, err
 	}
+	if err := validateUpstreamHeader(head, nil); err != nil {
+		return core.Observation{}, err
+	}
 	reportedFinalized, err := v.readFinalized(ctx, client, head)
 	if err != nil {
 		return core.Observation{}, err
@@ -127,6 +135,9 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 				return core.Observation{}, safeErr
 			}
 		} else {
+			if err := validateUpstreamHeader(safe, nil); err != nil {
+				return core.Observation{}, err
+			}
 			safeHeader = &safe
 		}
 	}
@@ -168,6 +179,23 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 		observation.Tip = &storedTip
 	}
 
+	comparison := tip
+	comparisonKnown := tipKnown
+	behind := tipKnown && head.Number < tip.Number
+	if behind {
+		stored, readErr := v.window.Descending(ctx, v.chain, successor(head.Number), 1)
+		if readErr != nil {
+			return core.Observation{}, readErr
+		}
+		if err := validateStoredDescending(stored, successor(head.Number)); err != nil {
+			return core.Observation{}, err
+		}
+		comparisonKnown = len(stored) > 0
+		if comparisonKnown {
+			comparison = stored[0]
+		}
+	}
+
 	if recordedFinalized != nil {
 		if reportedFinalized.Number == recordedFinalized.Number && reportedFinalized.Hash != recordedFinalized.Hash {
 			reorg, buildErr := v.finalityViolation(ctx, observedAt, *recordedFinalized, tip, tipKnown, head)
@@ -177,16 +205,16 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 			observation.Reorg = &reorg
 			return observation, nil
 		}
-		if !tipKnown && reportedFinalized.Number > recordedFinalized.Number {
+		if !comparisonKnown && head.Number >= recordedFinalized.Number {
 			atRecorded, readErr := client.HeaderByNumber(ctx, recordedFinalized.Number)
 			if readErr != nil {
 				return core.Observation{}, readErr
 			}
-			if err := headerAtNumber(atRecorded, recordedFinalized.Number); err != nil {
+			if err := validateUpstreamHeader(atRecorded, &recordedFinalized.Number); err != nil {
 				return core.Observation{}, err
 			}
 			if atRecorded.Hash != recordedFinalized.Hash {
-				reorg, buildErr := v.finalityViolation(ctx, observedAt, *recordedFinalized, tip, false, head)
+				reorg, buildErr := v.finalityViolation(ctx, observedAt, *recordedFinalized, tip, tipKnown, head)
 				if buildErr != nil {
 					return core.Observation{}, buildErr
 				}
@@ -199,24 +227,14 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 	if !tipKnown {
 		return observation, nil
 	}
-
-	comparison := tip
-	behind := head.Number < tip.Number
-	if behind {
-		stored, readErr := v.window.Descending(ctx, v.chain, successor(head.Number), 1)
-		if readErr != nil {
-			return core.Observation{}, readErr
-		}
-		if len(stored) == 0 {
-			return observation, nil
-		}
-		comparison = stored[0]
+	if !comparisonKnown {
+		return observation, nil
 	}
 	upstreamComparison, err := client.HeaderByNumber(ctx, comparison.Number)
 	if err != nil {
 		return core.Observation{}, err
 	}
-	if err := headerAtNumber(upstreamComparison, comparison.Number); err != nil {
+	if err := validateUpstreamHeader(upstreamComparison, &comparison.Number); err != nil {
 		return core.Observation{}, err
 	}
 	if upstreamComparison.Hash == comparison.Hash {
@@ -260,6 +278,9 @@ func (v *View) readFinalized(
 		if err != nil {
 			return core.Header{}, err
 		}
+		if err := validateUpstreamHeader(tagged, nil); err != nil {
+			return core.Header{}, err
+		}
 	}
 	target, err := finalizedHeight(v.policy, head.Number, tagged.Number)
 	if err != nil {
@@ -272,7 +293,7 @@ func (v *View) readFinalized(
 	if err != nil {
 		return core.Header{}, err
 	}
-	if err := headerAtNumber(finalized, target); err != nil {
+	if err := validateUpstreamHeader(finalized, &target); err != nil {
 		return core.Header{}, err
 	}
 	return finalized, nil
@@ -362,9 +383,19 @@ func (v *View) walkToAncestor(
 	recordedFinalized *core.Header,
 	reportedFinalized core.Header,
 ) (core.Reorg, error) {
+	batchSizes := [...]int{1, 4, 16}
+	batchIndex := 0
 	for {
-		stored, err := v.window.Descending(ctx, v.chain, below, v.config.WalkBatchSize)
+		limit := v.config.WalkBatchSize
+		if batchIndex < len(batchSizes) {
+			limit = batchSizes[batchIndex]
+		}
+		batchIndex++
+		stored, err := v.window.Descending(ctx, v.chain, below, limit)
 		if err != nil {
+			return core.Reorg{}, err
+		}
+		if err := validateStoredDescending(stored, below); err != nil {
 			return core.Reorg{}, err
 		}
 		if len(stored) == 0 {
@@ -383,7 +414,7 @@ func (v *View) walkToAncestor(
 				"upstream returned %d headers for %d heights", len(upstream), len(stored))
 		}
 		for i := range stored {
-			if err := headerAtNumber(upstream[i], stored[i].Number); err != nil {
+			if err := validateUpstreamHeader(upstream[i], &stored[i].Number); err != nil {
 				return core.Reorg{}, err
 			}
 			if upstream[i].Hash == stored[i].Hash {
@@ -403,14 +434,12 @@ func (v *View) walkToAncestor(
 		if err != nil {
 			return core.Reorg{}, err
 		}
-		if err := headerAtNumber(atRecorded, recordedFinalized.Number); err != nil {
+		if err := validateUpstreamHeader(atRecorded, &recordedFinalized.Number); err != nil {
 			return core.Reorg{}, err
 		}
 		if atRecorded.Hash != recordedFinalized.Hash {
 			return beyondFinalityReorg(v.chain, detectedAt, *recordedFinalized, mismatched, tip.Ref(), head.Ref()), nil
 		}
-	} else if reportedFinalized.Hash != recordedFinalized.Hash {
-		return beyondFinalityReorg(v.chain, detectedAt, *recordedFinalized, mismatched, tip.Ref(), head.Ref()), nil
 	}
 	return ordinaryReorg(v.chain, detectedAt, recordedFinalized.Ref(), mismatched, tip.Ref(), head.Ref()), nil
 }
@@ -441,6 +470,9 @@ func (v *View) finalityViolation(
 }
 
 func (v *View) allStoredDescending(ctx context.Context, tip core.Header) ([]core.Header, error) {
+	if err := validateStoredHeader(tip); err != nil {
+		return nil, err
+	}
 	result := []core.Header{tip}
 	below := tip.Number
 	for {
@@ -448,11 +480,11 @@ func (v *View) allStoredDescending(ctx context.Context, tip core.Header) ([]core
 		if err != nil {
 			return nil, err
 		}
+		if err := validateStoredDescending(batch, below); err != nil {
+			return nil, err
+		}
 		if len(batch) == 0 {
 			return result, nil
-		}
-		if batch[0].Number >= below {
-			return nil, core.Errorf(core.KindInconsistent, "chain.view.window", "descending window is not below %d", below)
 		}
 		result = append(result, batch...)
 		below = batch[len(batch)-1].Number
@@ -460,19 +492,32 @@ func (v *View) allStoredDescending(ctx context.Context, tip core.Header) ([]core
 }
 
 func (v *View) storedThrough(ctx context.Context, tip core.Header, through uint64) ([]core.Header, error) {
-	all, err := v.allStoredDescending(ctx, tip)
-	if err != nil {
+	if err := validateStoredHeader(tip); err != nil {
 		return nil, err
 	}
-	for i, header := range all {
-		if header.Number == through {
-			return all[:i+1], nil
-		}
-		if header.Number < through {
-			break
-		}
+	result := []core.Header{tip}
+	if tip.Number == through {
+		return result, nil
 	}
-	return nil, core.Errorf(core.KindInconsistent, "chain.view.window", "comparison block %d disappeared from window", through)
+	below := tip.Number
+	for {
+		stored, err := v.window.Descending(ctx, v.chain, below, 1)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateStoredDescending(stored, below); err != nil {
+			return nil, err
+		}
+		if len(stored) == 0 || stored[0].Number < through {
+			return nil, core.Errorf(core.KindInconsistent, "chain.view.window",
+				"comparison block %d disappeared from window", through)
+		}
+		result = append(result, stored[0])
+		if stored[0].Number == through {
+			return result, nil
+		}
+		below = stored[0].Number
+	}
 }
 
 func ordinaryReorg(
@@ -501,22 +546,18 @@ func beyondFinalityReorg(
 	oldTip core.BlockRef,
 	newHead core.BlockRef,
 ) core.Reorg {
-	all := make([]core.Header, 0, len(storedDescending)+1)
-	all = append(all, storedDescending...)
-	foundRecorded := false
-	for _, header := range all {
-		if header.Ref() == recorded.Ref() {
-			foundRecorded = true
-			break
+	stored := ascendingRefs(storedDescending)
+	orphaned := make([]core.BlockRef, 1, len(stored)+1)
+	orphaned[0] = recorded.Ref()
+	for _, ref := range stored {
+		if ref != recorded.Ref() {
+			orphaned = append(orphaned, ref)
 		}
-	}
-	if !foundRecorded {
-		all = append(all, recorded)
 	}
 	return core.Reorg{
 		ChainID:        chain,
 		DetectedAt:     detectedAt,
-		Orphaned:       ascendingRefs(all),
+		Orphaned:       orphaned,
 		OldTip:         oldTip,
 		NewHead:        newHead,
 		BeyondFinality: true,
@@ -540,10 +581,37 @@ func ascendingRefs(descending []core.Header) []core.BlockRef {
 	return slices.Compact(refs)
 }
 
-func headerAtNumber(header core.Header, number uint64) error {
-	if header.Number != number {
+func validateUpstreamHeader(header core.Header, expected *uint64) error {
+	if header.Hash == (core.Hash{}) {
 		return core.Errorf(core.KindInconsistent, "chain.view.observe",
-			"requested block %d but upstream returned block %d", number, header.Number)
+			"upstream returned a zero block hash at height %d", header.Number)
+	}
+	if expected != nil && header.Number != *expected {
+		return core.Errorf(core.KindInconsistent, "chain.view.observe",
+			"requested block %d but upstream returned block %d", *expected, header.Number)
+	}
+	return nil
+}
+
+func validateStoredDescending(headers []core.Header, below uint64) error {
+	previous := below
+	for _, header := range headers {
+		if err := validateStoredHeader(header); err != nil {
+			return err
+		}
+		if header.Number >= previous {
+			return core.Errorf(core.KindInconsistent, "chain.view.window",
+				"stored window did not descend strictly below %d", previous)
+		}
+		previous = header.Number
+	}
+	return nil
+}
+
+func validateStoredHeader(header core.Header) error {
+	if header.Hash == (core.Hash{}) {
+		return core.Errorf(core.KindInconsistent, "chain.view.window",
+			"stored window contains a zero block hash at height %d", header.Number)
 	}
 	return nil
 }
@@ -579,7 +647,7 @@ func newViewMetrics(reg prometheus.Registerer) (viewMetrics, error) {
 	}
 	reorgs, err := registerCounterVec(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "sentinel_chain_reorgs_total",
-		Help: "Chain reorganisations detected.",
+		Help: "Chain reorganisation detections by observations.",
 	}, []string{"chain"}))
 	if err != nil {
 		return viewMetrics{}, err
@@ -594,7 +662,7 @@ func newViewMetrics(reg prometheus.Registerer) (viewMetrics, error) {
 	}
 	finalityViolations, err := registerCounterVec(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "sentinel_chain_finality_violations_total",
-		Help: "Reorganisations that contradict a recorded finalized block.",
+		Help: "Finality-violation detections by observations.",
 	}, []string{"chain"}))
 	if err != nil {
 		return viewMetrics{}, err
@@ -636,6 +704,9 @@ func registerHistogramVec(reg prometheus.Registerer, collector *prometheus.Histo
 }
 
 func (v *View) recordObservation(observation core.Observation, err error) {
+	if err != nil && core.KindOf(err) == core.KindCanceled {
+		return
+	}
 	outcome := "ok"
 	switch {
 	case err != nil:
@@ -647,9 +718,10 @@ func (v *View) recordObservation(observation core.Observation, err error) {
 	case observation.Reorg != nil:
 		outcome = "reorg"
 		v.metrics.reorgs.WithLabelValues(v.config.ChainName).Inc()
-		v.metrics.reorgDepth.WithLabelValues(v.config.ChainName).Observe(float64(observation.Reorg.Depth()))
 		if observation.Reorg.BeyondFinality {
 			v.metrics.finalityViolations.WithLabelValues(v.config.ChainName).Inc()
+		} else {
+			v.metrics.reorgDepth.WithLabelValues(v.config.ChainName).Observe(float64(observation.Reorg.Depth()))
 		}
 	case observation.Tip != nil && observation.Head.Number < observation.Tip.Number:
 		outcome = "stale"

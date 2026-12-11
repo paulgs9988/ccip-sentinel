@@ -28,13 +28,17 @@ var (
 	_ core.BlockWindowWriter = (*Store)(nil)
 )
 
-// NewStore constructs a block-window store. The registerer is accepted with
-// the other storage constructors for uniform wiring; this store owns no
-// metrics because observations, rather than SQL operations, are operationally
-// meaningful for the block window.
-func NewStore(pool *pgxpool.Pool, _ prometheus.Registerer) (*Store, error) {
+// NewStore constructs a block-window store and registers its committed-state
+// collector.
+func NewStore(pool *pgxpool.Pool, reg prometheus.Registerer) (*Store, error) {
 	if pool == nil {
 		return nil, core.Errorf(core.KindInvalidRequest, "chain.store.new", "nil database pool")
+	}
+	if reg == nil {
+		return nil, core.Errorf(core.KindInvalidRequest, "chain.store.new", "nil metrics registerer")
+	}
+	if err := registerStateCollector(reg, newStateCollector(pool)); err != nil {
+		return nil, err
 	}
 	return &Store{pool: pool}, nil
 }
@@ -71,7 +75,7 @@ LIMIT $3`, chain, below, limit)
 	}
 	defer rows.Close()
 
-	headers := make([]core.Header, 0, limit)
+	var headers []core.Header
 	for rows.Next() {
 		header, scanErr := scanHeader(rows)
 		if scanErr != nil {
@@ -134,9 +138,6 @@ func (s *Store) Append(
 		previous = header
 	}
 
-	if err := lockChain(ctx, tx, chain); err != nil {
-		return err
-	}
 	tip, found, err := tipInTx(ctx, tx, chain)
 	if err != nil {
 		return err
@@ -234,10 +235,6 @@ func (s *Store) SetPosition(ctx context.Context, tx pgx.Tx, update core.Position
 	if tx == nil {
 		return core.Errorf(core.KindInvalidRequest, "chain.store.set_position", "nil transaction")
 	}
-	if err := lockChain(ctx, tx, update.ChainID); err != nil {
-		return err
-	}
-
 	var oldNumber pgtype.Int8
 	var oldHash []byte
 	err := tx.QueryRow(ctx, `SELECT finalized_number, finalized_hash
@@ -293,7 +290,12 @@ END,
 finalized_number = EXCLUDED.finalized_number,
 finalized_hash = EXCLUDED.finalized_hash,
 finalized_time = EXCLUDED.finalized_time,
-finalized_observed_at = EXCLUDED.finalized_observed_at,
+finalized_observed_at = CASE
+    WHEN chain_state.finalized_number = EXCLUDED.finalized_number
+        AND chain_state.finalized_hash = EXCLUDED.finalized_hash
+        THEN chain_state.finalized_observed_at
+    ELSE EXCLUDED.finalized_observed_at
+END,
 updated_at = EXCLUDED.updated_at`,
 		update.ChainID,
 		update.Head.Number, update.Head.Hash.Bytes(), update.Head.Time, update.ObservedAt,
@@ -316,9 +318,6 @@ func (s *Store) SetStatus(
 		return core.Errorf(core.KindInvalidRequest, "chain.store.set_status", "nil transaction")
 	}
 	if err := validateStatus(status); err != nil {
-		return err
-	}
-	if err := lockChain(ctx, tx, chain); err != nil {
 		return err
 	}
 	var storedReason any
@@ -345,10 +344,24 @@ func (s *Store) SetVerified(
 	if tx == nil {
 		return core.Errorf(core.KindInvalidRequest, "chain.store.set_verified", "nil transaction")
 	}
-	_, err := tx.Exec(ctx, `UPDATE chain_state
-SET verified_number = $2, updated_at = $3
-WHERE chain_id = $1 AND (verified_number IS NULL OR verified_number < $2)`, chain, through, at)
-	return classifyStoreError(err)
+	tag, err := tx.Exec(ctx, `UPDATE chain_state SET
+verified_number = CASE
+    WHEN verified_number IS NULL OR verified_number < $2 THEN $2
+    ELSE verified_number
+END,
+updated_at = CASE
+    WHEN verified_number IS NULL OR verified_number < $2 THEN $3
+    ELSE updated_at
+END
+WHERE chain_id = $1`, chain, through, at)
+	if err != nil {
+		return classifyStoreError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return core.Errorf(core.KindInvalidRequest, "chain.store.set_verified",
+			"chain %s has no recorded position", chain)
+	}
+	return nil
 }
 
 // Rewind clears finality markers and lowers reconciliation progress.
@@ -393,15 +406,6 @@ LIMIT 1`, chain))
 	return header, true, nil
 }
 
-func lockChain(ctx context.Context, tx pgx.Tx, chain core.ChainID) error {
-	var exists core.ChainID
-	err := tx.QueryRow(ctx, `SELECT chain_id FROM chains WHERE chain_id = $1 FOR UPDATE`, chain).Scan(&exists)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return core.Errorf(core.KindInvalidRequest, "chain.store", "chain %s is not registered", chain)
-	}
-	return classifyStoreError(err)
-}
-
 type rowScanner interface {
 	Scan(dest ...any) error
 }
@@ -415,12 +419,13 @@ func scanHeader(row rowScanner) (core.Header, error) {
 	var err error
 	header.Hash, err = core.HashFromBytes(hashBytes)
 	if err != nil {
-		return core.Header{}, fmt.Errorf("decode block hash: %w", err)
+		return core.Header{}, corruptStore("chain.store.scan_header", fmt.Errorf("decode block hash: %w", err))
 	}
 	header.ParentHash, err = core.HashFromBytes(parentBytes)
 	if err != nil {
-		return core.Header{}, fmt.Errorf("decode parent hash: %w", err)
+		return core.Header{}, corruptStore("chain.store.scan_header", fmt.Errorf("decode parent hash: %w", err))
 	}
+	header.Time = header.Time.UTC()
 	return header, nil
 }
 
@@ -444,17 +449,17 @@ func scanPosition(row rowScanner) (core.ChainPosition, error) {
 	if headNumber.Valid {
 		ref, err := blockRefFromDB(headNumber, headHash)
 		if err != nil {
-			return core.ChainPosition{}, err
+			return core.ChainPosition{}, corruptStore("chain.store.scan_position", err)
 		}
 		position.HeadKnown = true
 		position.Head = ref
-		position.HeadTime = headTime.Time
-		position.HeadObservedAt = headObservedAt.Time
+		position.HeadTime = headTime.Time.UTC()
+		position.HeadObservedAt = headObservedAt.Time.UTC()
 	}
 	if safeNumber.Valid {
 		ref, err := blockRefFromDB(safeNumber, safeHash)
 		if err != nil {
-			return core.ChainPosition{}, err
+			return core.ChainPosition{}, corruptStore("chain.store.scan_position", err)
 		}
 		position.SafeKnown = true
 		position.Safe = ref
@@ -462,17 +467,18 @@ func scanPosition(row rowScanner) (core.ChainPosition, error) {
 	if finalizedNumber.Valid {
 		ref, err := blockRefFromDB(finalizedNumber, finalizedHash)
 		if err != nil {
-			return core.ChainPosition{}, err
+			return core.ChainPosition{}, corruptStore("chain.store.scan_position", err)
 		}
 		position.FinalizedKnown = true
 		position.Finalized = ref
-		position.FinalizedTime = finalizedTime.Time
-		position.FinalizedObservedAt = finalizedObservedAt.Time
+		position.FinalizedTime = finalizedTime.Time.UTC()
+		position.FinalizedObservedAt = finalizedObservedAt.Time.UTC()
 	}
 	if verifiedNumber.Valid {
 		position.VerifiedKnown = true
 		position.Verified = uint64(verifiedNumber.Int64) // #nosec G115 -- the schema requires a non-negative BIGINT.
 	}
+	position.UpdatedAt = position.UpdatedAt.UTC()
 	return position, nil
 }
 

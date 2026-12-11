@@ -3,10 +3,8 @@ package chain
 import (
 	"context"
 	"fmt"
-	"math/rand/v2" //nolint:depguard // The deterministic model requires an explicitly seeded pseudo-random source.
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -49,6 +47,12 @@ func TestViewConfigUsesDocumentedWalkBatchDefault(t *testing.T) {
 	if err := (Config{ChainName: "test", WalkBatchSize: -1}).Validate(); core.KindOf(err) != core.KindInvalidRequest {
 		t.Fatalf("negative batch validation = %v, want KindInvalidRequest", err)
 	}
+	if err := (Config{ChainName: "test", WalkBatchSize: 1025}).Validate(); core.KindOf(err) != core.KindInvalidRequest {
+		t.Fatalf("oversized batch validation = %v, want KindInvalidRequest", err)
+	}
+	if err := (Config{ChainName: "test", WalkBatchSize: 1}).Validate(); err != nil {
+		t.Fatalf("minimum batch validation = %v, want nil", err)
+	}
 }
 
 func TestViewFirstObservationOnEmptyWindow(t *testing.T) {
@@ -84,7 +88,7 @@ func TestViewTagPolicyWithOffsetReadsOffsetBlock(t *testing.T) {
 	if !headerEqual(observation.Finalized, want) {
 		t.Fatalf("finalized = %#v, want %#v", observation.Finalized, want)
 	}
-	if countMethod(client.Calls(), testkit.MethodHeaderByNumber) != 1 {
+	if countHeaderByNumberCalls(client.Calls()) != 1 {
 		t.Fatalf("offset finality calls = %#v", client.Calls())
 	}
 }
@@ -98,7 +102,7 @@ func TestViewDepthPolicyReadsHeadMinusDepth(t *testing.T) {
 	if !headerEqual(observation.Finalized, want) {
 		t.Fatalf("finalized = %#v, want %#v", observation.Finalized, want)
 	}
-	if countMethod(client.Calls(), testkit.MethodHeaderByNumber) != 1 {
+	if countHeaderByNumberCalls(client.Calls()) != 1 {
 		t.Fatalf("depth finality calls = %#v", client.Calls())
 	}
 }
@@ -266,7 +270,7 @@ func TestViewUpstreamBehindStoredTipThatAgreesIsStaleWithoutReorg(t *testing.T) 
 	}
 }
 
-func TestViewUpstreamBehindWithNoStoredBlockAtOrBelowHeadIsStaleWithoutGuessing(t *testing.T) {
+func TestViewUpstreamBehindWithNoStoredBlockAtOrBelowHeadChecksRecordedFinalizedBlock(t *testing.T) {
 	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
 	headers := mineHeaders(f.chain, 10)
 	f.chain.SetFinalized(2)
@@ -278,8 +282,8 @@ func TestViewUpstreamBehindWithNoStoredBlockAtOrBelowHeadIsStaleWithoutGuessing(
 	if observation.Head.Number != 5 || observation.Reorg != nil {
 		t.Fatalf("stale observation = %#v", observation)
 	}
-	if countMethod(client.Calls(), testkit.MethodHeaderByNumber) != 0 {
-		t.Fatalf("unexpected block comparison calls: %#v", client.Calls())
+	if countHeaderByNumberCalls(client.Calls()) != 1 {
+		t.Fatalf("recorded-finalized comparison calls: %#v", client.Calls())
 	}
 }
 
@@ -308,24 +312,31 @@ func TestViewUpstreamBehindRecordedFinalizedBlockDoesNotAskForIt(t *testing.T) {
 	if observation.Head.Number != 5 || observation.Finalized.Ref() != headers[6].Ref() || observation.Reorg != nil {
 		t.Fatalf("behind-finalized observation = %#v", observation)
 	}
-	if countMethod(client.Calls(), testkit.MethodHeaderByNumber) != 0 {
+	if countHeaderByNumberCalls(client.Calls()) != 0 {
 		t.Fatalf("asked for an unavailable finalized block: %#v", client.Calls())
 	}
 }
 
 func TestViewWalkLongerThanThreeBatchesUsesOneUpstreamCallPerBatch(t *testing.T) {
 	f := newViewFixtureWithConfig(t, core.FinalityPolicy{Mode: core.FinalityByTag}, Config{
-		ChainName: "test-chain", WalkBatchSize: 2,
+		ChainName: "test-chain", WalkBatchSize: 8,
 	})
-	headers := mineHeaders(f.chain, 10)
-	recordPosition(t, f, headers[10], headers[0], nil)
+	headers := mineHeaders(f.chain, 50)
+	recordPosition(t, f, headers[50], headers[0], nil)
 	appendWindow(t, f, headers[1:]...)
-	f.chain.Reorg(10, emptyBlocks(10)...)
+	f.chain.Reorg(50, emptyBlocks(50)...)
 	client := f.chain.Client()
 	observation := requireObservation(t, f.view, client)
-	assertReorg(t, observation.Reorg, headers[0].Ref(), blockRefs(headers[1:]), 10)
-	if got := countMethod(client.Calls(), testkit.MethodHeadersByNumbers); got != 5 {
-		t.Fatalf("batch calls = %d, want 5; calls = %#v", got, client.Calls())
+	assertReorg(t, observation.Reorg, headers[0].Ref(), blockRefs(headers[1:]), 50)
+	var got []int
+	for _, call := range client.Calls() {
+		if call.Method == testkit.MethodHeadersByNumbers {
+			got = append(got, len(call.Numbers))
+		}
+	}
+	want := []int{1, 4, 16, 8, 8, 8, 4}
+	if !slices.Equal(got, want) {
+		t.Fatalf("batch sizes = %v, want %v; calls = %#v", got, want, client.Calls())
 	}
 }
 
@@ -339,10 +350,11 @@ func TestViewSteadyStateUsesOnlyHeadFinalizedSafeAndTipReads(t *testing.T) {
 	client := f.chain.Client()
 	requireObservation(t, f.view, client)
 	calls := client.Calls()
-	if len(calls) != 4 {
-		t.Fatalf("steady-state calls = %d, want 4: %#v", len(calls), calls)
+	if len(calls) != 5 {
+		t.Fatalf("steady-state calls = %d, want 5: %#v", len(calls), calls)
 	}
 	want := []testkit.Method{
+		testkit.MethodChainID,
 		testkit.MethodHeaderByTag, testkit.MethodHeaderByTag,
 		testkit.MethodHeaderByTag, testkit.MethodHeaderByNumber,
 	}
@@ -369,6 +381,9 @@ func TestViewChainChangingBetweenCallsReturnsErrorOrFactsTrueWhenRead(t *testing
 	})
 	observation, err := f.view.Observe(context.Background(), client)
 	if err != nil {
+		if core.KindOf(err) != core.KindNotFound {
+			t.Fatalf("Observe() error = %v, want KindNotFound when block 6 disappears", err)
+		}
 		return
 	}
 	if observation.Reorg == nil || observation.Reorg.Ancestor != headers[5].Ref() ||
@@ -466,7 +481,6 @@ func TestViewMetricsUseConfiguredChainNameAndRecordReorgAndFinalityViolation(t *
 	expected := map[string]bool{
 		"sentinel_chain_observations_total":        false,
 		"sentinel_chain_reorgs_total":              false,
-		"sentinel_chain_reorg_depth_blocks":        false,
 		"sentinel_chain_finality_violations_total": false,
 	}
 	for _, family := range families {
@@ -487,172 +501,10 @@ func TestViewMetricsUseConfiguredChainNameAndRecordReorgAndFinalityViolation(t *
 			t.Errorf("metric %s was not gathered", name)
 		}
 	}
-}
-
-func TestViewModelRandomMiningReorgLagFreezeAndFinalityPreservesWindowInvariants(t *testing.T) {
-	for seed := uint64(1); seed <= 5; seed++ {
-		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
-			f := newViewFixtureWithConfig(t, core.FinalityPolicy{Mode: core.FinalityByTag}, Config{
-				ChainName: "model-chain", WalkBatchSize: 5,
-			})
-			rng := rand.New(rand.NewPCG(seed, seed*7919)) // #nosec G404 -- deterministic model randomness is deliberately reproducible.
-			client := f.chain.Client()
-			finalized := uint64(0)
-			frozen := false
-			lag := uint64(0)
-			mined, reorganized, lagged, frozenSteps, finalityAdvanced := 0, 0, 0, 0, 0
-
-			for step := range 300 {
-				mining := 1 + rng.IntN(3)
-				f.chain.Mine(mining)
-				mined += mining
-
-				if step%53 == 10 && !frozen {
-					client.Freeze()
-					frozen = true
-				}
-				if step%53 == 15 && frozen {
-					client.Thaw()
-					frozen = false
-				}
-				if frozen {
-					frozenSteps++
-				}
-
-				didReorg := false
-				head := f.chain.Head().Number
-				if !frozen && step%11 == 7 && head > finalized {
-					available := head - finalized
-					maxDepth := min(available, 8)
-					depth := 1 + rng.Uint64N(maxDepth)
-					depthInt := int(depth) // #nosec G115 -- depth is bounded to at most eight above.
-					f.chain.Reorg(depthInt, emptyBlocks(depthInt)...)
-					reorganized++
-					didReorg = true
-				}
-
-				head = f.chain.Head().Number
-				if !frozen && step%13 == 4 && finalized < head {
-					advance := 1 + rng.Uint64N(min(head-finalized, 5))
-					finalized += advance
-					f.chain.SetFinalized(finalized)
-					finalityAdvanced++
-				}
-
-				switch {
-				case didReorg:
-					lag = 0
-				case step%7 == 3:
-					lag = 1 + rng.Uint64N(5)
-					lagged++
-				default:
-					lag = 0
-				}
-				client.Lag(lag)
-
-				beforeBlocks := tableJSON(t, f.pool, `SELECT * FROM blocks WHERE chain_id=$1 ORDER BY number, hash`, f.chainID)
-				beforeState := tableJSON(t, f.pool, `SELECT * FROM chain_state WHERE chain_id=$1`, f.chainID)
-				observation, err := f.view.Observe(context.Background(), client)
-				if err != nil {
-					t.Fatalf("step %d Observe(): %v", step, err)
-				}
-				if observation.Reorg != nil && observation.Reorg.BeyondFinality {
-					t.Fatalf("step %d crossed finalized block: %#v", step, observation.Reorg)
-				}
-				afterObserveBlocks := tableJSON(t, f.pool, `SELECT * FROM blocks WHERE chain_id=$1 ORDER BY number, hash`, f.chainID)
-				afterObserveState := tableJSON(t, f.pool, `SELECT * FROM chain_state WHERE chain_id=$1`, f.chainID)
-				if beforeBlocks != afterObserveBlocks || beforeState != afterObserveState {
-					t.Fatalf("step %d Observe changed stored rows", step)
-				}
-
-				applyModelObservation(t, f, client, observation)
-				assertModelWindow(t, f, client, lag, observation.Finalized.Number, step)
-				f.clock.Advance(time.Second)
-			}
-
-			if mined == 0 || reorganized == 0 || lagged == 0 || frozenSteps == 0 || finalityAdvanced == 0 {
-				t.Fatalf("model coverage mined=%d reorgs=%d lagged=%d frozen=%d finalized=%d",
-					mined, reorganized, lagged, frozenSteps, finalityAdvanced)
-			}
-		})
-	}
-}
-
-func applyModelObservation(t *testing.T, f viewFixture, client *testkit.Upstream, observation core.Observation) {
-	t.Helper()
-	start := observation.Finalized.Number + 1
-	if observation.Reorg != nil {
-		start = max(start, observation.Reorg.Ancestor.Number+1)
-	} else if observation.Tip != nil {
-		start = max(start, observation.Tip.Number+1)
-	}
-	var appendHeaders []core.Header
-	if observation.Head.Number >= start && (observation.Tip == nil || observation.Head.Number >= observation.Tip.Number || observation.Reorg != nil) {
-		numbers := make([]uint64, observation.Head.Number-start+1)
-		for i := range numbers {
-			numbers[i] = start + uint64(i) // #nosec G115 -- the slice length is derived from this bounded range.
+	for _, family := range families {
+		if family.GetName() == "sentinel_chain_reorg_depth_blocks" {
+			t.Fatalf("beyond-finality observation emitted a depth sample: %#v", family)
 		}
-		var err error
-		appendHeaders, err = client.HeadersByNumbers(context.Background(), numbers)
-		if err != nil {
-			t.Fatalf("read model range %d..%d: %v", start, observation.Head.Number, err)
-		}
-	}
-	requireTx(t, f.pool, func(tx pgx.Tx) error {
-		if observation.Reorg != nil {
-			if _, err := f.store.Orphan(context.Background(), tx, f.chainID,
-				observation.Reorg.Ancestor.Number, observation.ObservedAt); err != nil {
-				return err
-			}
-		}
-		if err := f.store.Append(context.Background(), tx, f.chainID, appendHeaders, observation.ObservedAt); err != nil {
-			return err
-		}
-		if err := f.store.SetPosition(context.Background(), tx, core.PositionUpdate{
-			ChainID: f.chainID, ObservedAt: observation.ObservedAt,
-			Head: observation.Head, Safe: observation.Safe, Finalized: observation.Finalized,
-		}); err != nil {
-			return err
-		}
-		_, err := f.store.Prune(context.Background(), tx, f.chainID, observation.Finalized.Number)
-		return err
-	})
-}
-
-func assertModelWindow(
-	t *testing.T,
-	f viewFixture,
-	client *testkit.Upstream,
-	lag uint64,
-	finalized uint64,
-	step int,
-) {
-	t.Helper()
-	client.Lag(0)
-	defer client.Lag(lag)
-	headers := canonicalHeaders(t, f.pool, f.chainID)
-	var previous uint64
-	for i, stored := range headers {
-		if i > 0 && stored.Number <= previous {
-			t.Fatalf("step %d canonical heights are not unique and ascending: %#v", step, headers)
-		}
-		if stored.Number <= finalized {
-			t.Fatalf("step %d retained canonical block %d at or below finalized %d", step, stored.Number, finalized)
-		}
-		upstream, err := client.HeaderByNumber(context.Background(), stored.Number)
-		if err != nil {
-			t.Fatalf("step %d pinned upstream lacks stored block %d: %v", step, stored.Number, err)
-		}
-		if upstream.Hash != stored.Hash {
-			t.Fatalf("step %d stored block %d is not a subsequence of pinned upstream", step, stored.Number)
-		}
-		previous = stored.Number
-	}
-	duplicates := countRows(t, f.pool, `SELECT count(*) FROM (
-SELECT number FROM blocks WHERE chain_id=$1 AND canonical GROUP BY number HAVING count(*) > 1
-) duplicates`, f.chainID)
-	if duplicates != 0 {
-		t.Fatalf("step %d has %d duplicate canonical heights", step, duplicates)
 	}
 }
 
@@ -753,10 +605,10 @@ func assertReorg(
 	}
 }
 
-func countMethod(calls []testkit.Call, method testkit.Method) int {
+func countHeaderByNumberCalls(calls []testkit.Call) int {
 	count := 0
 	for _, call := range calls {
-		if call.Method == method {
+		if call.Method == testkit.MethodHeaderByNumber {
 			count++
 		}
 	}

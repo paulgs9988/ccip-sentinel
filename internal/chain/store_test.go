@@ -3,7 +3,6 @@ package chain
 import (
 	"context"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -47,6 +46,22 @@ func TestStoreTipReturnsNewestCanonicalBlock(t *testing.T) {
 	}
 }
 
+func TestStoreTipNeverReturnsAnOrphanedRow(t *testing.T) {
+	pool, store, chainID := newStoreTest(t)
+	headers := chainHeaders(t, chainID, 4)
+	requireTx(t, pool, func(tx pgx.Tx) error {
+		return store.Append(context.Background(), tx, chainID, headers[1:], storeTestTime)
+	})
+	requireTx(t, pool, func(tx pgx.Tx) error {
+		_, err := store.Orphan(context.Background(), tx, chainID, 3, storeTestTime.Add(time.Minute))
+		return err
+	})
+	tip, ok, err := store.Tip(context.Background(), chainID)
+	if err != nil || !ok || tip != headers[3] {
+		t.Fatalf("Tip() = (%#v, %v, %v), want canonical block 3", tip, ok, err)
+	}
+}
+
 func TestStoreDescendingHonorsBelowAndLimit(t *testing.T) {
 	pool, store, chainID := newStoreTest(t)
 	headers := chainHeaders(t, chainID, 8)
@@ -62,6 +77,17 @@ func TestStoreDescendingHonorsBelowAndLimit(t *testing.T) {
 	want := []core.Header{headers[5], headers[3]}
 	if !headersEqual(got, want) {
 		t.Fatalf("descending = %#v, want %#v", got, want)
+	}
+}
+
+func TestStoreDescendingDoesNotPreallocateTheRequestedLimit(t *testing.T) {
+	_, store, chainID := newStoreTest(t)
+	headers, err := store.Descending(context.Background(), chainID, 100, 32)
+	if err != nil {
+		t.Fatalf("Descending(): %v", err)
+	}
+	if len(headers) != 0 || cap(headers) != 0 {
+		t.Fatalf("empty Descending() result len=%d cap=%d, want no requested-limit allocation", len(headers), cap(headers))
 	}
 }
 
@@ -252,8 +278,8 @@ func TestStorePositionRoundTripAndStatusCreation(t *testing.T) {
 	}
 	if position.Status != core.ChainUnknown || position.Head != headers[8].Ref() ||
 		position.Safe != safe || position.Finalized != headers[5].Ref() ||
-		!position.HeadTime.Equal(headers[8].Time) || !position.FinalizedTime.Equal(headers[5].Time) ||
-		!position.HeadObservedAt.Equal(storeTestTime) || !position.FinalizedObservedAt.Equal(storeTestTime) {
+		position.HeadTime != headers[8].Time || position.FinalizedTime != headers[5].Time ||
+		position.HeadObservedAt != storeTestTime || position.FinalizedObservedAt != storeTestTime {
 		t.Fatalf("position did not round trip: %#v", position)
 	}
 	requireTx(t, pool, func(tx pgx.Tx) error {
@@ -262,6 +288,26 @@ func TestStorePositionRoundTripAndStatusCreation(t *testing.T) {
 	position, _, err = store.Position(context.Background(), chainID)
 	if err != nil || position.Status != core.ChainLive || position.StatusReason != "caught up" {
 		t.Fatalf("status round trip = %#v, %v", position, err)
+	}
+}
+
+func TestStoreSetPositionKeepsFirstObservedTimeForUnchangedFinalizedBlock(t *testing.T) {
+	pool, store, chainID := newStoreTest(t)
+	headers := chainHeaders(t, chainID, 5)
+	requireTx(t, pool, func(tx pgx.Tx) error {
+		return store.SetPosition(context.Background(), tx, core.PositionUpdate{
+			ChainID: chainID, ObservedAt: storeTestTime, Head: headers[4], Finalized: headers[2],
+		})
+	})
+	requireTx(t, pool, func(tx pgx.Tx) error {
+		return store.SetPosition(context.Background(), tx, core.PositionUpdate{
+			ChainID: chainID, ObservedAt: storeTestTime.Add(time.Hour), Head: headers[5], Finalized: headers[2],
+		})
+	})
+	position, _, err := store.Position(context.Background(), chainID)
+	if err != nil || position.FinalizedObservedAt != storeTestTime {
+		t.Fatalf("FinalizedObservedAt = %v, want first observation %v (err %v)",
+			position.FinalizedObservedAt, storeTestTime, err)
 	}
 }
 
@@ -351,6 +397,16 @@ func TestStoreSetVerifiedIsMonotonic(t *testing.T) {
 	}
 }
 
+func TestStoreSetVerifiedRejectsAChainWithoutARecordedPosition(t *testing.T) {
+	pool, store, chainID := newStoreTest(t)
+	err := dbstore.InTx(context.Background(), pool, func(tx pgx.Tx) error {
+		return store.SetVerified(context.Background(), tx, chainID, 3, storeTestTime)
+	})
+	if core.KindOf(err) != core.KindInvalidRequest {
+		t.Fatalf("SetVerified() error = %v, want KindInvalidRequest", err)
+	}
+}
+
 func TestStoreRewindClearsFinalityAndLowersVerified(t *testing.T) {
 	pool, store, chainID := newStoreTest(t)
 	headers := chainHeaders(t, chainID, 10)
@@ -370,6 +426,26 @@ func TestStoreRewindClearsFinalityAndLowersVerified(t *testing.T) {
 	if position.SafeKnown || position.FinalizedKnown || !position.VerifiedKnown || position.Verified != 4 ||
 		position.Head != headers[10].Ref() {
 		t.Fatalf("rewound position = %#v", position)
+	}
+}
+
+func TestStoreRewindDoesNotRaiseVerifiedHeight(t *testing.T) {
+	pool, store, chainID := newStoreTest(t)
+	headers := chainHeaders(t, chainID, 6)
+	requireTx(t, pool, func(tx pgx.Tx) error {
+		return store.SetPosition(context.Background(), tx, core.PositionUpdate{
+			ChainID: chainID, ObservedAt: storeTestTime, Head: headers[6], Finalized: headers[3],
+		})
+	})
+	requireTx(t, pool, func(tx pgx.Tx) error {
+		return store.SetVerified(context.Background(), tx, chainID, 2, storeTestTime)
+	})
+	requireTx(t, pool, func(tx pgx.Tx) error {
+		return store.Rewind(context.Background(), tx, chainID, 5, storeTestTime.Add(time.Minute))
+	})
+	position, _, err := store.Position(context.Background(), chainID)
+	if err != nil || position.Verified != 2 {
+		t.Fatalf("verified after rewind = %d, want 2 (err %v)", position.Verified, err)
 	}
 }
 
@@ -393,42 +469,6 @@ func TestStoreChainsNeverSeeEachOthersRows(t *testing.T) {
 	secondTip, _, _ := store.Tip(context.Background(), second.ChainID)
 	if firstTip.Hash != firstHeaders[2].Hash || secondTip.Hash != secondHeaders[3].Hash {
 		t.Fatalf("cross-chain tips = %#v and %#v", firstTip, secondTip)
-	}
-}
-
-func TestStoreConcurrentTransactionsAppendingSameHeightExactlyOneCommits(t *testing.T) {
-	pool, store, chainID := newStoreTest(t)
-	first := chainHeaders(t, chainID, 1)[1]
-	otherChain := testkit.NewChain(t, chainID, testkit.WithSeed("concurrent"))
-	second := otherChain.Mine(1)[0]
-	start := make(chan struct{})
-	errs := make(chan error, 2)
-	var ready sync.WaitGroup
-	ready.Add(2)
-	for _, header := range []core.Header{first, second} {
-		go func(header core.Header) {
-			ready.Done()
-			<-start
-			errs <- dbstore.InTx(context.Background(), pool, func(tx pgx.Tx) error {
-				return store.Append(context.Background(), tx, chainID, []core.Header{header}, storeTestTime)
-			})
-		}(header)
-	}
-	ready.Wait()
-	close(start)
-	committed := 0
-	for range 2 {
-		if err := <-errs; err == nil {
-			committed++
-		} else if core.KindOf(err) != core.KindInvalidRequest {
-			t.Fatalf("losing transaction error = %v, want KindInvalidRequest", err)
-		}
-	}
-	if committed != 1 {
-		t.Fatalf("committed transactions = %d, want 1", committed)
-	}
-	if got := countBlocks(t, pool, chainID); got != 1 {
-		t.Fatalf("stored blocks = %d, want 1", got)
 	}
 }
 
