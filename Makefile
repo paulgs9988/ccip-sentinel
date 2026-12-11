@@ -31,7 +31,14 @@ SENTINEL_TEST_DATABASE_URL ?= postgres://sentinel:sentinel@127.0.0.1:55432/senti
 export SENTINEL_TEST_DATABASE_URL
 export SENTINEL_TEST_REQUIRE_DB := 1
 
+# The full-stack suites carry a build tag each, so that `make test` does not
+# run them; vet and lint see them all the same.
+SUITE_TAGS := integration,e2e
+SUITE_TIMEOUT ?= 30m
+FORGE ?= forge
+
 .PHONY: help build fmt fmt-check vet lint test verify web-install web-verify verify-all security migrate test-db-up test-db-down docker-build up down clean
+.PHONY: integration e2e contracts-build contracts-test bench bench-report generate generate-check live-check
 
 help: ## List available targets.
 	@awk 'BEGIN {FS = ":.*## "; printf "Usage: make <target>\n\nTargets:\n"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -47,10 +54,10 @@ fmt-check: ## Verify formatting without changing files.
 	@unformatted="$$($(GOFMT) -l $(GO_FILES))"; test -z "$$unformatted" || { printf 'not formatted:\n%s\n' "$$unformatted"; exit 1; }
 
 vet: ## Run the Go static analyzer.
-	$(GO) vet ./...
+	$(GO) vet -tags $(SUITE_TAGS) ./...
 
 lint: $(GOLANGCI_LINT) ## Run the pinned golangci-lint v2 suite.
-	GOLANGCI_LINT_CACHE=$(CURDIR)/.cache/golangci-lint $(GOLANGCI_LINT) run ./...
+	GOLANGCI_LINT_CACHE=$(CURDIR)/.cache/golangci-lint $(GOLANGCI_LINT) run --build-tags $(SUITE_TAGS) ./...
 
 test: ## Run all tests once with race detection and shuffled order.
 	$(GO) test -race -count=1 -shuffle=on ./...
@@ -64,6 +71,33 @@ web-verify: web-install ## Run the dashboard gate: generated API types, lint, ty
 	cd web && $(NPM) run verify
 
 verify-all: verify web-verify ## Run both gates.
+
+integration: build ## Run the reliability suite: the real binary against the scripted chain and PostgreSQL, serially.
+	SENTINEL_BIN=$(CURDIR)/bin/sentinel $(GO) test -count=1 -p 1 -tags integration -timeout $(SUITE_TIMEOUT) ./test/integration/...
+
+contracts-build: ## Compile the local harness contracts with Foundry.
+	cd contracts && $(FORGE) build
+
+contracts-test: ## Run the Foundry tests of the local harness contracts.
+	cd contracts && $(FORGE) test
+
+e2e: build contracts-build ## Run the end-to-end scenarios against two local development chains, serially.
+	SENTINEL_BIN=$(CURDIR)/bin/sentinel $(GO) test -count=1 -p 1 -tags e2e -timeout $(SUITE_TIMEOUT) ./test/e2e/...
+
+bench: build ## Run the benchmark on an idle machine; writes raw results to bench/results/.
+	$(GO) run ./bench/cmd/bench -binary $(CURDIR)/bin/sentinel -out bench/results
+
+bench-report: ## Render docs/benchmarks.md from the raw results and nothing else.
+	$(GO) run ./bench/cmd/report -in bench/results -out docs/benchmarks.md
+
+generate: web-install ## Regenerate the code derived from api/openapi.yaml.
+	cd web && $(NPM) run generate:api
+
+generate-check: web-install ## Fail when the code derived from api/openapi.yaml is stale.
+	cd web && $(NPM) run generate:check
+
+live-check: build ## Opt-in, uses the network: discovery and a short read against public endpoints.
+	bin/sentinel live-check --config config/live.example.yaml
 
 security: $(GOVULNCHECK) $(GITLEAKS) ## Check Go vulnerabilities and secrets in the tree and history.
 	$(GOVULNCHECK) ./...
