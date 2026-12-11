@@ -122,6 +122,7 @@ func statedRangeLimit(message string) uint64 {
 func classifyFailure(chain core.ChainID, provider string, now time.Time, f failure) *core.Error {
 	m := strings.ToLower(strings.TrimSpace(f.message))
 	kind := core.KindUnknown
+	singleBlockRange := false
 	switch {
 	case f.callerErr != nil:
 		kind = core.KindCanceled
@@ -138,6 +139,7 @@ func classifyFailure(chain core.ChainID, provider string, now time.Time, f failu
 	}
 	if kind == core.KindRangeTooLarge && f.shape.rangeLen == 1 {
 		kind = core.KindUnsupported
+		singleBlockRange = true
 	}
 	ce := &core.Error{Kind: kind, Op: f.method, ChainID: chain, Provider: provider}
 	if kind == core.KindRateLimited {
@@ -163,10 +165,22 @@ func classifyFailure(chain core.ChainID, provider string, now time.Time, f failu
 			core.KindNotFound, core.KindUnsupported, core.KindInconsistent, core.KindInvalidRequest, core.KindFatal:
 			ce.Err = errors.New("provider request failed")
 		}
+	case singleBlockRange:
+		ce.Err = fmt.Errorf("provider rejected single-block range: %w", errSingleBlockRange)
+	case kind == core.KindUnsupported && isAccessRefusal(f, m):
+		ce.Err = fmt.Errorf("provider access refused: %w", errAccessRefusal)
 	case f.status != 0 || f.rpcCode != 0 || f.message != "":
 		ce.Err = providerRejection(f.status, f.rpcCode)
 	}
 	return ce
+}
+
+func isAccessRefusal(f failure, message string) bool {
+	return (f.status >= 300 && f.status < 400) || f.status == http.StatusUnauthorized ||
+		f.status == http.StatusForbidden || f.status == http.StatusNotFound ||
+		f.status == http.StatusMethodNotAllowed || f.status == http.StatusGone ||
+		containsAny(message, "api key", "personal token", "access token", "paid plan", "free plan",
+			"archive requests", "historical state", "missing trie node", "state is not available", "pruned")
 }
 
 func providerRejection(status, code int) error {

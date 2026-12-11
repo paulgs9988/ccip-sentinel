@@ -24,6 +24,8 @@ var (
 	errNullResult       = errors.New("null result")
 	errBatchUnsupported = errors.New("batch requests are unsupported")
 	errEIP1898Rejected  = errors.New("provider rejected block-hash call form")
+	errSingleBlockRange = errors.New("provider reported a range limit for one block")
+	errAccessRefusal    = errors.New("provider refused access to the requested method or history")
 )
 
 type rpcCall struct {
