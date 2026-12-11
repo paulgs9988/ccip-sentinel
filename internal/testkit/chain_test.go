@@ -153,6 +153,23 @@ func TestUpstreamViewsAndTags(t *testing.T) {
 	assertCoreError(t, err, core.KindUnsupported, MethodHeaderByTag, 44)
 }
 
+func TestUpstreamHeaderByHashUsesCurrentView(t *testing.T) {
+	chain := NewChain(t, 1)
+	header := chain.Mine(1)[0]
+	upstream := chain.Client()
+
+	got, ok := upstream.HeaderByHash(header.Hash)
+	if !ok || got != header {
+		t.Fatalf("HeaderByHash() = (%+v, %v), want (%+v, true)", got, ok, header)
+	}
+	if _, ok := upstream.HeaderByHash(core.Hash{1}); ok {
+		t.Fatal("HeaderByHash() found an unknown hash")
+	}
+	if calls := upstream.Calls(); len(calls) != 0 {
+		t.Fatalf("HeaderByHash recorded %d calls, want none", len(calls))
+	}
+}
+
 func TestUpstreamLogsLimitsAndErrors(t *testing.T) {
 	chain := NewChain(t, 55)
 	address := sampleAddress(1)

@@ -184,6 +184,19 @@ func (u *Upstream) Calls() []Call {
 	return result
 }
 
+// HeaderByHash looks up a canonical block in this upstream's current view.
+// It does not count as a ChainClient call; wire adapters use it only to
+// resolve an EIP-1898 block hash before invoking Call.
+func (u *Upstream) HeaderByHash(hash core.Hash) (core.Header, bool) {
+	view := u.view()
+	for i := len(view.blocks) - 1; i >= 0; i-- {
+		if view.blocks[i].header.Hash == hash {
+			return view.blocks[i].header, true
+		}
+	}
+	return core.Header{}, false
+}
+
 // ChainID returns the scripted chain id.
 func (u *Upstream) ChainID() core.ChainID {
 	call := Call{Method: MethodChainID}
