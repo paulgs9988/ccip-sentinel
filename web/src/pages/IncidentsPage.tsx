@@ -1,6 +1,6 @@
 import { Link } from "react-router";
 import { useIncidents } from "../api/queries";
-import { INCIDENT_KINDS, SEVERITIES, type Incident, type IncidentKind, type Severity } from "../api/types";
+import { INCIDENT_KINDS, INCIDENT_STATUSES, SEVERITIES, type Incident, type IncidentKind, type IncidentStatus, type Severity } from "../api/types";
 import { useChainIndex, useCursorPages, useSearchState } from "../app/hooks";
 import { PageHeader } from "../app/Page";
 import { FilterBar, SelectField } from "../ui/Field";
@@ -34,7 +34,7 @@ export function IncidentsPage() {
   const { list, nameOf } = useChainIndex();
   const pages = useCursorPages(search.params.toString());
   const incidents = useIncidents({
-    status: (status || undefined) as "open" | "resolved" | undefined,
+    status: (status || undefined) as IncidentStatus | undefined,
     severity: (severity || undefined) as Severity | undefined,
     kind: (kind || undefined) as IncidentKind | undefined,
     chainSelector: chainSelector || undefined,
@@ -61,10 +61,7 @@ export function IncidentsPage() {
           label="Status"
           value={status}
           onChange={(v) => search.set("status", v)}
-          options={[
-            { value: "open", label: "Open" },
-            { value: "resolved", label: "Resolved" },
-          ]}
+          options={INCIDENT_STATUSES.map((v) => ({ value: v, label: humanize(v) }))}
           allLabel="Any status"
         />
         <SelectField

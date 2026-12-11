@@ -2,19 +2,24 @@ import type { UseQueryResult } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link } from "react-router";
 import { useReconciliations, useReorgs } from "../api/queries";
-import type { BlockRef, ReconciliationRun, Reorg, SuccessBody } from "../api/types";
+import { RECONCILIATION_OUTCOMES, type BlockRef, type ReconciliationOutcome, type ReconciliationRun, type Reorg, type SuccessBody } from "../api/types";
 import { useChainIndex, useCursorPages, useSearchState } from "../app/hooks";
 import { PageHeader } from "../app/Page";
-import type { DataSourceValue } from "../ui/Badge";
 import { EntityIdentity } from "../ui/Entity";
 import { FilterBar, SelectField } from "../ui/Field";
 import { formatInt } from "../ui/format";
 import { CopyableHash } from "../ui/Hash";
 import { RelativeTime } from "../ui/RelativeTime";
-import { StatusPill } from "../ui/StatusPill";
+import { OUTCOME_TONE, StatusPill } from "../ui/StatusPill";
 import { DataTable, EmptyRows, EntityTable, type Column, type CursorPagination } from "../ui/Table";
 import { Tabs } from "../ui/Tabs";
 import { Tooltip } from "../ui/Tooltip";
+
+const OUTCOME_LABEL: Record<ReconciliationOutcome, string> = {
+  match: "Match",
+  repaired: "Difference confirmed and repaired",
+  inconclusive: "Inconclusive, will re-read",
+};
 
 function Block({ block, label }: { block: BlockRef | undefined; label: string }) {
   if (!block) return <span className="muted">None survived</span>;
@@ -111,12 +116,10 @@ export function ReorgsTable({
 function ReconciliationsTable({
   query,
   nameOf,
-  sourceOf,
   pagination,
 }: {
   query: UseQueryResult<SuccessBody<"listReconciliations">>;
   nameOf: (selector: string) => string;
-  sourceOf: (selector: string) => DataSourceValue;
   pagination: CursorPagination;
 }) {
   const columns: Column<ReconciliationRun>[] = [
@@ -126,7 +129,7 @@ function ReconciliationsTable({
       header: "Chain",
       sortValue: (r) => nameOf(r.chainSelector),
       cell: (r) => (
-        <EntityIdentity kind="chain" dataSource={sourceOf(r.chainSelector)}>
+        <EntityIdentity kind="chain" dataSource={r.dataSource}>
           <Link to={`/chains/${r.chainSelector}`}>{nameOf(r.chainSelector)}</Link>
         </EntityIdentity>
       ),
@@ -148,16 +151,9 @@ function ReconciliationsTable({
     { id: "extra", header: "Extra", align: "end", sortValue: (r) => r.extra, cell: (r) => <span className="num">{formatInt(r.extra)}</span> },
     {
       id: "result",
-      header: "Result",
-      sortValue: (r) => r.missing + r.extra,
-      cell: (r) =>
-        r.missing + r.extra === 0 ? (
-          <StatusPill value="match" tone="ok" label="Match" />
-        ) : r.repaired ? (
-          <StatusPill value="repaired" tone="warn" label="Mismatch, repaired" />
-        ) : (
-          <StatusPill value="mismatch" tone="crit" label="Mismatch" />
-        ),
+      header: "Outcome",
+      sortValue: (r) => RECONCILIATION_OUTCOMES.indexOf(r.outcome),
+      cell: (r) => <StatusPill value={r.outcome} tone={OUTCOME_TONE[r.outcome]} label={OUTCOME_LABEL[r.outcome]} />,
     },
   ];
   return (
@@ -180,7 +176,7 @@ export function ReorgsPage() {
   const search = useSearchState();
   const chainSelector = search.get("chainSelector");
   const [tab, setTab] = useState("reorgs");
-  const { list, nameOf, sourceOf } = useChainIndex();
+  const { list, nameOf } = useChainIndex();
   const reorgPages = useCursorPages(`reorgs:${chainSelector}`);
   const reconPages = useCursorPages(`recon:${chainSelector}`);
   const reorgs = useReorgs({ chainSelector: chainSelector || undefined, cursor: reorgPages.cursor });
@@ -229,7 +225,6 @@ export function ReorgsPage() {
               <ReconciliationsTable
                 query={recons}
                 nameOf={nameOf}
-                sourceOf={sourceOf}
                 pagination={{
                   page: reconPages.page,
                   hasPrevious: reconPages.hasPrevious,

@@ -31,8 +31,10 @@ export function Sparkline({
   const step = (width - pad * 2) / (values.length - 1);
   const points = values.map((v, i) => [pad + i * step, height - pad - ((v - min) / span) * (height - pad * 2)] as const);
   const d = points.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
-  const last = points[points.length - 1]!;
-  const summary = `${label}: ${values.length} samples, latest ${format(values[values.length - 1]!)}, range ${format(min)} to ${format(max)}`;
+  const last = points.at(-1);
+  const latest = values.at(-1);
+  if (!last || latest === undefined) return null;
+  const summary = `${label}: ${values.length} samples, latest ${format(latest)}, range ${format(min)} to ${format(max)}`;
   return (
     <svg className="sparkline" width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={summary}>
       <title>{summary}</title>

@@ -105,10 +105,10 @@ export function ChainDetailPage() {
         </Panel>
       </div>
       <Panel title="RPC providers" flush>
-        <ProvidersTable query={providers} sourceOf={() => c.dataSource} nameOf={() => c.displayName} hideChain />
+        <ProvidersTable query={providers} nameOf={() => c.displayName} hideChain />
       </Panel>
       <Panel title="Sync streams" flush>
-        <SyncTable query={sync} sourceOf={() => c.dataSource} nameOf={() => c.displayName} />
+        <SyncTable query={sync} nameOf={() => c.displayName} />
       </Panel>
       <Panel title="Recent reorgs" flush actions={<Link to={`/reorgs?chainSelector=${c.selector}`}>All reorgs on this chain</Link>}>
         <ReorgsTable query={reorgs} nameOf={() => c.displayName} />

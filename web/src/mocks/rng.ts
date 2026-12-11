@@ -31,3 +31,10 @@ export function createRng(seed: number): Rng {
     },
   };
 }
+
+/** Element at `index`, throwing instead of returning undefined when out of range. */
+export function itemAt<T>(items: readonly T[], index: number): T {
+  const value = items[index];
+  if (value === undefined) throw new RangeError(`index ${index} out of range for ${items.length} items`);
+  return value;
+}

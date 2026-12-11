@@ -2,6 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
+import { DATA_MODES, type SuccessBody } from "../api/types";
 import { server, testFixtures } from "../mocks/server";
 import { renderApp } from "../test/render";
 
@@ -37,6 +38,30 @@ describe("Overview", () => {
       "href",
       "/messages",
     );
+  });
+});
+
+describe("Overview aggregate data mode", () => {
+  it.each(DATA_MODES)("labels the 24-hour figures with the %s mode from the stats response", async (mode) => {
+    const stats: SuccessBody<"getStatsOverview"> = {
+      windowSeconds: 86_400,
+      dataMode: mode,
+      messagesTotal: 12,
+      byState: [{ state: "executed", count: 12 }],
+      pending: 0,
+      failed: 0,
+      stalled: 0,
+      openIncidents: 0,
+      chainsLive: 1,
+      chainsTotal: 1,
+    };
+    server.use(http.get("*/api/v1/stats/overview", () => HttpResponse.json(stats)));
+    // The banner (from /meta) reports mixed; the figures must carry their own mode.
+    const { container } = renderApp("/");
+    const block = await screen.findByRole("region", { name: "Last 24 hours" }, T);
+    expect(block).toHaveAttribute("data-mode", mode);
+    expect(block.querySelector("[data-mode-tag]")).toHaveAttribute("data-mode-tag", mode);
+    await waitFor(() => expect(container.querySelector(".mode-banner")).toHaveAttribute("data-mode", "mixed"), T);
   });
 });
 
@@ -107,6 +132,34 @@ describe("Reorgs", () => {
     expect(within(table).getByText("None survived")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("tab", { name: "Reconciliation runs" }));
     expect(await screen.findByRole("table", { name: "Reconciliation runs" })).toBeInTheDocument();
+  });
+
+  it("renders each reconciliation outcome with its own label and tone", async () => {
+    const run = testFixtures().reconciliations[0]!;
+    const body: SuccessBody<"listReconciliations"> = {
+      items: [
+        { ...run, id: "r-match", outcome: "match" },
+        { ...run, id: "r-repaired", outcome: "repaired", missing: 2 },
+        { ...run, id: "r-inconclusive", outcome: "inconclusive", missing: 1 },
+      ],
+      nextCursor: null,
+    };
+    server.use(http.get("*/api/v1/reconciliations", () => HttpResponse.json(body)));
+    renderApp("/reorgs");
+    await userEvent.click(await screen.findByRole("tab", { name: "Reconciliation runs" }));
+    const table = await screen.findByRole("table", { name: "Reconciliation runs" });
+    const pill = async (status: string) => {
+      await waitFor(() => expect(table.querySelector(`[data-status="${status}"]`)).not.toBeNull(), T);
+      return table.querySelector<HTMLElement>(`[data-status="${status}"]`)!;
+    };
+    const match = await pill("match");
+    const repaired = await pill("repaired");
+    const inconclusive = await pill("inconclusive");
+    expect(match).toHaveTextContent("Match");
+    expect(repaired).toHaveTextContent("Difference confirmed and repaired");
+    expect(inconclusive).toHaveTextContent("Inconclusive, will re-read");
+    const tones = [match, repaired, inconclusive].map((el) => [...el.classList].find((c) => c.startsWith("pill--")));
+    expect(new Set(tones).size).toBe(3);
   });
 });
 

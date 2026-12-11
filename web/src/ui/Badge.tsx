@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { DataSource, Provenance } from "../api/types";
+import type { DataMode, DataSource, Provenance } from "../api/types";
 import { Tooltip } from "./Tooltip";
 
 export type DataSourceValue = DataSource | "unknown";
@@ -15,9 +15,11 @@ const SOURCE_TEXT: Record<DataSourceValue, { label: string; explain: string }> =
 
 /** Where an entity's data comes from. Rendered beside the identity of every chain-derived entity. */
 export function DataSourceBadge({ source }: { source: DataSourceValue }) {
-  const t = SOURCE_TEXT[source];
+  // A value this build does not know is shown as unknown, never as live.
+  const key: DataSourceValue = Object.hasOwn(SOURCE_TEXT, source) ? source : "unknown";
+  const t = SOURCE_TEXT[key];
   return (
-    <span className={`ds ds--${source}`} data-source-badge={source} title={t.explain}>
+    <span className={`ds ds--${key}`} data-source-badge={key} title={t.explain}>
       <span className="ds__mark" aria-hidden="true" />
       {t.label}
     </span>
@@ -70,4 +72,24 @@ export type Tone = "ok" | "warn" | "crit" | "neutral" | "info";
 /** Small neutral label for counts, flags and categories. */
 export function Tag({ children, tone = "neutral" }: { children: ReactNode; tone?: Tone }) {
   return <span className={`tag tag--${tone}`}>{children}</span>;
+}
+
+const MODE_TEXT: Record<DataMode | "unknown", string> = {
+  live: "From live data",
+  simulated: "From simulated data",
+  mixed: "From mixed live and simulated data",
+  empty: "No data yet",
+  unknown: "Data source unknown",
+};
+
+/** States which kind of data an aggregate (a total, a chart) was computed from. */
+export function DataModeTag({ mode }: { mode: DataMode }) {
+  const key: DataMode | "unknown" = Object.hasOwn(MODE_TEXT, mode) ? mode : "unknown";
+  const css = key === "live" ? "live" : key === "simulated" || key === "mixed" ? "simulated" : "unknown";
+  return (
+    <span className={`ds ds--${css}`} data-mode-tag={key}>
+      <span className="ds__mark" aria-hidden="true" />
+      {MODE_TEXT[key]}
+    </span>
+  );
 }

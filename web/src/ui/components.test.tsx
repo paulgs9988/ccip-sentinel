@@ -2,7 +2,8 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it } from "vitest";
-import { DataSourceBadge, MockApiMarker, ProvenanceBadge } from "./Badge";
+import type { DataMode, DataSource } from "../api/types";
+import { DataModeTag, DataSourceBadge, MockApiMarker, ProvenanceBadge } from "./Badge";
 import { binsFromCumulative, Histogram, Sparkline } from "./charts";
 import { ClockProvider, fixedClock } from "./clock";
 import { formatDuration, formatRelative, truncateMiddle } from "./format";
@@ -62,6 +63,24 @@ describe("badges", () => {
     expect(screen.getByText("Live")).toHaveAttribute("data-source-badge", "live");
     expect(screen.getByText("Simulated")).toHaveAttribute("data-source-badge", "simulated");
     expect(screen.getByText("Source unknown")).toHaveAttribute("data-source-badge", "unknown");
+  });
+
+  it("shows an unrecognised data source as unknown, never as live", () => {
+    render(<DataSourceBadge source={"onchain" as DataSource} />);
+    const badge = screen.getByText("Source unknown");
+    expect(badge).toHaveAttribute("data-source-badge", "unknown");
+    expect(document.querySelector('[data-source-badge="live"]')).toBeNull();
+  });
+
+  it("labels aggregates with their data mode and treats unrecognised modes as unknown", () => {
+    render(
+      <>
+        <DataModeTag mode="simulated" />
+        <DataModeTag mode={"realtime" as DataMode} />
+      </>,
+    );
+    expect(screen.getByText("From simulated data")).toHaveAttribute("data-mode-tag", "simulated");
+    expect(screen.getByText("Data source unknown")).toHaveAttribute("data-mode-tag", "unknown");
   });
 
   it("explains provenance on focus", async () => {

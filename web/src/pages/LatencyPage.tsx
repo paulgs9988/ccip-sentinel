@@ -73,6 +73,7 @@ export function LatencyPage() {
     );
   else {
     const s = stats.data;
+    const lastBucket = [...s.histogram].sort((a, b) => a.leSeconds - b.leSeconds).at(-1);
     body = (
       <div className="latency">
         <dl className="percentiles" aria-label="Percentiles">
@@ -92,9 +93,9 @@ export function LatencyPage() {
           label={`${STAGE_TEXT[s.stage]}: messages per latency range`}
           formatBound={(n) => formatDuration(n)}
         />
-        {s.histogram.length && s.histogram[s.histogram.length - 1]!.count < s.count ? (
+        {lastBucket && lastBucket.count < s.count ? (
           <p className="muted small">
-            {formatInt(s.count - s.histogram[s.histogram.length - 1]!.count)} samples are slower than the last range and are not drawn.
+            {formatInt(s.count - lastBucket.count)} samples are slower than the last range and are not drawn.
           </p>
         ) : null}
       </div>

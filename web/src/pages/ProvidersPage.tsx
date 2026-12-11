@@ -4,7 +4,6 @@ import { useProviders } from "../api/queries";
 import type { Provider, SuccessBody } from "../api/types";
 import { useChainIndex, useSearchState } from "../app/hooks";
 import { PageHeader } from "../app/Page";
-import type { DataSourceValue } from "../ui/Badge";
 import { FilterBar, SelectField } from "../ui/Field";
 import { formatInt, formatPercent, humanize } from "../ui/format";
 import { RelativeTime } from "../ui/RelativeTime";
@@ -13,12 +12,10 @@ import { EmptyRows, EntityTable, type Column } from "../ui/Table";
 
 export function ProvidersTable({
   query,
-  sourceOf,
   nameOf,
   hideChain = false,
 }: {
   query: UseQueryResult<SuccessBody<"listProviders">>;
-  sourceOf: (selector: string) => DataSourceValue;
   nameOf: (selector: string) => string;
   hideChain?: boolean;
 }) {
@@ -114,7 +111,7 @@ export function ProvidersTable({
       entity={{
         kind: "provider",
         header: "Provider",
-        dataSource: (p) => sourceOf(p.chainSelector),
+        dataSource: (p) => p.dataSource,
         sortValue: (p) => p.name,
         identity: (p) => (
           <span className="stack-tight">
@@ -142,7 +139,7 @@ export function ProvidersTable({
 export function ProvidersPage() {
   const search = useSearchState();
   const chainSelector = search.get("chainSelector");
-  const { list, sourceOf, nameOf } = useChainIndex();
+  const { list, nameOf } = useChainIndex();
   const providers = useProviders({ chainSelector: chainSelector || undefined });
   return (
     <>
@@ -159,7 +156,7 @@ export function ProvidersPage() {
           allLabel="All chains"
         />
       </FilterBar>
-      <ProvidersTable query={providers} sourceOf={sourceOf} nameOf={nameOf} />
+      <ProvidersTable query={providers} nameOf={nameOf} />
     </>
   );
 }

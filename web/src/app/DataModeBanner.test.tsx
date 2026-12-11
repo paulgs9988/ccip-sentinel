@@ -36,6 +36,13 @@ describe("DataModeBanner", () => {
     expect(banner).toHaveAttribute("data-mode", mode);
   });
 
+  it("treats an unrecognised data mode as unknown, never as live", async () => {
+    server.use(http.get("*/api/v1/meta", () => HttpResponse.json({ ...meta("live"), dataMode: "realtime" })));
+    renderWithProviders(<DataModeBanner />);
+    expect(await screen.findByText(/Data source unknown/)).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Data source" })).toHaveAttribute("data-mode", "unknown");
+  });
+
   it("warns that the source is unknown when metadata fails, quoting the request id", async () => {
     server.use(
       problemHandler("/api/v1/meta", {

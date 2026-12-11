@@ -69,7 +69,7 @@ export function ChainsPage() {
     { id: "finality", header: "Finality policy", cell: (c) => <FinalityPolicyText finality={c.finality} /> },
     {
       id: "lag",
-      header: "Ingest lag",
+      header: "Ingest lag (trend since this page opened)",
       align: "end",
       sortValue: (c) => c.ingest.lagSeconds,
       cell: (c) => (
@@ -78,7 +78,7 @@ export function ChainsPage() {
             <span className="num">{formatInt(c.ingest.lagBlocks)} blocks</span>
             <span className="muted small">{formatDecimal(c.ingest.lagSeconds)}s</span>
           </span>
-          <Sparkline values={lag[c.selector] ?? []} label={`Ingest lag of ${c.displayName} in blocks, this session`} format={(n) => `${formatInt(n)} blocks`} />
+          <Sparkline values={lag[c.selector] ?? []} label={`Ingest lag of ${c.displayName} in blocks since this page opened`} format={(n) => `${formatInt(n)} blocks`} />
         </span>
       ),
     },
@@ -98,7 +98,7 @@ export function ChainsPage() {
     <>
       <PageHeader
         title="Chains"
-        description="Indexing status per chain: chain head, finalized block, the finality policy in force and where it comes from, and how far ingestion trails the head."
+        description="Indexing status per chain: chain head, finalized block, the finality policy in force and where it comes from, and how far ingestion trails the head. The lag trend covers only the time this page has been open."
       />
       <EntityTable
         label="Chains"

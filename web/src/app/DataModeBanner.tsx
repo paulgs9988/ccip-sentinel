@@ -38,7 +38,14 @@ export function DataModeBanner() {
     );
   }
   const mode = meta.data.dataMode;
-  const copy = COPY[mode];
+  const copy = Object.hasOwn(COPY, mode) ? COPY[mode] : undefined;
+  if (!copy) {
+    return (
+      <div className="mode-banner mode-banner--unknown" data-mode="unknown" role="region" aria-label="Data source">
+        <strong>Data source unknown.</strong> <span>The service reported a data mode this dashboard does not recognise.</span>
+      </div>
+    );
+  }
   return (
     <div className={`mode-banner mode-banner--${mode}`} data-mode={mode} role="region" aria-label="Data source">
       <span className="mode-banner__mark" aria-hidden="true" />

@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { useMessages } from "../api/queries";
-import { MESSAGE_FLAGS, MESSAGE_STATES, type MessageFlag, type MessageState, type MessageSummary } from "../api/types";
+import { MESSAGE_FLAGS, MESSAGE_SORTS, MESSAGE_STATES, type MessageFlag, type MessageSort, type MessageState, type MessageSummary } from "../api/types";
 import { useChainIndex, useCursorPages, useSearchState } from "../app/hooks";
 import { PageHeader } from "../app/Page";
 import { ProvenanceBadge, Tag } from "../ui/Badge";
@@ -13,7 +13,11 @@ import { RelativeTime } from "../ui/RelativeTime";
 import { StatusPill } from "../ui/StatusPill";
 import { EmptyRows, EntityTable, type Column, type SortState } from "../ui/Table";
 
-type Sort = "sentAt_desc" | "sentAt_asc" | "updatedAt_desc";
+const SORT_LABEL: Record<MessageSort, string> = {
+  sentAt_desc: "Newest sent first",
+  sentAt_asc: "Oldest sent first",
+  updatedAt_desc: "Recently updated first",
+};
 
 function SearchBox({ value, onSubmit }: { value: string; onSubmit: (v: string) => void }) {
   const [draft, setDraft] = useState(value);
@@ -56,7 +60,7 @@ export function MessagesPage() {
   const states = search.getAll("state") as MessageState[];
   const flags = search.getAll("flag") as MessageFlag[];
   const q = search.get("q");
-  const sort = (search.get("sort") || "sentAt_desc") as Sort;
+  const sort = (search.get("sort") || "sentAt_desc") as MessageSort;
   const { list } = useChainIndex();
   const pages = useCursorPages(search.params.toString());
   const messages = useMessages({
@@ -144,11 +148,7 @@ export function MessagesPage() {
           label="Order"
           value={sort}
           onChange={(v) => search.set("sort", v === "sentAt_desc" ? "" : v)}
-          options={[
-            { value: "sentAt_desc", label: "Newest sent first" },
-            { value: "sentAt_asc", label: "Oldest sent first" },
-            { value: "updatedAt_desc", label: "Recently updated first" },
-          ]}
+          options={MESSAGE_SORTS.map((v) => ({ value: v, label: SORT_LABEL[v] }))}
           allLabel={null}
         />
         <CheckboxGroup legend="State" options={MESSAGE_STATES.map((s) => ({ value: s, label: humanize(s) }))} values={states} onChange={(v) => search.set("state", v)} />

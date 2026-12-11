@@ -4,7 +4,6 @@ import { useSyncStreams } from "../api/queries";
 import type { SuccessBody, SyncStream } from "../api/types";
 import { useChainIndex, useSearchState } from "../app/hooks";
 import { PageHeader } from "../app/Page";
-import type { DataSourceValue } from "../ui/Badge";
 import { ProgressBar } from "../ui/charts";
 import { FilterBar, SelectField } from "../ui/Field";
 import { formatDuration, formatInt } from "../ui/format";
@@ -14,11 +13,9 @@ import { EmptyRows, EntityTable, type Column } from "../ui/Table";
 
 export function SyncTable({
   query,
-  sourceOf,
   nameOf,
 }: {
   query: UseQueryResult<SuccessBody<"listSyncStreams">>;
-  sourceOf: (selector: string) => DataSourceValue;
   nameOf: (selector: string) => string;
 }) {
   const columns: Column<SyncStream>[] = [
@@ -60,7 +57,7 @@ export function SyncTable({
       entity={{
         kind: "chain",
         header: "Chain",
-        dataSource: (s) => sourceOf(s.chainSelector),
+        dataSource: (s) => s.dataSource,
         sortValue: (s) => nameOf(s.chainSelector),
         identity: (s) => <Link to={`/chains/${s.chainSelector}`}>{nameOf(s.chainSelector)}</Link>,
       }}
@@ -80,7 +77,7 @@ export function SyncTable({
 export function SyncPage() {
   const search = useSearchState();
   const chainSelector = search.get("chainSelector");
-  const { list, sourceOf, nameOf } = useChainIndex();
+  const { list, nameOf } = useChainIndex();
   const sync = useSyncStreams({ chainSelector: chainSelector || undefined });
   return (
     <>
@@ -94,7 +91,7 @@ export function SyncPage() {
           allLabel="All chains"
         />
       </FilterBar>
-      <SyncTable query={sync} sourceOf={sourceOf} nameOf={nameOf} />
+      <SyncTable query={sync} nameOf={nameOf} />
     </>
   );
 }

@@ -1,31 +1,10 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 import { config } from "../config";
+import { specOperations } from "../test/openapi";
 import { operationSpecs } from "./handlers";
 import { testFixtures } from "./server";
 
-interface SpecOperation {
-  operationId: string;
-  method: string;
-  path: string;
-}
-
-function operationsFromSpec(): SpecOperation[] {
-  // Tests run from web/; the API description lives beside it.
-  const file = resolve(process.cwd(), "../api/openapi.yaml");
-  const doc = parse(readFileSync(file, "utf8")) as { paths: Record<string, Record<string, { operationId?: string }>> };
-  const out: SpecOperation[] = [];
-  for (const [path, item] of Object.entries(doc.paths)) {
-    for (const [method, op] of Object.entries(item)) {
-      if (op && typeof op === "object" && op.operationId) out.push({ operationId: op.operationId, method, path });
-    }
-  }
-  return out;
-}
-
-const specOps = operationsFromSpec();
+const specOps = specOperations();
 const fx = testFixtures();
 
 function samplePath(path: string): string {

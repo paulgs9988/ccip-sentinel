@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useChains } from "../api/queries";
 import type { Chain } from "../api/types";
-import type { DataSourceValue } from "../ui/Badge";
 
 export function useDocumentTitle(title: string): void {
   useEffect(() => {
@@ -14,12 +13,8 @@ export function useDocumentTitle(title: string): void {
 export function useChainIndex() {
   const chains = useChains();
   const index = useMemo(() => new Map((chains.data?.items ?? []).map((c) => [c.selector, c] as const)), [chains.data]);
-  const sourceOf = useCallback(
-    (selector: string): DataSourceValue => index.get(selector)?.dataSource ?? "unknown",
-    [index],
-  );
   const nameOf = useCallback((selector: string): string => index.get(selector)?.displayName ?? selector, [index]);
-  return { chains, index, sourceOf, nameOf, list: chains.data?.items ?? ([] as Chain[]) };
+  return { chains, index, nameOf, list: chains.data?.items ?? ([] as Chain[]) };
 }
 
 /** Filter state kept in the URL so views can be linked and reloaded. */

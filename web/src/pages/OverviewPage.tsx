@@ -3,6 +3,7 @@ import { useIncidents, useStatsOverview, useSyncStreams } from "../api/queries";
 import type { Incident, SyncStream } from "../api/types";
 import { useChainIndex } from "../app/hooks";
 import { PageHeader } from "../app/Page";
+import { DataModeTag } from "../ui/Badge";
 import { Panel } from "../ui/Card";
 import { ProgressBar } from "../ui/charts";
 import { EntityCard } from "../ui/Entity";
@@ -27,8 +28,14 @@ function Headline() {
     { label: "Open incidents", value: formatInt(s.openIncidents), to: "/incidents?status=open", alert: s.openIncidents > 0 },
     { label: "Chains live", value: `${s.chainsLive} of ${s.chainsTotal}`, to: "/chains", alert: s.chainsLive < s.chainsTotal },
   ];
+  // The figures come with their own data mode, which is authoritative for them
+  // (the banner reflects /meta, which may have been fetched earlier).
   return (
-    <dl className="headline" aria-label="Last 24 hours">
+    <section className="headline-block" aria-label="Last 24 hours" data-mode={s.dataMode}>
+      <p className="headline-block__mode">
+        Last 24 hours <DataModeTag mode={s.dataMode} />
+      </p>
+    <dl className="headline">
       {items.map((i) => (
         <div key={i.label} className={`headline__item${i.alert ? " is-alert" : ""}`}>
           <dt>{i.label}</dt>
@@ -40,6 +47,7 @@ function Headline() {
         </div>
       ))}
     </dl>
+    </section>
   );
 }
 
@@ -120,7 +128,7 @@ function OpenIncidents() {
 
 function SyncProgress() {
   const sync = useSyncStreams();
-  const { sourceOf, nameOf } = useChainIndex();
+  const { nameOf } = useChainIndex();
   const rows = sync.data?.items.filter((s) => s.kind === "backfill" || s.status !== "active");
   const columns: Column<SyncStream>[] = [
     { id: "stream", header: "Stream", cell: (s) => <code className="code">{s.stream}</code> },
@@ -134,7 +142,7 @@ function SyncProgress() {
       entity={{
         kind: "chain",
         header: "Chain",
-        dataSource: (s) => sourceOf(s.chainSelector),
+        dataSource: (s) => s.dataSource,
         identity: (s) => <Link to={`/chains/${s.chainSelector}`}>{nameOf(s.chainSelector)}</Link>,
       }}
       columns={columns}

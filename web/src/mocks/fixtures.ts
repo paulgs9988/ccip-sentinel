@@ -18,7 +18,7 @@ import type {
   SyncStream,
   TimelineEntry,
 } from "../api/types";
-import { createRng, type Rng } from "./rng";
+import { itemAt, createRng, type Rng } from "./rng";
 
 /**
  * Deterministic fixture data for the mock API. The same seed and clock always
@@ -268,6 +268,7 @@ function buildProviders(rng: Rng, now: number, chains: Chain[]): Provider[] {
       const p: Provider = {
         chainSelector: c.selector,
         chainId: c.chainId,
+        dataSource: c.dataSource,
         name,
         host,
         state,
@@ -313,6 +314,7 @@ function buildSync(rng: Rng, now: number, chains: Chain[]): SyncStream[] {
     out.push({
       chainSelector: c.selector,
       chainId: c.chainId,
+      dataSource: c.dataSource,
       stream: "live",
       kind: "live",
       fromBlock: head - rng.int(20_000, 80_000),
@@ -320,7 +322,7 @@ function buildSync(rng: Rng, now: number, chains: Chain[]): SyncStream[] {
       nextBlock: c.ingest.nextBlock,
       status: c.status === "halted" ? "halted" : "active",
       percent: null,
-      blocksPerSecond: Math.round((1 / CHAIN_SEEDS[i]!.blockTimeSec) * 100) / 100,
+      blocksPerSecond: Math.round((1 / itemAt(CHAIN_SEEDS, i).blockTimeSec) * 100) / 100,
       etaSeconds: null,
       updatedAt: iso(now - rng.int(0, 5) * 1000),
     });
@@ -335,6 +337,7 @@ function buildSync(rng: Rng, now: number, chains: Chain[]): SyncStream[] {
       out.push({
         chainSelector: c.selector,
         chainId: c.chainId,
+        dataSource: c.dataSource,
         stream: `backfill-${from}`,
         kind: "backfill",
         fromBlock: from,
@@ -355,8 +358,8 @@ function buildReorgs(rng: Rng, now: number, chains: Chain[]): Reorg[] {
   const out: Reorg[] = [];
   for (let n = 0; n < 14; n++) {
     const ci = rng.pick([0, 0, 1, 2, 3, 3, 3, 4]);
-    const c = chains[ci]!;
-    const seed = CHAIN_SEEDS[ci]!;
+    const c = itemAt(chains, ci);
+    const seed = itemAt(CHAIN_SEEDS, ci);
     const at = now - rng.int(5, 72 * 60) * 60_000;
     const beyond = n === 3;
     const depth = beyond ? seed.finalityLagBlocks + 6 : rng.int(1, ci === 3 ? 12 : 3);
@@ -386,12 +389,14 @@ function buildReconciliations(rng: Rng, now: number, chains: Chain[]): Reconcili
     const c = rng.pick(chains);
     const to = (c.finalized?.number ?? 1000) - n * 1000;
     const stored = rng.int(40, 400);
-    const mismatch = n === 7 || n === 23;
-    const missing = mismatch ? rng.int(1, 3) : 0;
+    // One run that could not be confirmed and one that was repaired; the rest match.
+    const outcome: ReconciliationRun["outcome"] = n === 7 ? "inconclusive" : n === 23 ? "repaired" : "match";
+    const missing = outcome === "match" ? 0 : rng.int(1, 3);
     out.push({
       id: `recon-${String(n + 1).padStart(4, "0")}`,
       chainSelector: c.selector,
       chainId: c.chainId,
+      dataSource: c.dataSource,
       fromBlock: to - 999,
       toBlock: to,
       checkedAt: iso(now - n * rng.int(4, 9) * 60_000),
@@ -399,7 +404,7 @@ function buildReconciliations(rng: Rng, now: number, chains: Chain[]): Reconcili
       logsRefetched: stored + missing,
       missing,
       extra: 0,
-      repaired: mismatch && n !== 7,
+      outcome,
     });
   }
   return out.sort((a, b) => b.checkedAt.localeCompare(a.checkedAt));
@@ -426,13 +431,13 @@ function buildMessages(rng: Rng, now: number, chains: Chain[], lanes: Lane[], co
   const out: MockMessage[] = [];
   const seqByLane = new Map<string, number>();
   for (let n = 0; n < count; n++) {
-    const lane = lanes[n % lanes.length]!;
+    const lane = itemAt(lanes, n % lanes.length);
     const si = chains.findIndex((c) => c.selector === lane.source.selector);
     const di = chains.findIndex((c) => c.selector === lane.dest.selector);
-    const src = CHAIN_SEEDS[si]!;
-    const dst = CHAIN_SEEDS[di]!;
+    const src = itemAt(CHAIN_SEEDS, si);
+    const dst = itemAt(CHAIN_SEEDS, di);
     // Guarantee every state appears at least once, then follow the weights.
-    const state = n < STATE_WEIGHTS.length ? STATE_WEIGHTS[n]![0] : pickState(rng);
+    const state = n < STATE_WEIGHTS.length ? itemAt(STATE_WEIGHTS, n)[0] : pickState(rng);
     const finalitySec = Math.round(src.finalitySec * (0.85 + rng.next() * 0.4));
     const commitSec = rng.int(40, 600);
     const execSec = rng.int(8, 240);
@@ -519,8 +524,8 @@ function buildMessages(rng: Rng, now: number, chains: Chain[], lanes: Lane[], co
 
 function buildLanes(rng: Rng, chains: Chain[]): Lane[] {
   return LANE_PAIRS.map(([s, d]) => {
-    const src = chains[s]!;
-    const dst = chains[d]!;
+    const src = itemAt(chains, s);
+    const dst = itemAt(chains, d);
     const ds: DataSource = src.dataSource === "simulated" || dst.dataSource === "simulated" ? "simulated" : "live";
     return {
       id: `${src.selector}-${dst.selector}`,
@@ -555,7 +560,7 @@ function fillLaneStats(lanes: Lane[], messages: MockMessage[]): void {
 export function percentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1));
-  return sorted[idx]!;
+  return itemAt(sorted, idx);
 }
 
 const INCIDENT_TEMPLATES: { kind: IncidentKind; severity: Severity; title: (x: string) => string; summary: string }[] = [
@@ -569,6 +574,7 @@ const INCIDENT_TEMPLATES: { kind: IncidentKind; severity: Severity; title: (x: s
   { kind: "message_stalled", severity: "warning", title: () => "Message stalled after commit", summary: "The message was committed but has not executed within the expected time." },
   { kind: "message_delayed", severity: "info", title: () => "Message delayed", summary: "The message is taking longer than the lane's usual latency." },
   { kind: "chain_halted", severity: "critical", title: (c) => `${c} indexing halted`, summary: "Indexing stopped making progress." },
+  { kind: "head_stalled", severity: "warning", title: (c) => `${c} head has stopped advancing`, summary: "No provider has reported a new block for longer than the chain's expected block interval allows." },
   { kind: "all_providers_down", severity: "critical", title: (c) => `All RPC providers down on ${c}`, summary: "No configured provider answered successfully within the window." },
 ];
 
@@ -578,7 +584,7 @@ function buildIncidents(rng: Rng, now: number, chains: Chain[], lanes: Lane[], m
   const stalled = messages.filter((m) => m.summary.flags.includes("stalled"));
   const delayed = messages.filter((m) => m.summary.flags.includes("delayed"));
   for (let n = 0; n < 22; n++) {
-    const t = INCIDENT_TEMPLATES[n % INCIDENT_TEMPLATES.length]!;
+    const t = itemAt(INCIDENT_TEMPLATES, n % INCIDENT_TEMPLATES.length);
     const open = n < 7 || n === 12;
     const openedMs = now - (open ? rng.int(2, 240) : rng.int(300, 4_000)) * 60_000;
     const base = {
@@ -625,7 +631,7 @@ function buildIncidents(rng: Rng, now: number, chains: Chain[], lanes: Lane[], m
       };
     } else {
       const ci = t.kind === "reorg_beyond_finality" ? chains.findIndex((c) => c.selector === reorgs.find((r) => r.beyondFinality)?.chainSelector) : rng.pick([0, 1, 2, 3, 3, 4]);
-      const c = chains[Math.max(0, ci)]!;
+      const c = itemAt(chains, Math.max(0, ci));
       inc = {
         ...base,
         title: t.title(c.displayName),
@@ -797,7 +803,7 @@ export function messageDetail(m: MockMessage): MessageDetail {
     },
   ];
   if (s.flags.includes("reorged")) {
-    events.unshift({ ...events[0]!, blockHash: hashFrom(s.messageId, 9), canonical: false });
+    events.unshift({ ...itemAt(events, 0), blockHash: hashFrom(s.messageId, 9), canonical: false });
   }
   if (t.commitTxHash && t.commitBlock !== undefined) {
     events.push({

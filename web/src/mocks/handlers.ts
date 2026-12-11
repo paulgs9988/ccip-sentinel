@@ -1,8 +1,19 @@
 import { http, HttpResponse, type HttpHandler } from "msw";
 import type { DataMode, OperationId, Problem, SuccessBody, paths, operations } from "../api/types";
-import { INCIDENT_KINDS, LATENCY_STAGES, MESSAGE_FLAGS, MESSAGE_STATES, SEVERITIES } from "../api/types";
+import {
+  INCIDENT_KINDS,
+  INCIDENT_STATUSES,
+  LATENCY_STAGES,
+  MESSAGE_FLAGS,
+  MESSAGE_SORTS,
+  MESSAGE_STATES,
+  SEVERITIES,
+  STREAM_TOPICS,
+  type StreamTopic,
+} from "../api/types";
 import { percentile, iso, messageDetail, type Fixtures } from "./fixtures";
 import { HINT_NAMES, type HintName, type StreamHints } from "../api/stream";
+import { itemAt } from "./rng";
 
 /** The API path an operation is served at, computed from the generated schema. */
 type PathFor<K extends OperationId> = {
@@ -112,13 +123,12 @@ function notFound(what: string): { problem: ProblemInit } {
 const LATENCY_BOUNDS = [5, 15, 30, 60, 120, 300, 600, 900, 1_200, 1_500, 1_800, 2_400, 3_600, 7_200];
 
 function createStream(db: Fixtures, request: Request, url: URL, intervalMs: number): ReadableStream<Uint8Array> {
-  const allowedTopics = ["chains", "providers", "sync", "reorgs", "incidents", "messages"] as const;
   const raw = url.searchParams.get("topics");
-  const topics = raw ? raw.split(",") : [...allowedTopics];
+  const topics = raw ? raw.split(",") : [...STREAM_TOPICS];
   for (const t of topics) {
-    if (!(allowedTopics as readonly string[]).includes(t)) bad(`topics must be a comma-separated list of ${allowedTopics.join(", ")}.`);
+    if (!(STREAM_TOPICS as string[]).includes(t)) bad(`topics must be a comma-separated list of ${STREAM_TOPICS.join(", ")}.`);
   }
-  const topicOf: Record<HintName, string> = {
+  const topicOf: Record<HintName, StreamTopic> = {
     "chain.updated": "chains",
     "provider.updated": "providers",
     "sync.updated": "sync",
@@ -141,9 +151,9 @@ function createStream(db: Fixtures, request: Request, url: URL, intervalMs: numb
       request.signal.addEventListener("abort", stop);
       timer = setInterval(() => {
         tick += 1;
-        const name = names[tick % names.length]!;
-        const payload = hintPayload(db, name, tick);
+        const name = itemAt(names, tick % names.length);
         try {
+          const payload = hintPayload(db, name, tick);
           controller.enqueue(encoder.encode(`event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`));
         } catch {
           stop();
@@ -157,7 +167,7 @@ function createStream(db: Fixtures, request: Request, url: URL, intervalMs: numb
 /** Builds a hint and applies the small change it describes to the mock data. */
 function hintPayload<K extends HintName>(db: Fixtures, name: K, tick: number): StreamHints[K] {
   const at = iso(Date.now());
-  const chain = db.chains[tick % db.chains.length]!;
+  const chain = itemAt(db.chains, tick % db.chains.length);
   switch (name) {
     case "chain.updated": {
       if (chain.head) {
@@ -168,25 +178,25 @@ function hintPayload<K extends HintName>(db: Fixtures, name: K, tick: number): S
       return { chainSelector: chain.selector, at } as StreamHints[K];
     }
     case "provider.updated": {
-      const p = db.providers[tick % db.providers.length]!;
+      const p = itemAt(db.providers, tick % db.providers.length);
       p.updatedAt = at;
       return { chainSelector: p.chainSelector, name: p.name, at } as StreamHints[K];
     }
     case "sync.updated": {
-      const s = db.sync[tick % db.sync.length]!;
+      const s = itemAt(db.sync, tick % db.sync.length);
       s.updatedAt = at;
       return { chainSelector: s.chainSelector, stream: s.stream, at } as StreamHints[K];
     }
     case "reorg.detected": {
-      const r = db.reorgs[0]!;
+      const r = itemAt(db.reorgs, 0);
       return { chainSelector: r.chainSelector, reorgId: r.id, depth: r.depth, at } as StreamHints[K];
     }
     case "incident.updated": {
-      const i = db.incidents[tick % db.incidents.length]!;
+      const i = itemAt(db.incidents, tick % db.incidents.length);
       return { incidentId: i.id, status: i.status, at } as StreamHints[K];
     }
     default: {
-      const m = db.messages[tick % db.messages.length]!.summary;
+      const m = itemAt(db.messages, tick % db.messages.length).summary;
       return { messageId: m.messageId, state: m.state, at } as StreamHints[K];
     }
   }
@@ -249,7 +259,7 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
     listIncidents: {
       path: "/api/v1/incidents",
       resolve: ({ db, url }) => {
-        const status = enumParam(url, "status", ["open", "resolved"] as const);
+        const status = enumParam(url, "status", INCIDENT_STATUSES);
         const severity = enumParam(url, "severity", SEVERITIES);
         const kind = enumParam(url, "kind", INCIDENT_KINDS);
         const sel = selectorParam(url, "chainSelector");
@@ -309,7 +319,7 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
         if (Number.isNaN(afterMs) || Number.isNaN(beforeMs)) bad("sentAfter and sentBefore must be RFC 3339 timestamps.");
         const q = url.searchParams.get("q")?.trim().toLowerCase();
         if (q !== undefined && (q.length < 1 || q.length > 128)) bad("q must be 1 to 128 characters.");
-        const sort = enumParam(url, "sort", ["sentAt_desc", "sentAt_asc", "updatedAt_desc"] as const) ?? "sentAt_desc";
+        const sort = enumParam(url, "sort", MESSAGE_SORTS) ?? "sentAt_desc";
         let items = db.messages
           .map((m) => m.summary)
           .filter((m) => {

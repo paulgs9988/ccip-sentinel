@@ -1,42 +1,50 @@
 import { humanize } from "./format";
 import type { Tone } from "./Badge";
+import type {
+  Chain,
+  IncidentStatus,
+  MessageState,
+  Provider,
+  ReconciliationOutcome,
+  Severity,
+  SyncStream,
+  TimelineStatus,
+} from "../api/types";
 
 const GLYPH: Record<Tone, string> = { ok: "✓", warn: "!", crit: "✕", neutral: "–", info: "i" };
 
-const TONES: Record<string, Tone> = {
-  // chain status
-  live: "ok",
-  syncing: "info",
-  degraded: "warn",
-  halted: "crit",
-  unknown: "neutral",
-  // provider state and circuit
+// One record per API enum, so a value added to the API description fails the type check here.
+const CHAIN_STATUS: Record<Chain["status"], Tone> = { live: "ok", syncing: "info", degraded: "warn", halted: "crit", unknown: "neutral" };
+const PROVIDER_STATE: Record<Provider["state"], Tone> = {
   healthy: "ok",
+  degraded: "warn",
   rate_limited: "warn",
   circuit_open: "crit",
-  closed: "ok",
-  half_open: "warn",
-  open: "crit",
-  // sync stream status
-  active: "info",
-  complete: "ok",
-  // message state
+  unknown: "neutral",
+};
+const CIRCUIT: Record<Provider["circuit"], Tone> = { closed: "ok", half_open: "warn", open: "crit" };
+const SYNC_STATUS: Record<SyncStream["status"], Tone> = { active: "info", complete: "ok", halted: "crit" };
+const MESSAGE_STATE: Record<MessageState, Tone> = {
   sent: "neutral",
   source_finalized: "info",
   committed: "info",
   executed: "ok",
   failed: "crit",
-  // incident severity
-  info: "info",
-  warning: "warn",
-  critical: "crit",
-  // incident status
-  resolved: "ok",
-  // timeline status
-  done: "ok",
-  pending: "warn",
-  expected: "neutral",
-  skipped: "neutral",
+};
+const SEVERITY: Record<Severity, Tone> = { info: "info", warning: "warn", critical: "crit" };
+const INCIDENT_STATUS: Record<IncidentStatus, Tone> = { open: "crit", resolved: "ok" };
+const TIMELINE_STATUS: Record<TimelineStatus, Tone> = { done: "ok", pending: "warn", expected: "neutral", failed: "crit", skipped: "neutral" };
+export const OUTCOME_TONE: Record<ReconciliationOutcome, Tone> = { match: "ok", repaired: "warn", inconclusive: "info" };
+
+const TONES: Record<string, Tone> = {
+  ...CHAIN_STATUS,
+  ...PROVIDER_STATE,
+  ...CIRCUIT,
+  ...SYNC_STATUS,
+  ...MESSAGE_STATE,
+  ...SEVERITY,
+  ...INCIDENT_STATUS,
+  ...TIMELINE_STATUS,
 };
 
 export function toneOf(value: string): Tone {

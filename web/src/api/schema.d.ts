@@ -597,6 +597,7 @@ export interface components {
              * @description EVM chain id.
              */
             chainId: number;
+            dataSource: components["schemas"]["DataSource"];
             /** @description Provider name from configuration. */
             name: string;
             /** @description Scheme and host only; never a path or key. */
@@ -656,6 +657,7 @@ export interface components {
              * @description EVM chain id.
              */
             chainId: number;
+            dataSource: components["schemas"]["DataSource"];
             /** @description Stream name. */
             stream: string;
             /**
@@ -747,6 +749,7 @@ export interface components {
              * @description EVM chain id.
              */
             chainId: number;
+            dataSource: components["schemas"]["DataSource"];
             /**
              * Format: int64
              * @description First block checked.
@@ -778,8 +781,11 @@ export interface components {
              * @description Logs stored but not on chain.
              */
             extra: number;
-            /** @description Whether differences were repaired. */
-            repaired: boolean;
+            /**
+             * @description match: the stored logs equal the chain. repaired: a difference was confirmed by a second read and repaired. inconclusive: two reads disagreed, nothing was changed and the range will be read again.
+             * @enum {string}
+             */
+            outcome: "match" | "repaired" | "inconclusive";
         };
         /** @description A page of reconciliation runs, newest first. */
         ReconciliationPage: {
@@ -791,7 +797,7 @@ export interface components {
          * @description Kind of incident or alert rule.
          * @enum {string}
          */
-        IncidentKind: "provider_outage" | "all_providers_down" | "chain_halted" | "ingest_lag" | "deep_reorg" | "reorg_beyond_finality" | "reconciliation_mismatch" | "lane_stalled" | "message_stalled" | "message_failed" | "message_delayed";
+        IncidentKind: "provider_outage" | "all_providers_down" | "chain_halted" | "head_stalled" | "ingest_lag" | "deep_reorg" | "reorg_beyond_finality" | "reconciliation_mismatch" | "lane_stalled" | "message_stalled" | "message_failed" | "message_delayed";
         /** @description A detected problem, open or resolved. */
         Incident: {
             /** @description Incident id. */
@@ -1474,6 +1480,7 @@ export interface operations {
                      *         {
                      *           "chainSelector": "5009297550715157269",
                      *           "chainId": 1,
+                     *           "dataSource": "live",
                      *           "name": "primary-rpc",
                      *           "host": "https://rpc.example.com",
                      *           "state": "healthy",
@@ -1533,6 +1540,7 @@ export interface operations {
                      *         {
                      *           "chainSelector": "5009297550715157269",
                      *           "chainId": 1,
+                     *           "dataSource": "live",
                      *           "stream": "live",
                      *           "kind": "live",
                      *           "fromBlock": 20990000,
@@ -1644,6 +1652,7 @@ export interface operations {
                      *           "id": "recon-001",
                      *           "chainSelector": "5009297550715157269",
                      *           "chainId": 1,
+                     *           "dataSource": "live",
                      *           "fromBlock": 20999000,
                      *           "toBlock": 20999999,
                      *           "checkedAt": "2026-01-15T12:00:00Z",
@@ -1651,7 +1660,7 @@ export interface operations {
                      *           "logsRefetched": 120,
                      *           "missing": 0,
                      *           "extra": 0,
-                     *           "repaired": false
+                     *           "outcome": "match"
                      *         }
                      *       ],
                      *       "nextCursor": "eyJvIjoxfQ"
