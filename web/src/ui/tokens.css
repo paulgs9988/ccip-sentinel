@@ -1,0 +1,166 @@
+/*
+ * Design tokens. Every colour, size and shadow used by the dashboard comes from here.
+ * Light is the default; dark follows prefers-color-scheme unless the user picks a theme
+ * (data-theme on <html>).
+ */
+:root {
+  /* Type: system faces only, no downloads. Figures are tabular everywhere. */
+  --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-data: ui-monospace, "SF Mono", "Cascadia Mono", "Roboto Mono", Menlo, Consolas, monospace;
+  --text-xs: 0.6875rem; /* 11px */
+  --text-sm: 0.75rem; /* 12px */
+  --text-md: 0.8125rem; /* 13px: body */
+  --text-lg: 0.9375rem; /* 15px */
+  --text-xl: 1.125rem; /* 18px */
+  --text-2xl: 1.375rem; /* 22px */
+  --leading-tight: 1.25;
+  --leading-normal: 1.45;
+  --weight-regular: 400;
+  --weight-medium: 520;
+  --weight-strong: 640;
+
+  /* Space: 4px grid. */
+  --space-0: 2px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+
+  --radius-sm: 3px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-pill: 999px;
+
+  --nav-width: 208px;
+  --topbar-height: 48px;
+  --content-max: 1480px;
+
+  --duration-fast: 120ms;
+  --duration-normal: 200ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+
+  /* Light theme colours. Contrast against --surface: ink 16.4:1, ink-2 8.0:1, ink-3 5.4:1. Every text/background pair used is at least 4.5:1 in both themes. */
+  --bg: #eef1f4;
+  --surface: #ffffff;
+  --surface-2: #f6f8fa;
+  --surface-sunk: #e6eaef;
+  --line: #d5dbe2;
+  --line-strong: #aab4c0;
+  --ink: #16202c;
+  --ink-2: #455263;
+  --ink-3: #5f6b7a;
+  --ink-inverse: #ffffff;
+  --accent: #1d5ea8;
+  --accent-ink: #164a85;
+  --accent-soft: #e4eefa;
+  --focus: #1d5ea8;
+
+  --ok: #1b6b43;
+  --ok-soft: #e1f2e8;
+  --warn: #8a5300;
+  --warn-soft: #fbefd6;
+  --crit: #b0261d;
+  --crit-soft: #fbe4e1;
+  --neutral: #4d5967;
+  --neutral-soft: #e9edf1;
+
+  /* Data-source and environment markers. Simulated is the loudest thing on screen. */
+  --sim: #5a2ca0;
+  --sim-soft: #efe7fb;
+  --sim-stripe: #ded0f5;
+  --live: #1f5c4d;
+  --live-soft: #e3f1ee;
+  --mock-bg: #2b2f36;
+  --mock-ink: #fff4b8;
+
+  /* Charts: one sequential hue. */
+  --chart-1: #2f6db5;
+  --chart-1-soft: #b9d0ec;
+  --chart-grid: #e1e6ec;
+
+  --shadow-1: 0 1px 0 rgba(22, 32, 44, 0.06), 0 1px 2px rgba(22, 32, 44, 0.06);
+  --shadow-2: 0 4px 16px rgba(22, 32, 44, 0.14), 0 1px 3px rgba(22, 32, 44, 0.1);
+
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #141a21;
+    --surface: #1b222b;
+    --surface-2: #212a34;
+    --surface-sunk: #10151b;
+    --line: #2f3a46;
+    --line-strong: #4a5868;
+    --ink: #e7ecf2;
+    --ink-2: #b2bdca;
+    --ink-3: #94a0ae;
+    --ink-inverse: #141a21;
+    --accent: #7fb2f0;
+    --accent-ink: #a5c9f5;
+    --accent-soft: #1f3550;
+    --focus: #8fc0ff;
+    --ok: #6fcf98;
+    --ok-soft: #173426;
+    --warn: #e9b65a;
+    --warn-soft: #3a2c12;
+    --crit: #ff8f84;
+    --crit-soft: #431e1b;
+    --neutral: #b2bdca;
+    --neutral-soft: #26303b;
+    --sim: #cdb2fa;
+    --sim-soft: #2c2142;
+    --sim-stripe: #3a2b58;
+    --live: #86d3c0;
+    --live-soft: #16302b;
+    --mock-bg: #fff4b8;
+    --mock-ink: #2b2f36;
+    --chart-1: #6ea6ea;
+    --chart-1-soft: #2c4a6e;
+    --chart-grid: #27313c;
+    --shadow-1: 0 1px 0 rgba(0, 0, 0, 0.3);
+    --shadow-2: 0 6px 20px rgba(0, 0, 0, 0.5), 0 1px 3px rgba(0, 0, 0, 0.4);
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: #141a21;
+  --surface: #1b222b;
+  --surface-2: #212a34;
+  --surface-sunk: #10151b;
+  --line: #2f3a46;
+  --line-strong: #4a5868;
+  --ink: #e7ecf2;
+  --ink-2: #b2bdca;
+  --ink-3: #94a0ae;
+  --ink-inverse: #141a21;
+  --accent: #7fb2f0;
+  --accent-ink: #a5c9f5;
+  --accent-soft: #1f3550;
+  --focus: #8fc0ff;
+  --ok: #6fcf98;
+  --ok-soft: #173426;
+  --warn: #e9b65a;
+  --warn-soft: #3a2c12;
+  --crit: #ff8f84;
+  --crit-soft: #431e1b;
+  --neutral: #b2bdca;
+  --neutral-soft: #26303b;
+  --sim: #cdb2fa;
+  --sim-soft: #2c2142;
+  --sim-stripe: #3a2b58;
+  --live: #86d3c0;
+  --live-soft: #16302b;
+  --mock-bg: #fff4b8;
+  --mock-ink: #2b2f36;
+  --chart-1: #6ea6ea;
+  --chart-1-soft: #2c4a6e;
+  --chart-grid: #27313c;
+  --shadow-1: 0 1px 0 rgba(0, 0, 0, 0.3);
+  --shadow-2: 0 6px 20px rgba(0, 0, 0, 0.5), 0 1px 3px rgba(0, 0, 0, 0.4);
+  color-scheme: dark;
+}
