@@ -19,10 +19,10 @@ const WINDOWS = [
 ];
 
 const STAGE_TEXT: Record<LatencyStage, string> = {
-  source_finality: "Send to source finality",
-  commit: "Source finality to commit",
-  execution: "Commit to execution",
   end_to_end: "Send to execution (end to end)",
+  source_finality: "Send to source finality",
+  commit: "Send to commit (CCIP 1.6)",
+  execution_after_ready: "Source finality to execution",
 };
 
 export function LatencyPage() {
@@ -32,9 +32,10 @@ export function LatencyPage() {
   const stage = (search.get("stage") || "end_to_end") as LatencyStage;
   const windowSeconds = Number(search.get("window") || "86400");
   const { list } = useChainIndex();
+  // The API takes a lane (both selectors) or all lanes (neither); one alone is rejected.
+  const lane = sourceSelector && destSelector ? { sourceSelector, destSelector } : {};
   const stats = useStatsLatency({
-    sourceSelector: sourceSelector || undefined,
-    destSelector: destSelector || undefined,
+    ...lane,
     stage,
     windowSeconds,
   });
@@ -42,11 +43,23 @@ export function LatencyPage() {
   const chainOptions = list.map((c) => ({ value: c.selector, label: c.displayName }));
 
   const laneColumns: Column<Lane>[] = [
-    { id: "messages", header: "Messages (24h)", align: "end", sortValue: (l) => l.stats.messages, cell: (l) => <span className="num">{formatInt(l.stats.messages)}</span> },
-    { id: "pending", header: "Pending", align: "end", sortValue: (l) => l.stats.pending, cell: (l) => <span className="num">{formatInt(l.stats.pending)}</span> },
-    { id: "failed", header: "Failed", align: "end", sortValue: (l) => l.stats.failed, cell: (l) => <span className="num">{formatInt(l.stats.failed)}</span> },
-    { id: "p50", header: "p50", align: "end", sortValue: (l) => l.stats.p50Seconds, cell: (l) => <span className="num">{formatDuration(l.stats.p50Seconds)}</span> },
-    { id: "p95", header: "p95", align: "end", sortValue: (l) => l.stats.p95Seconds, cell: (l) => <span className="num">{formatDuration(l.stats.p95Seconds)}</span> },
+    { id: "messages", header: "Messages (24h)", align: "end", sortValue: (l) => l.counts.messages, cell: (l) => <span className="num">{formatInt(l.counts.messages)}</span> },
+    {
+      id: "delayed",
+      header: "Delayed",
+      align: "end",
+      sortValue: (l) => l.counts.delayed.count,
+      cell: (l) => (
+        <span className="num" title={l.counts.delayed.lowerBound ? "A lower bound: some messages of this lane cannot be judged" : undefined}>
+          {l.counts.delayed.lowerBound ? "at least " : ""}
+          {formatInt(l.counts.delayed.count)}
+        </span>
+      ),
+    },
+    { id: "pending", header: "Not executed", align: "end", sortValue: (l) => l.counts.notExecuted, cell: (l) => <span className="num">{formatInt(l.counts.notExecuted)}</span> },
+    { id: "failed", header: "Failed", align: "end", sortValue: (l) => l.counts.failed, cell: (l) => <span className="num">{formatInt(l.counts.failed)}</span> },
+    { id: "p50", header: "p50", align: "end", sortValue: (l) => l.counts.endToEnd?.p50, cell: (l) => <span className="num">{formatDuration(l.counts.endToEnd?.p50)}</span> },
+    { id: "p95", header: "p95", align: "end", sortValue: (l) => l.counts.endToEnd?.p95, cell: (l) => <span className="num">{formatDuration(l.counts.endToEnd?.p95)}</span> },
     {
       id: "inspect",
       header: <span className="visually-hidden">Actions</span>,
@@ -69,6 +82,9 @@ export function LatencyPage() {
     body = (
       <Empty title="No samples in this window">
         No message reached the end of this stage in the selected window and lanes. Try a longer window or another stage.
+        {stats.data.unwitnessedExcluded > 0
+          ? ` ${formatInt(stats.data.unwitnessedExcluded)} messages were left out because their readiness was not witnessed.`
+          : null}
       </Empty>
     );
   else {
@@ -88,6 +104,12 @@ export function LatencyPage() {
             <dd className="num">{formatInt(s.count)}</dd>
           </div>
         </dl>
+        {s.unwitnessedExcluded > 0 ? (
+          <p className="muted small" data-unwitnessed-excluded={s.unwitnessedExcluded}>
+            {formatInt(s.unwitnessedExcluded)} messages are left out because the service did not witness them become ready, so their ready time is only an
+            upper bound.
+          </p>
+        ) : null}
         <Histogram
           bins={binsFromCumulative(s.histogram)}
           label={`${STAGE_TEXT[s.stage]}: messages per latency range`}
@@ -108,6 +130,9 @@ export function LatencyPage() {
       <FilterBar active={search.active} onReset={search.clear}>
         <SelectField label="Source" value={sourceSelector} onChange={(v) => search.set("sourceSelector", v)} options={chainOptions} allLabel="Any source" />
         <SelectField label="Destination" value={destSelector} onChange={(v) => search.set("destSelector", v)} options={chainOptions} allLabel="Any destination" />
+        {Boolean(sourceSelector) !== Boolean(destSelector) ? (
+          <p className="muted small">Choose both a source and a destination to see one lane; until then all lanes are shown.</p>
+        ) : null}
         <SelectField
           label="Stage"
           value={stage}

@@ -35,15 +35,35 @@ describe("fixture generator", () => {
     expect(fx.reorgs.every((r) => r.dataSource === "simulated")).toBe(true);
   });
 
-  it("builds a four-stage timeline whose state matches the summary", () => {
+  it("builds a timeline of ARCHITECTURE.md 23.4 that agrees with the summary", () => {
     const fx = generateFixtures();
-    for (const m of fx.messages.slice(0, 40)) {
+    for (const m of fx.messages) {
       const d = messageDetail(m);
-      expect(d.timeline.map((t) => t.stage)).toEqual(["sent", "source_finalized", "committed", "executed"]);
-      const executed = d.timeline[3]!;
-      if (m.summary.state === "executed") expect(executed.status).toBe("done");
-      if (m.summary.state === "failed") expect(executed.status).toBe("failed");
-      expect(d.timeline.every((t) => t.provenance === "observed" || t.provenance === "inferred")).toBe(true);
+      const kinds = d.timeline.map((t) => t.kind);
+      if (m.summary.send) expect(kinds.slice(0, 2)).toEqual(["send", "source_finality"]);
+      else expect(kinds).not.toContain("send");
+      expect(kinds.includes("verification")).toBe(m.summary.version === "2.0");
+      if (m.summary.version === "1.6") expect(kinds.includes("commit")).toBe(m.summary.commit !== null);
+      const attempts = d.timeline.filter((t) => t.kind === "execution");
+      expect(attempts).toHaveLength(m.summary.attempts);
+      if (m.summary.state === "executed") expect(attempts.at(-1)?.status).toBe("done");
+      if (m.summary.state === "failed") expect(attempts.at(-1)?.status).toBe("failed");
+      for (const t of d.timeline) {
+        if (t.kind === "verification") expect([t.status, t.provenance]).toEqual(["not_observable", null]);
+        else expect(t.provenance).toBe(t.kind === "source_finality" ? "inferred" : "observed");
+      }
+      expect(d.events.every((e) => e.canonical === (m.summary.state !== "orphaned"))).toBe(true);
+      expect(m.summary.stateProvenance).toBe(m.summary.state === "source_finalized" ? "inferred" : "observed");
     }
+  });
+
+  it("flags lateness only for messages the rule could assess", () => {
+    const fx = generateFixtures();
+    for (const { summary } of fx.messages) {
+      if (summary.flags.includes("delayed") || summary.flags.includes("stalled")) expect(summary.assessment.reason).toBe("assessed");
+    }
+    expect(fx.messages.some((m) => m.summary.flags.includes("delayed"))).toBe(true);
+    expect(fx.messages.some((m) => m.summary.assessment.reason === "send_not_observed")).toBe(true);
+    expect(fx.messages.some((m) => m.summary.assessment.reason === "destination_not_indexed")).toBe(true);
   });
 });

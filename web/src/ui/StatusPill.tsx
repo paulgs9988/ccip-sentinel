@@ -30,10 +30,11 @@ const MESSAGE_STATE: Record<MessageState, Tone> = {
   committed: "info",
   executed: "ok",
   failed: "crit",
+  orphaned: "neutral",
 };
 const SEVERITY: Record<Severity, Tone> = { info: "info", warning: "warn", critical: "crit" };
 const INCIDENT_STATUS: Record<IncidentStatus, Tone> = { open: "crit", resolved: "ok" };
-const TIMELINE_STATUS: Record<TimelineStatus, Tone> = { done: "ok", pending: "warn", expected: "neutral", failed: "crit", skipped: "neutral" };
+const TIMELINE_STATUS: Record<TimelineStatus, Tone> = { done: "ok", pending: "warn", failed: "crit", not_observable: "neutral" };
 export const OUTCOME_TONE: Record<ReconciliationOutcome, Tone> = { match: "ok", repaired: "warn", inconclusive: "info" };
 
 const TONES: Record<string, Tone> = {

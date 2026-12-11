@@ -19,7 +19,7 @@ export const queryKeys = {
   lanes: () => ["lanes", "list"] as const,
   messages: (q: QueryParams<"listMessages">) => ["messages", "list", q] as const,
   message: (id: string) => ["messages", "detail", id] as const,
-  statsOverview: (q: QueryParams<"getStatsOverview">) => ["stats", "overview", q] as const,
+  statsOverview: () => ["stats", "overview"] as const,
   statsLatency: (q: QueryParams<"getStatsLatency">) => ["stats", "latency", q] as const,
 };
 
@@ -142,11 +142,10 @@ export function useMessage(id: string) {
   });
 }
 
-export function useStatsOverview(q: QueryParams<"getStatsOverview"> = {}) {
-  const query = clean(q);
+export function useStatsOverview() {
   return useQuery({
-    queryKey: queryKeys.statsOverview(query),
-    queryFn: () => unwrap(api().GET("/api/v1/stats/overview", { params: { query } })),
+    queryKey: queryKeys.statsOverview(),
+    queryFn: () => unwrap(api().GET("/api/v1/stats/overview")),
   });
 }
 

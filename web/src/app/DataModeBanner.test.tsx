@@ -12,6 +12,7 @@ function meta(dataMode: DataMode): Meta {
     name: "ccip-sentinel",
     version: "0.1.0",
     commit: "abc1234",
+    schemaVersion: 2,
     builtAt: "2026-01-15T11:00:00Z",
     startedAt: "2026-01-15T11:30:00Z",
     dataMode,
@@ -24,7 +25,6 @@ const EXPECTED: Record<DataMode, RegExp> = {
   live: /Live data\./,
   simulated: /Simulated data\./,
   mixed: /Mixed live and simulated data\./,
-  empty: /No data yet\./,
 };
 
 describe("DataModeBanner", () => {

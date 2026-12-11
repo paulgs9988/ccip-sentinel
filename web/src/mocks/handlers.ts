@@ -7,12 +7,12 @@ import {
   MESSAGE_FLAGS,
   MESSAGE_SORTS,
   MESSAGE_STATES,
+  MESSAGE_VERSIONS,
   SEVERITIES,
   STREAM_TOPICS,
-  type StreamTopic,
 } from "../api/types";
-import { percentile, iso, messageDetail, type Fixtures } from "./fixtures";
-import { HINT_NAMES, type HintName, type StreamHints } from "../api/stream";
+import { laneCounts, laneJudged, iso, messageDetail, percentile, type Fixtures, type MockMessage } from "./fixtures";
+import { HINT_NAMES, HINT_TOPIC, type HintName, type StreamHints } from "../api/stream";
 import { itemAt } from "./rng";
 
 /** The API path an operation is served at, computed from the generated schema. */
@@ -34,6 +34,8 @@ interface Ctx {
 
 interface OperationSpec<K extends OperationId> {
   path: PathFor<K>;
+  /** Query parameters the operation accepts; any other is 400 (ARCHITECTURE.md 28.1). */
+  query?: readonly string[];
   contentType?: string;
   resolve: (ctx: Ctx) => Reply<K>;
 }
@@ -54,6 +56,10 @@ function bad(detail: string): never {
 const SELECTOR = /^[0-9]{1,20}$/;
 const HASH32 = /^0x[0-9a-f]{64}$/;
 const HEXBYTES = /^0x([0-9a-f]{2})*$/;
+const ADDRESS = /^0x[0-9a-f]{40}$/;
+const SEARCH = /^0x([0-9a-f]{40}|[0-9a-f]{64})$/;
+const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+const PAGE = ["limit", "cursor"] as const;
 
 function selectorParam(url: URL, name: string): string | undefined {
   const v = url.searchParams.get(name);
@@ -81,37 +87,62 @@ function numberParam(url: URL, name: string, min: number, max: number, fallback:
   const raw = url.searchParams.get(name);
   if (raw === null) return fallback;
   const n = Number(raw);
-  if (!Number.isFinite(n) || n < min || n > max) bad(`${name} must be between ${min} and ${max}.`);
+  if (!Number.isInteger(n) || n < min || n > max) bad(`${name} must be an integer between ${min} and ${max}.`);
   return n;
 }
 
-function encodeCursor(offset: number): string {
-  return btoa(JSON.stringify({ o: offset })).replace(/=+$/, "");
+/** The filters of a request, so that a cursor used with other filters is rejected (ARCHITECTURE.md 28.1). */
+function filterDigest(url: URL): string {
+  return [...url.searchParams.entries()]
+    .filter(([k]) => k !== "cursor" && k !== "limit")
+    .map(([k, v]) => `${k}=${v}`)
+    .sort()
+    .join("&");
 }
 
-function decodeCursor(raw: string | null): number {
+/** The cursor names the position after the last row examined, and the filters it was issued for. */
+function encodeCursor(url: URL, offset: number): string {
+  return btoa(JSON.stringify({ o: offset, f: filterDigest(url) })).replace(/=+$/, "");
+}
+
+function decodeCursor(url: URL): number {
+  const raw = url.searchParams.get("cursor");
   if (raw === null) return 0;
+  let parsed: { o?: unknown; f?: unknown };
   try {
-    const parsed = JSON.parse(atob(raw)) as { o?: unknown };
-    if (typeof parsed.o === "number" && Number.isInteger(parsed.o) && parsed.o >= 0) return parsed.o;
+    parsed = JSON.parse(atob(raw)) as { o?: unknown; f?: unknown };
   } catch {
-    // fall through
+    return bad("cursor is not valid.");
   }
-  return bad("cursor is not valid.");
+  if (typeof parsed.o !== "number" || !Number.isInteger(parsed.o) || parsed.o < 0) bad("cursor is not valid.");
+  if (parsed.f !== filterDigest(url)) bad("cursor was issued for other filters.");
+  return parsed.o as number;
 }
 
-function paginate<T>(url: URL, items: T[]): { items: T[]; nextCursor: string | null } {
+/**
+ * One page. `matches` is the filter applied after reading (a flag, ARCHITECTURE.md 28.2): at most `scanLimit` rows are
+ * examined per request, and the cursor names the last one examined, so a page can be short or empty and still have a
+ * nextCursor.
+ */
+function paginate<T>(url: URL, items: T[], matches?: (item: T) => boolean, scanLimit = Infinity): { items: T[]; nextCursor: string | null } {
   const limit = numberParam(url, "limit", 1, 200, 50);
-  if (!Number.isInteger(limit)) bad("limit must be an integer.");
-  const offset = decodeCursor(url.searchParams.get("cursor"));
-  const page = items.slice(offset, offset + limit);
-  const next = offset + limit < items.length ? encodeCursor(offset + limit) : null;
-  return { items: page, nextCursor: next };
+  let pos = decodeCursor(url);
+  const page: T[] = [];
+  let examined = 0;
+  while (pos < items.length && page.length < limit && examined < scanLimit) {
+    const item = itemAt(items, pos);
+    pos += 1;
+    examined += 1;
+    if (!matches || matches(item)) page.push(item);
+  }
+  return { items: page, nextCursor: pos < items.length ? encodeCursor(url, pos) : null };
 }
+
+/** Rows a flag filter examines per request in the mock (api.FlagScanLimit is 10,000 in the service). */
+export const MOCK_FLAG_SCAN_LIMIT = 60;
 
 export function dataModeOf(db: Fixtures): DataMode {
   const sources = new Set(db.chains.map((c) => c.dataSource));
-  if (sources.size === 0) return "empty";
   if (sources.size > 1) return "mixed";
   return sources.has("simulated") ? "simulated" : "live";
 }
@@ -120,7 +151,32 @@ function notFound(what: string): { problem: ProblemInit } {
   return { problem: { title: "Not Found", status: 404, detail: `No ${what} with that id.` } };
 }
 
-const LATENCY_BOUNDS = [5, 15, 30, 60, 120, 300, 600, 900, 1_200, 1_500, 1_800, 2_400, 3_600, 7_200];
+/** Fixed histogram bounds of GET /api/v1/stats/latency (ARCHITECTURE.md 28.4). */
+export const LATENCY_BOUNDS = [5, 10, 30, 60, 120, 300, 600, 900, 1_200, 1_800, 3_600, 7_200, 14_400, 43_200, 86_400] as const;
+
+type Stage = (typeof LATENCY_STAGES)[number];
+
+/**
+ * The sample of one latency stage in whole seconds, and the time that places it in a window (ARCHITECTURE.md 28.4).
+ * "unwitnessed" marks a message left out because its readiness was not witnessed.
+ */
+function stageSample(m: MockMessage, stage: Stage): { seconds: number; at: number } | "unwitnessed" | null {
+  const t = m.times;
+  const span = (from: number | null, to: number | null, at: number | null) =>
+    from !== null && to !== null && at !== null ? { seconds: Math.max(0, Math.floor((to - from) / 1000)), at } : null;
+  switch (stage) {
+    case "source_finality":
+      if (t.readyHeadTime !== null && t.sentAt !== null && !t.readyWitnessed) return "unwitnessed";
+      return span(t.sentAt, t.readyHeadTime, t.readyHeadTime);
+    case "commit":
+      return m.summary.version === "1.6" ? span(t.sentAt, t.committedAt, t.committedAt) : null;
+    case "execution_after_ready":
+      if (t.readyHeadTime !== null && t.executedAt !== null && !t.readyWitnessed) return "unwitnessed";
+      return span(t.readyHeadTime, t.executedAt, t.executedAt);
+    default:
+      return span(t.sentAt, t.executedAt, t.executedAt);
+  }
+}
 
 function createStream(db: Fixtures, request: Request, url: URL, intervalMs: number): ReadableStream<Uint8Array> {
   const raw = url.searchParams.get("topics");
@@ -128,15 +184,10 @@ function createStream(db: Fixtures, request: Request, url: URL, intervalMs: numb
   for (const t of topics) {
     if (!(STREAM_TOPICS as string[]).includes(t)) bad(`topics must be a comma-separated list of ${STREAM_TOPICS.join(", ")}.`);
   }
-  const topicOf: Record<HintName, StreamTopic> = {
-    "chain.updated": "chains",
-    "provider.updated": "providers",
-    "sync.updated": "sync",
-    "reorg.detected": "reorgs",
-    "incident.updated": "incidents",
-    "message.updated": "messages",
-  };
-  const names = HINT_NAMES.filter((n) => topics.includes(topicOf[n]));
+  const names = HINT_NAMES.filter((n) => {
+    const topic = HINT_TOPIC[n];
+    return topic !== null && topics.includes(topic);
+  });
   const encoder = new TextEncoder();
   let timer: ReturnType<typeof setInterval> | undefined;
   let tick = 0;
@@ -146,7 +197,8 @@ function createStream(db: Fixtures, request: Request, url: URL, intervalMs: numb
   };
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      controller.enqueue(encoder.encode(": connected\n\n"));
+      // Every stream starts with resync (ARCHITECTURE.md 28.6).
+      controller.enqueue(encoder.encode("event: resync\ndata: {}\n\n"));
       if (!intervalMs || names.length === 0) return;
       request.signal.addEventListener("abort", stop);
       timer = setInterval(() => {
@@ -168,6 +220,8 @@ function createStream(db: Fixtures, request: Request, url: URL, intervalMs: numb
 function hintPayload<K extends HintName>(db: Fixtures, name: K, tick: number): StreamHints[K] {
   const at = iso(Date.now());
   const chain = itemAt(db.chains, tick % db.chains.length);
+  const lane = itemAt(db.lanes, tick % db.lanes.length);
+  const hint = (p: StreamHints[HintName]) => p as StreamHints[K];
   switch (name) {
     case "chain.updated": {
       if (chain.head) {
@@ -175,29 +229,33 @@ function hintPayload<K extends HintName>(db: Fixtures, name: K, tick: number): S
         chain.ingest = { ...chain.ingest, nextBlock: chain.ingest.nextBlock + 1 };
       }
       chain.updatedAt = at;
-      return { chainSelector: chain.selector, at } as StreamHints[K];
+      return hint({ chainSelector: chain.selector });
     }
     case "provider.updated": {
       const p = itemAt(db.providers, tick % db.providers.length);
       p.updatedAt = at;
-      return { chainSelector: p.chainSelector, name: p.name, at } as StreamHints[K];
+      return hint({ chainSelector: p.chainSelector });
     }
     case "sync.updated": {
       const s = itemAt(db.sync, tick % db.sync.length);
       s.updatedAt = at;
-      return { chainSelector: s.chainSelector, stream: s.stream, at } as StreamHints[K];
+      return hint({ chainSelector: s.chainSelector });
     }
     case "reorg.detected": {
       const r = itemAt(db.reorgs, 0);
-      return { chainSelector: r.chainSelector, reorgId: r.id, depth: r.depth, at } as StreamHints[K];
+      return hint({ reorgId: r.id, chainSelector: r.chainSelector });
     }
-    case "incident.updated": {
-      const i = itemAt(db.incidents, tick % db.incidents.length);
-      return { incidentId: i.id, status: i.status, at } as StreamHints[K];
-    }
+    case "incident.updated":
+      return hint({ incidentId: itemAt(db.incidents, tick % db.incidents.length).id });
+    case "lane.updated":
+      return hint({ laneId: lane.id });
+    case "messages.changed":
+      return hint({ laneId: lane.id, count: 21 + (tick % 5) });
+    case "resync":
+      return hint({});
     default: {
       const m = itemAt(db.messages, tick % db.messages.length).summary;
-      return { messageId: m.messageId, state: m.state, at } as StreamHints[K];
+      return hint({ messageId: m.messageId, laneId: m.laneId });
     }
   }
 }
@@ -211,6 +269,7 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
         body: {
           name: "ccip-sentinel",
           version: "0.1.0-mock",
+          schemaVersion: 2,
           commit: "mock",
           builtAt: iso(db.startedAt - 3_600_000),
           startedAt: iso(db.startedAt),
@@ -230,6 +289,7 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
     },
     listProviders: {
       path: "/api/v1/providers",
+      query: ["chainSelector"],
       resolve: ({ db, url }) => {
         const sel = selectorParam(url, "chainSelector");
         return { body: { items: db.providers.filter((p) => !sel || p.chainSelector === sel) } };
@@ -237,6 +297,7 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
     },
     listSyncStreams: {
       path: "/api/v1/sync",
+      query: ["chainSelector"],
       resolve: ({ db, url }) => {
         const sel = selectorParam(url, "chainSelector");
         return { body: { items: db.sync.filter((s) => !sel || s.chainSelector === sel) } };
@@ -244,6 +305,7 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
     },
     listReorgs: {
       path: "/api/v1/reorgs",
+      query: ["chainSelector", ...PAGE],
       resolve: ({ db, url }) => {
         const sel = selectorParam(url, "chainSelector");
         return { body: paginate(url, db.reorgs.filter((r) => !sel || r.chainSelector === sel)) };
@@ -251,6 +313,7 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
     },
     listReconciliations: {
       path: "/api/v1/reconciliations",
+      query: ["chainSelector", ...PAGE],
       resolve: ({ db, url }) => {
         const sel = selectorParam(url, "chainSelector");
         return { body: paginate(url, db.reconciliations.filter((r) => !sel || r.chainSelector === sel)) };
@@ -258,6 +321,7 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
     },
     listIncidents: {
       path: "/api/v1/incidents",
+      query: ["status", "severity", "chainSelector", "kind", ...PAGE],
       resolve: ({ db, url }) => {
         const status = enumParam(url, "status", INCIDENT_STATUSES);
         const severity = enumParam(url, "severity", SEVERITIES);
@@ -288,7 +352,7 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
           status: "ready",
           checks: [
             { name: "database", ok: true },
-            { name: "chains", ok: true, detail: `${db.chains.filter((c) => c.status !== "halted").length} of ${db.chains.length} chains syncing` },
+            { name: "schema", ok: true, detail: `version 2; ${db.chains.length} chains configured` },
           ],
         },
       }),
@@ -298,58 +362,69 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
       contentType: "text/plain; version=0.0.4",
       resolve: () => ({ body: "# HELP ccip_sentinel_up Whether the service is up.\n# TYPE ccip_sentinel_up gauge\nccip_sentinel_up 1\n" }),
     },
-    listLanes: { path: "/api/v1/lanes", resolve: ({ db }) => ({ body: { items: db.lanes } }) },
+    listLanes: {
+      path: "/api/v1/lanes",
+      query: ["windowSeconds"],
+      resolve: ({ db, url }) => {
+        const windowSeconds = numberParam(url, "windowSeconds", 1, 2_592_000, 86_400);
+        return { body: { items: db.lanes.map((lane) => ({ ...lane, counts: laneCounts(lane, db.messages, db.views, db.now, windowSeconds) })) } };
+      },
+    },
     listMessages: {
       path: "/api/v1/messages",
+      query: ["sourceSelector", "destSelector", "state", "flag", "version", "sender", "receiver", "txHash", "sentAfter", "sentBefore", "q", "sort", ...PAGE],
       resolve: ({ db, url }) => {
         const source = selectorParam(url, "sourceSelector");
         const dest = selectorParam(url, "destSelector");
         const states = enumList(url, "state", MESSAGE_STATES);
         const flags = enumList(url, "flag", MESSAGE_FLAGS);
+        const version = enumParam(url, "version", MESSAGE_VERSIONS);
         const sender = url.searchParams.get("sender");
         const receiver = url.searchParams.get("receiver");
         const txHash = url.searchParams.get("txHash");
-        if (sender !== null && !HEXBYTES.test(sender)) bad("sender must be lowercase 0x-prefixed hex.");
+        if (sender !== null && !ADDRESS.test(sender)) bad("sender must be a 20-byte lowercase 0x-prefixed address.");
         if (receiver !== null && !HEXBYTES.test(receiver)) bad("receiver must be lowercase 0x-prefixed hex.");
         if (txHash !== null && !HASH32.test(txHash)) bad("txHash must be a 32-byte lowercase hex hash.");
         const after = url.searchParams.get("sentAfter");
         const before = url.searchParams.get("sentBefore");
+        if ((after !== null && !RFC3339.test(after)) || (before !== null && !RFC3339.test(before))) bad("sentAfter and sentBefore must be RFC 3339 timestamps.");
         const afterMs = after === null ? undefined : Date.parse(after);
         const beforeMs = before === null ? undefined : Date.parse(before);
-        if (Number.isNaN(afterMs) || Number.isNaN(beforeMs)) bad("sentAfter and sentBefore must be RFC 3339 timestamps.");
-        const q = url.searchParams.get("q")?.trim().toLowerCase();
-        if (q !== undefined && (q.length < 1 || q.length > 128)) bad("q must be 1 to 128 characters.");
+        const q = url.searchParams.get("q");
+        if (q !== null && !SEARCH.test(q)) bad("q must be a 32-byte hash or a 20-byte address in lowercase 0x-prefixed hex.");
         const sort = enumParam(url, "sort", MESSAGE_SORTS) ?? "sentAt_desc";
+        // A 20-byte receiver also matches the same address left-padded to 32 bytes (ARCHITECTURE.md 28.2).
+        const receiverForms = receiver === null ? [] : receiver.length === 42 ? [receiver, `0x${"00".repeat(12)}${receiver.slice(2)}`] : [receiver];
+        const txHashes = (m: MockMessage) => m.detail.events.map((e) => e.txHash);
         let items = db.messages
-          .map((m) => m.summary)
-          .filter((m) => {
-            const sent = Date.parse(m.sentAt);
+          .filter((x) => {
+            const m = x.summary;
+            const at = x.times.orderingTime;
             return (
+              (states.length === 0 ? m.state !== "orphaned" : states.includes(m.state)) &&
               (!source || m.source.selector === source) &&
               (!dest || m.dest.selector === dest) &&
-              (states.length === 0 || states.includes(m.state)) &&
-              (flags.length === 0 || flags.some((f) => m.flags.includes(f))) &&
+              (!version || m.version === version) &&
               (sender === null || m.sender === sender) &&
-              (receiver === null || m.receiver === receiver) &&
-              (txHash === null || m.sourceTxHash === txHash || m.destTxHash === txHash) &&
-              (afterMs === undefined || sent >= afterMs) &&
-              (beforeMs === undefined || sent < beforeMs) &&
-              (!q ||
-                m.messageId.includes(q) ||
-                m.sourceTxHash.includes(q) ||
-                (m.destTxHash?.includes(q) ?? false) ||
-                m.sender.includes(q) ||
-                m.receiver.includes(q))
+              (receiver === null || (m.receiver !== null && receiverForms.includes(m.receiver))) &&
+              (txHash === null || txHashes(x).includes(txHash)) &&
+              (afterMs === undefined || at >= afterMs) &&
+              (beforeMs === undefined || at < beforeMs) &&
+              (q === null ||
+                (q.length === 66 ? m.messageId === q || txHashes(x).includes(q) : m.sender === q || (m.receiver !== null && [q, `0x${"00".repeat(12)}${q.slice(2)}`].includes(m.receiver))))
             );
-          });
+          })
+          .map((x) => x.summary);
         items = [...items].sort((a, b) =>
           sort === "sentAt_asc"
-            ? a.sentAt.localeCompare(b.sentAt) || a.messageId.localeCompare(b.messageId)
+            ? a.orderingTime.localeCompare(b.orderingTime) || a.messageId.localeCompare(b.messageId)
             : sort === "updatedAt_desc"
-              ? b.updatedAt.localeCompare(a.updatedAt) || a.messageId.localeCompare(b.messageId)
-              : b.sentAt.localeCompare(a.sentAt) || a.messageId.localeCompare(b.messageId),
+              ? b.updatedAt.localeCompare(a.updatedAt) || b.messageId.localeCompare(a.messageId)
+              : b.orderingTime.localeCompare(a.orderingTime) || b.messageId.localeCompare(a.messageId),
         );
-        return { body: paginate(url, items) };
+        // A flag filter is applied after reading, over at most a scan limit of rows per request (ARCHITECTURE.md 28.2).
+        if (flags.length === 0) return { body: paginate(url, items) };
+        return { body: paginate(url, items, (m) => flags.every((f) => m.flags.includes(f)), MOCK_FLAG_SCAN_LIMIT) };
       },
     },
     getMessage: {
@@ -362,67 +437,90 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
     },
     getStatsOverview: {
       path: "/api/v1/stats/overview",
-      resolve: ({ db, url }) => {
-        const windowSeconds = numberParam(url, "windowSeconds", 1, 2_592_000, 86_400);
-        const ms = db.messages.map((m) => m.summary).filter((m) => m.ageSeconds <= windowSeconds);
-        const byState = MESSAGE_STATES.map((state) => ({ state, count: ms.filter((m) => m.state === state).length })).filter(
-          (s) => s.count > 0,
-        );
+      resolve: ({ db }) => {
+        const ms = db.messages.map((m) => m.summary);
+        const count = (pred: (m: (typeof ms)[number]) => boolean) => ms.filter(pred).length;
+        const open = db.incidents.filter((i) => i.status === "open");
+        // Some lane that cannot be judged makes every count of late messages a lower bound (ARCHITECTURE.md 28.4).
+        const unjudged = db.lanes.some((l) => !laneJudged(l, db.views));
         return {
           body: {
-            windowSeconds,
             dataMode: dataModeOf(db),
-            messagesTotal: ms.length,
-            byState,
-            pending: ms.filter((m) => m.state !== "executed" && m.state !== "failed").length,
-            failed: ms.filter((m) => m.state === "failed").length,
-            stalled: ms.filter((m) => m.flags.includes("stalled")).length,
-            openIncidents: db.incidents.filter((i) => i.status === "open").length,
-            chainsLive: db.chains.filter((c) => c.status === "live").length,
-            chainsTotal: db.chains.length,
+            messagesByState: {
+              sent: count((m) => m.state === "sent"),
+              source_finalized: count((m) => m.state === "source_finalized"),
+              committed: count((m) => m.state === "committed"),
+              failed: count((m) => m.state === "failed"),
+              executed: count((m) => m.state === "executed"),
+              orphaned: count((m) => m.state === "orphaned"),
+            },
+            notExecuted: count((m) => ["sent", "source_finalized", "committed", "failed"].includes(m.state)),
+            delayed: { count: count((m) => m.flags.includes("delayed")), lowerBound: unjudged },
+            stalled: { count: count((m) => m.flags.includes("stalled")), lowerBound: unjudged },
+            openIncidents: {
+              info: open.filter((i) => i.severity === "info").length,
+              warning: open.filter((i) => i.severity === "warning").length,
+              critical: open.filter((i) => i.severity === "critical").length,
+            },
+            chains: {
+              syncing: db.chains.filter((c) => c.status === "syncing").length,
+              live: db.chains.filter((c) => c.status === "live").length,
+              degraded: db.chains.filter((c) => c.status === "degraded").length,
+              halted: db.chains.filter((c) => c.status === "halted").length,
+              unknown: db.chains.filter((c) => c.status === "unknown").length,
+            },
           },
         };
       },
     },
     getStatsLatency: {
       path: "/api/v1/stats/latency",
+      query: ["sourceSelector", "destSelector", "stage", "windowSeconds"],
       resolve: ({ db, url }) => {
         const source = selectorParam(url, "sourceSelector");
         const dest = selectorParam(url, "destSelector");
+        if ((source === undefined) !== (dest === undefined)) bad("give both sourceSelector and destSelector, or neither.");
         const stage = enumParam(url, "stage", LATENCY_STAGES) ?? "end_to_end";
         const windowSeconds = numberParam(url, "windowSeconds", 1, 2_592_000, 86_400);
-        const samples = db.messages
-          .filter(
-            (m) =>
-              m.summary.ageSeconds <= windowSeconds &&
-              (!source || m.summary.source.selector === source) &&
-              (!dest || m.summary.dest.selector === dest),
-          )
-          .flatMap((m) => {
-            const s = m.summary.state;
-            const t = m.timing;
-            if (stage === "source_finality") return s === "sent" ? [] : [t.finalitySec];
-            if (stage === "commit") return s === "committed" || s === "executed" || s === "failed" ? [t.commitSec] : [];
-            if (stage === "execution") return s === "executed" ? [t.execSec] : [];
-            return s === "executed" ? [t.finalitySec + t.commitSec + t.execSec] : [];
-          })
-          .sort((a, b) => a - b);
-        const pct = (p: number) => (samples.length ? percentile(samples, p) : null);
-        const body: SuccessBody<"getStatsLatency"> = {
-          windowSeconds,
-          stage,
-          count: samples.length,
-          percentiles: { p50: pct(0.5), p90: pct(0.9), p95: pct(0.95), p99: pct(0.99) },
-          histogram: LATENCY_BOUNDS.map((le) => ({ leSeconds: le, count: samples.filter((x) => x <= le).length })),
+        const from = db.now - windowSeconds * 1000;
+        const samples: number[] = [];
+        let unwitnessedExcluded = 0;
+        for (const m of db.messages) {
+          if ((source && m.summary.source.selector !== source) || (dest && m.summary.dest.selector !== dest)) continue;
+          const sample = stageSample(m, stage);
+          if (sample === "unwitnessed") {
+            const placed = stage === "source_finality" ? m.times.readyHeadTime : m.times.executedAt;
+            if (placed !== null && placed >= from) unwitnessedExcluded += 1;
+          } else if (sample && sample.at >= from) samples.push(sample.seconds);
+        }
+        samples.sort((a, b) => a - b);
+        const inferred = stage === "source_finality" || stage === "execution_after_ready";
+        return {
+          body: {
+            dataMode: dataModeOf(db),
+            stage,
+            provenance: inferred ? "inferred" : "observed",
+            rule: inferred ? "source-ready/v1" : null,
+            windowSeconds,
+            sourceSelector: source ?? null,
+            destSelector: dest ?? null,
+            count: samples.length,
+            unwitnessedExcluded,
+            percentiles: {
+              p50: percentile(samples, 0.5),
+              p90: percentile(samples, 0.9),
+              p95: percentile(samples, 0.95),
+              p99: percentile(samples, 0.99),
+            },
+            histogram: LATENCY_BOUNDS.map((le) => ({ leSeconds: le, count: samples.filter((x) => x <= le).length })),
+          },
         };
-        if (source) body.sourceSelector = source;
-        if (dest) body.destSelector = dest;
-        return { body };
       },
     },
-    listAlertRules: { path: "/api/v1/alerts/rules", resolve: ({ db }) => ({ body: { items: db.alertRules } }) },
+    listAlertRules: { path: "/api/v1/alerts/rules", resolve: ({ db }) => ({ body: db.alertRules }) },
     streamEvents: {
       path: "/api/v1/stream",
+      query: ["topics"],
       contentType: "text/event-stream",
       resolve: ({ db, request, url }) => ({ stream: createStream(db, request, url, streamIntervalMs) }),
     },
@@ -451,12 +549,17 @@ export function createHandlers(db: Fixtures, options: MockHandlerOptions & { bas
       for (const [k, v] of Object.entries(params)) if (typeof v === "string") flat[k] = v;
       let reply: Reply<OperationId>;
       try {
+        const allowed = spec.query ?? [];
+        for (const name of url.searchParams.keys()) {
+          if (!allowed.includes(name)) bad(`unknown query parameter: ${name}`);
+        }
         reply = spec.resolve({ url, params: flat, request, db });
       } catch (err) {
         if (!(err instanceof BadRequest)) throw err;
         reply = { problem: { title: "Bad Request", status: 400, detail: err.message } };
       }
-      const headers = { "X-Request-Id": requestId, "X-Operation-Id": operationId };
+      const headers: Record<string, string> = { "X-Request-Id": requestId, "X-Operation-Id": operationId };
+      if (spec.path.startsWith("/api/v1/")) headers["Cache-Control"] = "no-store";
       if ("problem" in reply) {
         const problem: Problem = { type: "about:blank", ...reply.problem, instance: url.pathname, requestId };
         return HttpResponse.json(problem, {
@@ -466,7 +569,7 @@ export function createHandlers(db: Fixtures, options: MockHandlerOptions & { bas
       }
       if ("stream" in reply) {
         return new HttpResponse(reply.stream, {
-          headers: { ...headers, "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
+          headers: { ...headers, "Content-Type": "text/event-stream" },
         });
       }
       if (typeof reply.body === "string") {

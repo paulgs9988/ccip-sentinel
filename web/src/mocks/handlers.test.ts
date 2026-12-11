@@ -44,7 +44,7 @@ describe("mock API coverage", () => {
       expect(res.headers.get("Content-Type")).toBe("text/event-stream");
       const reader = res.body!.getReader();
       const first = await reader.read();
-      expect(new TextDecoder().decode(first.value)).toContain(": connected");
+      expect(new TextDecoder().decode(first.value)).toBe("event: resync\ndata: {}\n\n");
       await reader.cancel();
     } else if (op.operationId === "getMetrics") {
       expect(await res.text()).toContain("ccip_sentinel_up 1");
@@ -82,7 +82,54 @@ describe("mock API coverage", () => {
       cursor = body.nextCursor;
       pages += 1;
     } while (cursor && pages < 20);
-    expect(seen.size).toBe(fx.messages.length);
+    // Without a state filter every state except orphaned is listed (ARCHITECTURE.md 28.2).
+    expect(seen.size).toBe(fx.messages.filter((m) => m.summary.state !== "orphaned").length);
+  });
+
+  it("rejects unknown query parameters with a 400 Problem", async () => {
+    const res = await fetch(`${config.apiBaseUrl}/api/v1/messages?chain=1`);
+    expect(res.status).toBe(400);
+    expect(res.headers.get("Content-Type")).toContain("application/problem+json");
+    expect(((await res.json()) as { detail: string }).detail).toMatch(/chain/);
+  });
+
+  it("requires both lane selectors of the latency statistics, or neither", async () => {
+    const [s, d] = [fx.chains[0]!.selector, fx.chains[1]!.selector];
+    expect((await fetch(`${config.apiBaseUrl}/api/v1/stats/latency?sourceSelector=${s}`)).status).toBe(400);
+    const res = await fetch(`${config.apiBaseUrl}/api/v1/stats/latency?sourceSelector=${s}&destSelector=${d}`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { sourceSelector: string; destSelector: string; histogram: unknown[] };
+    expect([body.sourceSelector, body.destSelector]).toEqual([s, d]);
+    expect(body.histogram).toHaveLength(15);
+  });
+
+  it("filters by all of the repeated flags, paging on through short and empty pages until nextCursor is null", async () => {
+    const found: { flags: string[] }[] = [];
+    const sizes: number[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      const qs: string = cursor ? `&cursor=${encodeURIComponent(cursor)}` : "";
+      const res = await fetch(`${config.apiBaseUrl}/api/v1/messages?flag=delayed&flag=stalled&limit=200${qs}`);
+      const body = (await res.json()) as { items: { flags: string[] }[]; nextCursor: string | null };
+      found.push(...body.items);
+      sizes.push(body.items.length);
+      cursor = body.nextCursor;
+      pages += 1;
+    } while (cursor && pages < 50);
+    expect(cursor).toBeNull();
+    // A flag filter examines a bounded number of rows per request (ARCHITECTURE.md 28.2), so some pages are short.
+    expect(sizes.slice(0, -1).some((n) => n < 200)).toBe(true);
+    const expected = fx.messages.filter((m) => m.summary.state !== "orphaned" && m.summary.flags.includes("delayed") && m.summary.flags.includes("stalled"));
+    expect(found).toHaveLength(expected.length);
+    expect(found.length).toBeGreaterThan(0);
+    for (const m of found) expect(m.flags).toEqual(expect.arrayContaining(["delayed", "stalled"]));
+  });
+
+  it("rejects a cursor used with other filters", async () => {
+    const first = (await (await fetch(`${config.apiBaseUrl}/api/v1/messages?state=failed&limit=1`)).json()) as { nextCursor: string };
+    const res = await fetch(`${config.apiBaseUrl}/api/v1/messages?state=sent&limit=1&cursor=${encodeURIComponent(first.nextCursor)}`);
+    expect(res.status).toBe(400);
   });
 
   it("filters messages by repeated state parameters", async () => {

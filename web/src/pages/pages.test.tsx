@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 import { DATA_MODES, type SuccessBody } from "../api/types";
+import { LATENCY_BOUNDS } from "../mocks/handlers";
 import { server, testFixtures } from "../mocks/server";
 import { renderApp } from "../test/render";
 
@@ -34,7 +35,7 @@ describe("Overview", () => {
     await waitFor(() => expect(within(incidents).getAllByRole("row").length).toBeGreaterThan(1), T);
     const backfills = screen.getByRole("table", { name: "Backfills" });
     await waitFor(() => expect(within(backfills).getAllByRole("progressbar").length).toBeGreaterThan(0), T);
-    expect(await screen.findByRole("link", { name: String(fx.messages.filter((m) => m.summary.ageSeconds <= 86_400).length) }, T)).toHaveAttribute(
+    expect(await screen.findByRole("link", { name: String(fx.messages.length) }, T)).toHaveAttribute(
       "href",
       "/messages",
     );
@@ -42,23 +43,20 @@ describe("Overview", () => {
 });
 
 describe("Overview aggregate data mode", () => {
-  it.each(DATA_MODES)("labels the 24-hour figures with the %s mode from the stats response", async (mode) => {
+  it.each(DATA_MODES)("labels the totals with the %s mode from the stats response", async (mode) => {
     const stats: SuccessBody<"getStatsOverview"> = {
-      windowSeconds: 86_400,
       dataMode: mode,
-      messagesTotal: 12,
-      byState: [{ state: "executed", count: 12 }],
-      pending: 0,
-      failed: 0,
-      stalled: 0,
-      openIncidents: 0,
-      chainsLive: 1,
-      chainsTotal: 1,
+      messagesByState: { sent: 0, source_finalized: 0, committed: 0, failed: 0, executed: 12, orphaned: 0 },
+      notExecuted: 0,
+      delayed: { count: 0, lowerBound: false },
+      stalled: { count: 0, lowerBound: false },
+      openIncidents: { info: 0, warning: 0, critical: 0 },
+      chains: { syncing: 0, live: 1, degraded: 0, halted: 0, unknown: 0 },
     };
     server.use(http.get("*/api/v1/stats/overview", () => HttpResponse.json(stats)));
     // The banner (from /meta) reports mixed; the figures must carry their own mode.
     const { container } = renderApp("/");
-    const block = await screen.findByRole("region", { name: "Last 24 hours" }, T);
+    const block = await screen.findByRole("region", { name: "Totals" }, T);
     expect(block).toHaveAttribute("data-mode", mode);
     expect(block.querySelector("[data-mode-tag]")).toHaveAttribute("data-mode-tag", mode);
     await waitFor(() => expect(container.querySelector(".mode-banner")).toHaveAttribute("data-mode", "mixed"), T);
@@ -72,13 +70,14 @@ describe("Messages", () => {
     renderApp("/messages");
     const table = await screen.findByRole("table", { name: "Messages" });
     await waitFor(() => expect(within(table).getAllByRole("row")).toHaveLength(51), T);
-    const first = fx.messages[0]!.summary.messageId;
+    const listed = fx.messages.filter((m) => m.summary.state !== "orphaned");
+    const first = listed[0]!.summary.messageId;
     expect(within(table).getByRole("link", { name: new RegExp(first.slice(0, 10)) })).toBeInTheDocument();
 
     const pager = screen.getByRole("navigation", { name: "Messages pages" });
     await user.click(within(pager).getByRole("button", { name: "Next" }));
     await waitFor(() => expect(pager).toHaveTextContent("Page 2"), T);
-    const fiftyFirst = fx.messages[50]!.summary.messageId;
+    const fiftyFirst = listed[50]!.summary.messageId;
     await waitFor(() => expect(within(table).getByRole("link", { name: new RegExp(fiftyFirst.slice(0, 10)) })).toBeInTheDocument(), T);
     await user.click(within(pager).getByRole("button", { name: "Previous" }));
     await waitFor(() => expect(within(table).getByRole("link", { name: new RegExp(first.slice(0, 10)) })).toBeInTheDocument(), T);
@@ -114,11 +113,25 @@ describe("Messages", () => {
 describe("Message detail", () => {
   it("shows source and destination transaction references", async () => {
     const fx = testFixtures();
-    const m = fx.messages.find((x) => x.summary.state === "executed")!.summary;
+    const m = fx.messages.find((x) => x.summary.state === "executed" && x.summary.send !== null)!.summary;
     renderApp(`/messages/${m.messageId}`);
     expect(await screen.findByRole("button", { name: "Copy source transaction hash" }, T)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Copy destination transaction hash" })).toBeInTheDocument();
     expect(screen.getByRole("table", { name: "On-chain events" })).toBeInTheDocument();
+  });
+});
+
+describe("Message readiness", () => {
+  it.each([true, false])("says in words whether readiness was witnessed (%s)", async (witnessed) => {
+    const fx = testFixtures();
+    const m = fx.messages.find((x) => x.summary.state === "executed" && x.summary.sourceReady?.witnessed === witnessed)!;
+    renderApp(`/messages/${m.summary.messageId}`);
+    const timeline = await screen.findByRole("list", { name: "Message lifecycle" }, T);
+    expect(within(timeline).getByText(witnessed ? "Witnessed" : "Not witnessed, upper bound")).toBeInTheDocument();
+    if (!witnessed) {
+      expect(screen.getByText("Not measured: readiness not witnessed")).toBeInTheDocument();
+      expect(screen.getByText(/^at least /)).toBeInTheDocument();
+    }
   });
 });
 
@@ -249,7 +262,19 @@ describe("Latency", () => {
   it("explains an empty sample", async () => {
     server.use(
       http.get("*/api/v1/stats/latency", () =>
-        HttpResponse.json({ windowSeconds: 3600, stage: "end_to_end", count: 0, percentiles: { p50: null, p90: null, p95: null, p99: null }, histogram: [] }),
+        HttpResponse.json({
+          dataMode: "live",
+          stage: "end_to_end",
+          provenance: "observed",
+          rule: null,
+          windowSeconds: 3600,
+          sourceSelector: null,
+          destSelector: null,
+          count: 0,
+          unwitnessedExcluded: 0,
+          percentiles: { p50: null, p90: null, p95: null, p99: null },
+          histogram: LATENCY_BOUNDS.map((leSeconds) => ({ leSeconds, count: 0 })),
+        } satisfies SuccessBody<"getStatsLatency">),
       ),
     );
     renderApp("/latency");

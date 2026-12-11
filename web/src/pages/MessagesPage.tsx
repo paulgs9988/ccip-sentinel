@@ -11,6 +11,7 @@ import { formatDuration, formatInt, humanize, truncateMiddle } from "../ui/forma
 import { CopyableHash } from "../ui/Hash";
 import { RelativeTime } from "../ui/RelativeTime";
 import { StatusPill } from "../ui/StatusPill";
+import { useNow } from "../ui/clock";
 import { EmptyRows, EntityTable, type Column, type SortState } from "../ui/Table";
 
 const SORT_LABEL: Record<MessageSort, string> = {
@@ -62,6 +63,7 @@ export function MessagesPage() {
   const q = search.get("q");
   const sort = (search.get("sort") || "sentAt_desc") as MessageSort;
   const { list } = useChainIndex();
+  const now = useNow();
   const pages = useCursorPages(search.params.toString());
   const messages = useMessages({
     sourceSelector: sourceSelector || undefined,
@@ -118,12 +120,16 @@ export function MessagesPage() {
         ),
     },
     { id: "seq", header: "Seq", align: "end", cell: (m) => <span className="num">{formatInt(m.sequenceNumber)}</span> },
-    { id: "sender", header: "Sender", cell: (m) => <CopyableHash value={m.sender} label="sender address" /> },
+    {
+      id: "sender",
+      header: "Sender",
+      cell: (m) => (m.sender ? <CopyableHash value={m.sender} label="sender address" /> : <span className="muted">Send not observed</span>),
+    },
     {
       id: "sent",
       header: "Sent",
-      sortValue: (m) => m.sentAt,
-      cell: (m) => <RelativeTime iso={m.sentAt} />,
+      sortValue: (m) => m.orderingTime,
+      cell: (m) => (m.sentAt ? <RelativeTime iso={m.sentAt} /> : <span className="muted">Not observed</span>),
     },
     {
       id: "latency",
@@ -131,7 +137,13 @@ export function MessagesPage() {
       align: "end",
       cell: (m) => (
         <span className="num">
-          {m.endToEndSeconds !== undefined ? formatDuration(m.endToEndSeconds) : <span className="muted">{formatDuration(m.ageSeconds)} so far</span>}
+          {m.sentAt === null ? (
+            <span className="muted">–</span>
+          ) : m.executedAt !== null ? (
+            formatDuration((Date.parse(m.executedAt) - Date.parse(m.sentAt)) / 1000)
+          ) : (
+            <span className="muted">{formatDuration((now - Date.parse(m.sentAt)) / 1000)} so far</span>
+          )}
         </span>
       ),
     },
@@ -185,7 +197,13 @@ export function MessagesPage() {
         }}
         empty={
           <EmptyRows
-            title={search.active ? "No messages match these filters" : "No messages yet"}
+            title={
+              messages.data?.nextCursor
+                ? "No matching messages on this page"
+                : search.active
+                  ? "No messages match these filters"
+                  : "No messages yet"
+            }
             action={
               search.active ? (
                 <button type="button" className="button" onClick={search.clear}>
@@ -194,7 +212,11 @@ export function MessagesPage() {
               ) : undefined
             }
           >
-            {search.active ? "Try a wider lane or state selection." : "Messages appear once a lane sends one."}
+            {messages.data?.nextCursor
+              ? "The server examined part of the list and found none here; more remain. Use Next to continue."
+              : search.active
+                ? "Try a wider lane or state selection."
+                : "Messages appear once a lane sends one."}
           </EmptyRows>
         }
       />

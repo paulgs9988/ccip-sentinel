@@ -38,7 +38,12 @@ describe.each(["simulated", "live"] as const)("every registered view labels %s e
     for (const el of entities) {
       const badges = el.querySelectorAll("[data-source-badge]");
       expect(badges.length, `entity ${el.dataset.entity} "${el.textContent}" has no data-source badge`).toBeGreaterThan(0);
-      for (const b of Array.from(badges)) expect(b.getAttribute("data-source-badge")).toBe(source);
+      // A chain the service does not index has no data source of its own (api/openapi.yaml ChainRef).
+      for (const b of Array.from(badges)) {
+        const owner = b.closest("[data-entity]")!;
+        const expected = owner.querySelector(':scope > .entity__name > [data-chain-indexed="false"]') ? "unknown" : source;
+        expect(b.getAttribute("data-source-badge")).toBe(expected);
+      }
     }
     const other = source === "live" ? "simulated" : "live";
     expect(container.querySelector(`[data-source-badge="${other}"]`)).toBeNull();
@@ -51,14 +56,18 @@ describe.each(["simulated", "live"] as const)("every registered view labels %s e
 });
 
 describe("detail views", () => {
-  it("shows provenance on every timeline entry of a message", async () => {
+  it("shows provenance on every observable timeline entry of a message", async () => {
     const fx = testFixtures();
     const m = fx.messages.find((x) => x.summary.state === "committed")!;
     const { container } = renderApp(`/messages/${m.summary.messageId}`);
     const timeline = await screen.findByRole("list", { name: "Message lifecycle" }, { timeout: 4_000 });
     const entries = within(timeline).getAllByRole("listitem");
-    expect(entries).toHaveLength(4);
-    for (const entry of entries) expect(entry.querySelector("[data-provenance-badge]")).not.toBeNull();
+    expect(entries).toHaveLength(m.detail.timeline.length);
+    m.detail.timeline.forEach((t, i) => {
+      const badge = entries[i]!.querySelector("[data-provenance-badge]");
+      if (t.provenance) expect(badge).toHaveAttribute("data-provenance-badge", t.provenance);
+      else expect(within(entries[i]!).getByText("Not observable")).toBeInTheDocument();
+    });
     expect(container.querySelector('[data-provenance-badge="inferred"]')).not.toBeNull();
   });
 });

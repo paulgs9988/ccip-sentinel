@@ -80,13 +80,32 @@ describe("LiveUpdates", () => {
     queryClient.setQueryData(["chains", "list"], { items: [] });
     live.start();
     latest().open();
-    latest().emit("message.updated", { messageId: id, state: "executed", at: "2026-01-15T12:00:00Z" });
+    latest().emit("message.updated", { messageId: id, laneId: "5009297550715157269-4949039107694359620" });
 
     const stale = (key: unknown[]) => queryClient.getQueryState(key)?.isInvalidated;
     expect(stale(["messages", "detail", id])).toBe(true);
     expect(stale(["messages", "list", {}])).toBe(true);
     expect(stale(["messages", "detail", `0x${"b".repeat(64)}`])).toBe(false);
     expect(stale(["chains", "list"])).toBe(false);
+    live.stop();
+  });
+
+  it("refetches everything on resync and every message list on messages.changed", () => {
+    const { queryClient, live } = setup();
+    queryClient.setQueryData(["messages", "detail", `0x${"a".repeat(64)}`], { ok: true });
+    queryClient.setQueryData(["messages", "list", {}], { items: [] });
+    queryClient.setQueryData(["chains", "list"], { items: [] });
+    live.start();
+    latest().open();
+    const stale = (key: unknown[]) => queryClient.getQueryState(key)?.isInvalidated;
+
+    latest().emit("messages.changed", { laneId: "5009297550715157269-4949039107694359620", count: 42 });
+    expect(stale(["messages", "list", {}])).toBe(true);
+    expect(stale(["messages", "detail", `0x${"a".repeat(64)}`])).toBe(true);
+    expect(stale(["chains", "list"])).toBe(false);
+
+    latest().emit("resync", {});
+    expect(stale(["chains", "list"])).toBe(true);
     live.stop();
   });
 

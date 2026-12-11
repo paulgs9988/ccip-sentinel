@@ -78,7 +78,6 @@ const MODE_TEXT: Record<DataMode | "unknown", string> = {
   live: "From live data",
   simulated: "From simulated data",
   mixed: "From mixed live and simulated data",
-  empty: "No data yet",
   unknown: "Data source unknown",
 };
 

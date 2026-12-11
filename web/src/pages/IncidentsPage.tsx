@@ -50,7 +50,14 @@ export function IncidentsPage() {
       id: "closed",
       header: "Resolved",
       sortValue: (i) => i.resolvedAt,
-      cell: (i) => (i.resolvedAt ? <RelativeTime iso={i.resolvedAt} /> : <span className="muted">Open</span>),
+      cell: (i) =>
+        i.resolvedAt ? (
+          <>
+            <RelativeTime iso={i.resolvedAt} /> <span className="muted small">{i.resolution === "expired" ? "expired, not fixed" : "cleared"}</span>
+          </>
+        ) : (
+          <span className="muted">Open</span>
+        ),
     },
   ];
   return (

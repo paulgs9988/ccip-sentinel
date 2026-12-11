@@ -1,6 +1,7 @@
+import type { ReactNode } from "react";
 import { Link, useParams } from "react-router";
 import { useMessage } from "../api/queries";
-import type { EventRef, MessageDetail, TimelineEntry } from "../api/types";
+import type { EventRow, MessageDetail, TimelineEntry, TimelineKind } from "../api/types";
 import { useDocumentTitle } from "../app/hooks";
 import { ProvenanceBadge, Tag } from "../ui/Badge";
 import { Panel } from "../ui/Card";
@@ -13,69 +14,135 @@ import { ErrorState, Loading } from "../ui/States";
 import { StatusPill, toneOf } from "../ui/StatusPill";
 import { DataTable, EmptyRows, type Column } from "../ui/Table";
 import { Timeline, type TimelineItem } from "../ui/Timeline";
-import { EvidenceValue } from "./IncidentDetailPage";
 
-const STAGE_LABEL: Record<TimelineEntry["stage"], string> = {
-  sent: "Sent on source chain",
-  source_finalized: "Source block finalized",
-  committed: "Committed on destination chain",
-  executed: "Executed on destination chain",
+const KIND_LABEL: Record<TimelineKind, string> = {
+  send: "Sent on source chain",
+  source_finality: "Source finality reached",
+  commit: "Committed on destination chain",
+  verification: "Verified off-chain",
+  execution: "Execution on destination chain",
 };
 
 function chainName(m: MessageDetail, selector: string | undefined): string {
   if (!selector) return "";
-  if (selector === m.source.selector) return m.source.displayName;
-  if (selector === m.dest.selector) return m.dest.displayName;
+  if (selector === m.source.selector) return m.source.displayName ?? selector;
+  if (selector === m.dest.selector) return m.dest.displayName ?? selector;
   return selector;
 }
 
+function ruleInputs(t: TimelineEntry): { label: string; value: ReactNode }[] {
+  const r = t.sourceReady;
+  if (!r) return [];
+  const f = r.inputs.requestedFinality;
+  return [
+    { label: "Send block", value: <span className="num">{formatInt(r.inputs.sendBlockNumber)}</span> },
+    { label: "Requested finality", value: f.mode === "depth" ? `${formatInt(f.depth)} blocks` : humanize(f.mode) },
+    { label: "Condition met", value: r.readyBy ? humanize(r.readyBy) : "Not yet" },
+    { label: "Recorded block", value: r.readyBlockNumber !== null ? <span className="num">{formatInt(r.readyBlockNumber)}</span> : "–" },
+    {
+      label: "Finality policy",
+      value: `${humanize(r.inputs.finalityPolicy.mode)} (${r.inputs.finalityPolicy.source === "preset" ? "built-in preset" : "set by the operator"})`,
+    },
+    { label: "Source chain time", value: r.readyHeadTime ? <RelativeTime iso={r.readyHeadTime} focusable /> : "–" },
+    { label: "Service time", value: r.readyObservedAt ? <RelativeTime iso={r.readyObservedAt} focusable /> : "–" },
+    { label: "Seen happening", value: readinessText(r) },
+  ];
+}
+
+/** Says in words whether the readiness time is exact or only an upper bound (ARCHITECTURE.md 22.3). */
+export function readinessText(r: NonNullable<TimelineEntry["sourceReady"]>): string {
+  if (!r.ready) return "Not ready yet";
+  return r.witnessed
+    ? "Witnessed: the service saw the message become ready"
+    : "Not witnessed: already ready when the service looked, so the time is an upper bound";
+}
+
 function timelineItems(m: MessageDetail): TimelineItem[] {
-  return m.timeline.map((t) => ({
-    id: t.stage,
-    title: STAGE_LABEL[t.stage],
-    tone: toneOf(t.status),
-    statusLabel: humanize(t.status),
+  return m.timeline.map((t, i) => ({
+    id: `${t.kind}-${i}`,
+    title: KIND_LABEL[t.kind],
+    tone: t.canonical ? toneOf(t.status) : "warn",
+    statusLabel: t.canonical ? humanize(t.status) : `${humanize(t.status)}, reorged out`,
     meta: (
       <>
-        <ProvenanceBadge provenance={t.provenance} rule={t.rule?.id} />
+        {t.provenance ? <ProvenanceBadge provenance={t.provenance} rule={t.sourceReady?.rule} /> : <Tag>Not observable</Tag>}
+        {t.sourceReady?.ready ? <Tag tone={t.sourceReady.witnessed ? "neutral" : "warn"}>{t.sourceReady.witnessed ? "Witnessed" : "Not witnessed, upper bound"}</Tag> : null}
+        {t.anomaly ? <Tag tone="warn">Not counted: {humanize(t.anomaly)}</Tag> : null}
         {t.at ? <RelativeTime iso={t.at} focusable /> : null}
       </>
     ),
     children: (
       <>
         <p>{t.detail}</p>
-        {t.txHash || t.blockNumber !== undefined ? (
+        {t.ref ? (
           <p className="timeline__ref">
-            {chainName(m, t.chainSelector)}
-            {t.blockNumber !== undefined ? (
-              <>
-                , block <span className="num">{formatInt(t.blockNumber)}</span>
-                {t.logIndex !== undefined ? <> log {t.logIndex}</> : null}
-              </>
-            ) : null}
-            {t.txHash ? (
-              <>
-                , transaction <CopyableHash value={t.txHash} label={`${STAGE_LABEL[t.stage].toLowerCase()} transaction hash`} />
-              </>
-            ) : null}
+            {chainName(m, t.ref.chainSelector)}, block <span className="num">{formatInt(t.ref.blockNumber)}</span> log {t.ref.logIndex}, transaction{" "}
+            <CopyableHash value={t.ref.txHash} label={`${KIND_LABEL[t.kind].toLowerCase()} transaction hash`} />
+            {t.final === false ? <span className="muted"> (not final)</span> : null}
           </p>
-        ) : t.chainSelector ? (
-          <p className="timeline__ref muted">On {chainName(m, t.chainSelector)}</p>
         ) : null}
-        {t.rule ? (
+        {t.sourceReady ? (
           <details className="rule">
             <summary>
-              Rule <code className="code">{t.rule.id}</code>
+              Rule <code className="code">{t.sourceReady.rule}</code>
             </summary>
-            <p>{t.rule.description}</p>
-            {t.rule.inputs.length ? (
-              <KeyValueList items={t.rule.inputs.map((e) => ({ label: e.label, value: <EvidenceValue item={e} /> }))} />
-            ) : null}
+            <KeyValueList items={ruleInputs(t)} />
           </details>
         ) : null}
       </>
     ),
   }));
+}
+
+function Expectations({ m }: { m: MessageDetail }) {
+  const e = m.expectations;
+  const d = e.inputs.destination;
+  const when = (iso: string | null) => (iso ? <RelativeTime iso={iso} focusable /> : "–");
+  const base =
+    e.base === null ? (
+      "–"
+    ) : (
+      <>
+        {when(e.base)} {e.baseWitnessed ? "(witnessed)" : "(not witnessed: an upper bound, the message may have waited longer)"}
+      </>
+    );
+  return (
+    <div className="expectations">
+      <h3 className="subhead">Lateness</h3>
+      <KeyValueList
+        items={[
+          { label: "Assessment", value: e.reason === "assessed" ? "Assessed" : `Not assessed: ${humanize(e.reason)}` },
+          { label: "Clock started", value: base },
+          { label: "Execution due", value: when(e.executionDue) },
+          { label: "Stalled at", value: when(e.stalledAt) },
+          {
+            label: "Thresholds",
+            value: `${formatDuration(e.inputs.delayedAfterSeconds)} delayed, ${formatDuration(e.inputs.stalledAfterSeconds)} stalled`,
+          },
+          { label: "Destination", value: d.indexed ? humanize(d.status ?? "unknown") : "Not indexed" },
+          { label: "Destination seen until", value: d.seenUntil ? when(d.seenUntil) : "Cannot say" },
+          {
+            label: "Destination coverage",
+            value: (
+              <>
+                {d.coverageFrom ? when(d.coverageFrom) : "Unknown"}
+                {d.catchingUp ? " (catching up)" : null}
+                {d.incomplete ? " (a known hole in the record of executions)" : null}
+              </>
+            ),
+          },
+          {
+            label: "Rule",
+            value: (
+              <>
+                <ProvenanceBadge provenance={e.provenance} rule={e.rule} /> <code className="code">{e.rule}</code>
+              </>
+            ),
+          },
+        ]}
+      />
+    </div>
+  );
 }
 
 export function MessageDetailPage() {
@@ -86,7 +153,7 @@ export function MessageDetailPage() {
   if (message.isError) return <ErrorState error={message.error} onRetry={() => void message.refetch()} context="Message" />;
   const m = message.data;
 
-  const eventColumns: Column<EventRef>[] = [
+  const eventColumns: Column<EventRow>[] = [
     { id: "event", header: "Event", cell: (e) => <code className="code">{e.eventName}</code> },
     { id: "chain", header: "Chain", cell: (e) => chainName(m, e.chainSelector) },
     { id: "block", header: "Block", align: "end", sortValue: (e) => e.blockNumber, cell: (e) => <span className="num">{formatInt(e.blockNumber)}</span> },
@@ -99,6 +166,7 @@ export function MessageDetailPage() {
       header: "Canonical",
       cell: (e) => (e.canonical ? <StatusPill value="canonical" tone="ok" label="Canonical" /> : <StatusPill value="orphaned" tone="warn" label="Reorged out" />),
     },
+    { id: "final", header: "Final", cell: (e) => (e.final ? "Yes" : "No") },
   ];
 
   return (
@@ -131,61 +199,76 @@ export function MessageDetailPage() {
       <div className="grid grid--detail">
         <Panel title="Lifecycle">
           <Timeline items={timelineItems(m)} label="Message lifecycle" />
-          {m.expectations ? (
-            <div className="expectations">
-              <h3 className="subhead">Expected deadlines</h3>
-              <KeyValueList
-                items={[
-                  { label: "Source finality by", value: m.expectations.sourceFinalityBy ? <RelativeTime iso={m.expectations.sourceFinalityBy} focusable /> : "–" },
-                  { label: "Commit by", value: m.expectations.commitBy ? <RelativeTime iso={m.expectations.commitBy} focusable /> : "–" },
-                  { label: "Execution by", value: m.expectations.executionBy ? <RelativeTime iso={m.expectations.executionBy} focusable /> : "–" },
-                  { label: "Rules", value: m.expectations.ruleIds.map((r) => <code key={r} className="code">{r} </code>) },
-                ]}
-              />
-            </div>
-          ) : null}
+          <Expectations m={m} />
         </Panel>
         <Panel title="Message">
           <KeyValueList
             items={[
               { label: "Message id", value: <CopyableHash value={m.messageId} label="message id" full /> },
               { label: "Lane", value: <code className="code">{m.laneId}</code> },
-              { label: "Sequence", value: <span className="num">{formatInt(m.sequenceNumber)}</span> },
-              { label: "Sender", value: <CopyableHash value={m.sender} label="sender address" /> },
-              { label: "Receiver", value: <CopyableHash value={m.receiver} label="receiver address" /> },
-              { label: "Sent", value: <RelativeTime iso={m.sentAt} focusable /> },
-              { label: "Source transaction", value: <CopyableHash value={m.sourceTxHash} label="source transaction hash" /> },
+              { label: "Version", value: `CCIP ${m.version}` },
+              { label: "Sequence", value: m.sequenceNumber !== null ? <span className="num">{formatInt(m.sequenceNumber)}</span> : "Unknown" },
+              { label: "Sender", value: m.sender ? <CopyableHash value={m.sender} label="sender address" /> : <span className="muted">Send not observed</span> },
+              { label: "Receiver", value: m.receiver ? <CopyableHash value={m.receiver} label="receiver address" /> : <span className="muted">Unknown</span> },
+              { label: "Sent", value: m.sentAt ? <RelativeTime iso={m.sentAt} focusable /> : <span className="muted">Not observed</span> },
+              {
+                label: "Source transaction",
+                value: m.send ? <CopyableHash value={m.send.txHash} label="source transaction hash" /> : <span className="muted">Not observed</span>,
+              },
               {
                 label: "Destination transaction",
-                value: m.destTxHash ? <CopyableHash value={m.destTxHash} label="destination transaction hash" /> : <span className="muted">Not executed yet</span>,
+                value: m.execution ? <CopyableHash value={m.execution.txHash} label="destination transaction hash" /> : <span className="muted">Not executed yet</span>,
+              },
+              {
+                label: "Attempts",
+                value: <span className="num">{m.failedAttempts ? `${formatInt(m.attempts)} (${formatInt(m.failedAttempts)} failed)` : formatInt(m.attempts)}</span>,
               },
               {
                 label: "End to end",
-                value: m.endToEndSeconds !== undefined ? formatDuration(m.endToEndSeconds) : `${formatDuration(m.ageSeconds)} so far`,
+                value: m.latency.endToEnd ? formatDuration(m.latency.endToEnd.seconds) : "–",
               },
               {
-                label: "Fee",
-                value: (
-                  <>
-                    <span className="num">{m.feeAmount}</span> base units of <CopyableHash value={m.feeToken} label="fee token address" />
-                  </>
-                ),
+                label: "Source finality",
+                value: m.latency.sourceFinality
+                  ? formatDuration(m.latency.sourceFinality.seconds)
+                  : m.sourceReady?.ready && !m.sourceReady.witnessed
+                    ? "Not measured: readiness not witnessed"
+                    : "–",
               },
-              { label: "Data", value: `${formatInt(m.dataLength)} bytes` },
               {
-                label: "Token transfers",
-                value: m.tokenTransfers.length ? (
-                  <ul className="plain-list">
-                    {m.tokenTransfers.map((t, i) => (
-                      <li key={i}>
-                        <span className="num">{t.amount}</span> of <CopyableHash value={t.token} label="token address" />
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  "None"
-                ),
+                label: "Ready to executed",
+                value: m.latency.executionAfterReady
+                  ? `${m.latency.executionAfterReady.lowerBound ? "at least " : ""}${formatDuration(m.latency.executionAfterReady.seconds)}`
+                  : "–",
               },
+              ...(m.sendDetails
+                ? [
+                    {
+                      label: "Fee",
+                      value: (
+                        <>
+                          <span className="num">{m.sendDetails.feeAmount}</span> base units of <CopyableHash value={m.sendDetails.feeToken} label="fee token address" />
+                        </>
+                      ),
+                    },
+                    { label: "Data", value: m.sendDetails.payloadLength !== null ? `${formatInt(m.sendDetails.payloadLength)} bytes` : "Unknown" },
+                    {
+                      label: "Token transfers",
+                      value: m.sendDetails.tokenTransfers.length ? (
+                        <ul className="plain-list">
+                          {m.sendDetails.tokenTransfers.map((t, i) => (
+                            <li key={i}>
+                              <span className="num">{t.amount}</span> of <CopyableHash value={t.destToken} label="token address" />
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        "None"
+                      ),
+                    },
+                  ]
+                : []),
+              ...(m.anomalies.length ? [{ label: "Anomalies", value: m.anomalies.map(humanize).join(", ") }] : []),
               { label: "Updated", value: <RelativeTime iso={m.updatedAt} focusable /> },
             ]}
           />
@@ -196,7 +279,7 @@ export function MessageDetailPage() {
           label="On-chain events"
           columns={eventColumns}
           rows={m.events}
-          rowKey={(e) => `${e.chainSelector}/${e.blockHash}/${e.logIndex}`}
+          rowKey={(e) => `${e.chainSelector}/${e.blockHash}/${e.logIndex}/${e.rootIndex ?? ""}`}
           status="success"
           rowTone={(e) => (e.canonical ? undefined : "warn")}
           empty={<EmptyRows title="No events recorded" />}

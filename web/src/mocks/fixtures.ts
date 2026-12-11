@@ -3,7 +3,7 @@ import type {
   Chain,
   ChainRef,
   DataSource,
-  EventRef,
+  EventRow,
   Incident,
   IncidentKind,
   Lane,
@@ -11,14 +11,23 @@ import type {
   MessageFlag,
   MessageState,
   MessageSummary,
+  MessageVersion,
   Provider,
+  Ramp,
   ReconciliationRun,
   Reorg,
   Severity,
+  SourceReadiness,
   SyncStream,
   TimelineEntry,
+  components,
 } from "../api/types";
+import { INCIDENT_KINDS } from "../api/types";
 import { itemAt, createRng, type Rng } from "./rng";
+
+const ALL_KINDS = INCIDENT_KINDS;
+
+type Schemas = components["schemas"];
 
 /**
  * Deterministic fixture data for the mock API. The same seed and clock always
@@ -33,30 +42,31 @@ export interface FixtureOptions {
   messageCount?: number;
 }
 
-interface MessageTiming {
-  finalitySec: number;
-  commitSec: number;
-  execSec: number;
-  sourceBlock: number;
-  commitBlock: number | undefined;
-  execBlock: number | undefined;
-  commitTxHash: string | undefined;
-  failureReason: string | undefined;
+/** Times of a message in epoch milliseconds, for windows and latency statistics (ARCHITECTURE.md 28.4). */
+export interface MessageTimes {
+  sentAt: number | null;
+  /** The source chain's head time when the message was recorded ready. */
+  readyHeadTime: number | null;
+  readyWitnessed: boolean;
+  committedAt: number | null;
+  executedAt: number | null;
+  orderingTime: number;
 }
+
+export type DestinationView = Schemas["DestinationView"];
 
 export interface MockMessage {
   summary: MessageSummary;
-  timing: MessageTiming;
-  feeToken: string;
-  feeAmount: string;
-  dataLength: number;
-  tokenTransfers: { token: string; amount: string }[];
+  detail: MessageDetail;
+  times: MessageTimes;
 }
 
 export interface Fixtures {
   now: number;
   startedAt: number;
   chains: Chain[];
+  /** How far the service has seen each chain, by selector (ARCHITECTURE.md 25.1). */
+  views: Record<string, DestinationView>;
   providers: Provider[];
   sync: SyncStream[];
   reorgs: Reorg[];
@@ -64,7 +74,7 @@ export interface Fixtures {
   lanes: Lane[];
   messages: MockMessage[];
   incidents: Incident[];
-  alertRules: AlertRule[];
+  alertRules: Schemas["AlertRuleList"];
 }
 
 export const DEFAULT_SEED = 20260115;
@@ -95,13 +105,13 @@ const CHAIN_SEEDS: ChainSeed[] = [
     chainId: 1,
     selector: "5009297550715157269",
     name: "ethereum-mainnet",
-    displayName: "Ethereum Mainnet",
+    displayName: "Ethereum",
     networkType: "mainnet",
     dataSource: "live",
     blockTimeSec: 12,
     head: 21_400_000,
     finalityLagBlocks: 64,
-    finality: { mode: "tag", safeTag: true, source: "Finalized block tag reported by the node (proof-of-stake checkpoints)" },
+    finality: { mode: "tag", safeTag: true, source: "preset" },
     finalitySec: 900,
     status: "live",
   },
@@ -115,22 +125,22 @@ const CHAIN_SEEDS: ChainSeed[] = [
     blockTimeSec: 0.25,
     head: 301_250_000,
     finalityLagBlocks: 4_000,
-    finality: { mode: "tag", safeTag: true, source: "Finalized block tag; follows the parent chain's finality of batch postings" },
+    finality: { mode: "tag", safeTag: true, source: "preset" },
     finalitySec: 1_080,
     status: "live",
   },
   {
-    chainId: 8453,
-    selector: "15971525489660198786",
-    name: "base-mainnet",
-    displayName: "Base",
+    chainId: 43114,
+    selector: "6433500567565415381",
+    name: "avalanche-mainnet",
+    displayName: "Avalanche C-Chain",
     networkType: "mainnet",
     dataSource: "live",
-    blockTimeSec: 2,
-    head: 24_800_000,
-    finalityLagBlocks: 500,
-    finality: { mode: "tag", tagOffset: 10, safeTag: true, source: "Finalized block tag with a 10-block safety margin (node configuration)" },
-    finalitySec: 1_020,
+    blockTimeSec: 1,
+    head: 54_800_000,
+    finalityLagBlocks: 3,
+    finality: { mode: "tag", tagOffset: 2, safeTag: false, source: "preset" },
+    finalitySec: 10,
     status: "live",
   },
   {
@@ -142,9 +152,9 @@ const CHAIN_SEEDS: ChainSeed[] = [
     dataSource: "live",
     blockTimeSec: 2,
     head: 66_900_000,
-    finalityLagBlocks: 128,
-    finality: { mode: "depth", depth: 128, safeTag: false, source: "Fixed confirmation depth from node configuration" },
-    finalitySec: 260,
+    finalityLagBlocks: 500,
+    finality: { mode: "depth", depth: 500, safeTag: false, source: "preset" },
+    finalitySec: 1_000,
     status: "degraded",
     statusReason: "Two of three providers are rate limited or have an open circuit.",
   },
@@ -158,7 +168,7 @@ const CHAIN_SEEDS: ChainSeed[] = [
     blockTimeSec: 1,
     head: 48_200,
     finalityLagBlocks: 2,
-    finality: { mode: "depth", depth: 2, safeTag: false, source: "Local development chain configuration" },
+    finality: { mode: "tag", safeTag: true, source: "configured" },
     finalitySec: 2,
     status: "live",
   },
@@ -172,25 +182,34 @@ const CHAIN_SEEDS: ChainSeed[] = [
     blockTimeSec: 1,
     head: 47_950,
     finalityLagBlocks: 2,
-    finality: { mode: "depth", depth: 2, safeTag: false, source: "Local development chain configuration" },
+    finality: { mode: "tag", safeTag: true, source: "configured" },
     finalitySec: 2,
     status: "syncing",
     statusReason: "Backfill of historical blocks is in progress.",
   },
 ];
 
-const LANE_PAIRS: [number, number][] = [
-  [0, 1],
-  [1, 0],
-  [0, 2],
-  [2, 0],
-  [0, 3],
-  [3, 0],
-  [1, 2],
-  [2, 3],
-  [4, 5],
-  [5, 4],
+/** A chain the mock does not index: only its selector is known. */
+const UNINDEXED_SELECTOR = "124615329519749607";
+
+/** Lanes by index into CHAIN_SEEDS; -1 is the chain that is not indexed. */
+const LANE_PAIRS: { s: number; d: number; version: MessageVersion }[] = [
+  { s: 0, d: 1, version: "2.0" },
+  { s: 1, d: 0, version: "2.0" },
+  { s: 0, d: 2, version: "2.0" },
+  { s: 2, d: 0, version: "2.0" },
+  { s: 0, d: 3, version: "2.0" },
+  { s: 3, d: 0, version: "2.0" },
+  { s: 1, d: 2, version: "2.0" },
+  { s: -1, d: 0, version: "1.6" },
+  { s: 0, d: -1, version: "1.6" },
+  { s: 4, d: 5, version: "1.6" },
+  { s: 5, d: 4, version: "1.6" },
 ];
+
+const DELAYED_AFTER_SEC = 900;
+const STALLED_AFTER_SEC = 7_200;
+const MANUAL_THRESHOLD_SEC = 28_800;
 
 function blockAt(seed: ChainSeed, now: number, ms: number): number {
   return Math.max(1, seed.head - Math.round((now - ms) / 1000 / seed.blockTimeSec));
@@ -199,13 +218,15 @@ function blockAt(seed: ChainSeed, now: number, ms: number): number {
 function chainRef(chain: Chain): ChainRef {
   return {
     selector: chain.selector,
+    indexed: true,
+    chainId: chain.chainId,
     name: chain.name,
     displayName: chain.displayName,
-    chainId: chain.chainId,
     dataSource: chain.dataSource,
-    indexed: true,
   };
 }
+
+const UNINDEXED_REF: ChainRef = { selector: UNINDEXED_SELECTOR, indexed: false, chainId: null, name: null, displayName: null, dataSource: null };
 
 function buildChains(rng: Rng, now: number, force?: DataSource): Chain[] {
   return CHAIN_SEEDS.map((s, i) => {
@@ -244,6 +265,31 @@ function buildChains(rng: Rng, now: number, force?: DataSource): Chain[] {
     if (s.status === "syncing") delete chain.verifiedThrough;
     return chain;
   });
+}
+
+/**
+ * How far the mock has seen each chain. The chains cover the cases of ARCHITECTURE.md 25.1: seen in full, a live stream
+ * that began recently, a chain catching up, a chain that is not live, and one with a known hole.
+ */
+function buildViews(now: number, chains: Chain[]): Record<string, DestinationView> {
+  const out: Record<string, DestinationView> = {};
+  chains.forEach((c, i) => {
+    const live = c.status === "live";
+    const headMs = c.head ? Date.parse(c.head.timestamp) : null;
+    const liveFrom = iso(now - (i === 1 ? 20 : 72) * 3_600_000);
+    const catchingUp = i === 2;
+    out[c.selector] = {
+      indexed: true,
+      status: c.status,
+      seenUntil: live && headMs !== null ? iso(headMs - 3_000) : null,
+      seenAt: live && headMs !== null ? iso(now - 1_000) : null,
+      liveFrom,
+      coverageFrom: catchingUp ? iso(now - 2 * 3_600_000) : liveFrom,
+      catchingUp,
+      incomplete: i === 4,
+    };
+  });
+  return out;
 }
 
 function buildProviders(rng: Rng, now: number, chains: Chain[]): Provider[] {
@@ -317,7 +363,7 @@ function buildSync(rng: Rng, now: number, chains: Chain[]): SyncStream[] {
       dataSource: c.dataSource,
       stream: "live",
       kind: "live",
-      fromBlock: head - rng.int(20_000, 80_000),
+      fromBlock: Math.max(1, head - rng.int(20_000, 80_000)),
       toBlock: null,
       nextBlock: c.ingest.nextBlock,
       status: c.status === "halted" ? "halted" : "active",
@@ -328,7 +374,7 @@ function buildSync(rng: Rng, now: number, chains: Chain[]): SyncStream[] {
     });
     if (i % 2 === 1 || c.status === "syncing") {
       const from = Math.max(1, head - rng.int(200_000, 900_000));
-      const to = head - rng.int(80_000, 120_000);
+      const to = Math.max(from, head - rng.int(80_000, 120_000));
       const complete = i === 1;
       const halted = i === 3;
       const pct = complete ? 100 : halted ? 41.7 : Math.round(rng.next() * 900) / 10;
@@ -363,9 +409,9 @@ function buildReorgs(rng: Rng, now: number, chains: Chain[]): Reorg[] {
     const at = now - rng.int(5, 72 * 60) * 60_000;
     const beyond = n === 3;
     const depth = beyond ? seed.finalityLagBlocks + 6 : rng.int(1, ci === 3 ? 12 : 3);
-    const oldTipNum = blockAt(seed, now, at);
+    const oldTipNum = Math.max(depth + 1, blockAt(seed, now, at));
     const reorg: Reorg = {
-      id: `reorg-${String(n + 1).padStart(4, "0")}`,
+      id: String(n + 1),
       chainSelector: c.selector,
       chainId: c.chainId,
       dataSource: c.dataSource,
@@ -387,13 +433,13 @@ function buildReconciliations(rng: Rng, now: number, chains: Chain[]): Reconcili
   const out: ReconciliationRun[] = [];
   for (let n = 0; n < 60; n++) {
     const c = rng.pick(chains);
-    const to = (c.finalized?.number ?? 1000) - n * 1000;
+    const to = Math.max(1_000, (c.finalized?.number ?? 1000) - n * 1000);
     const stored = rng.int(40, 400);
     // One run that could not be confirmed and one that was repaired; the rest match.
     const outcome: ReconciliationRun["outcome"] = n === 7 ? "inconclusive" : n === 23 ? "repaired" : "match";
     const missing = outcome === "match" ? 0 : rng.int(1, 3);
     out.push({
-      id: `recon-${String(n + 1).padStart(4, "0")}`,
+      id: String(n + 1),
       chainSelector: c.selector,
       chainId: c.chainId,
       dataSource: c.dataSource,
@@ -410,223 +456,594 @@ function buildReconciliations(rng: Rng, now: number, chains: Chain[]): Reconcili
   return out.sort((a, b) => b.checkedAt.localeCompare(a.checkedAt));
 }
 
-const STATE_WEIGHTS: [MessageState, number][] = [
-  ["executed", 0.58],
-  ["committed", 0.13],
-  ["source_finalized", 0.1],
-  ["sent", 0.12],
-  ["failed", 0.07],
-];
-
-function pickState(rng: Rng): MessageState {
-  let r = rng.next();
-  for (const [s, w] of STATE_WEIGHTS) {
-    if (r < w) return s;
-    r -= w;
-  }
-  return "executed";
+interface LaneInfo {
+  lane: Lane;
+  src: ChainSeed | undefined;
+  dst: ChainSeed | undefined;
+  srcChain: Chain | undefined;
+  dstChain: Chain | undefined;
 }
 
-function buildMessages(rng: Rng, now: number, chains: Chain[], lanes: Lane[], count: number): MockMessage[] {
-  const out: MockMessage[] = [];
-  const seqByLane = new Map<string, number>();
-  for (let n = 0; n < count; n++) {
-    const lane = itemAt(lanes, n % lanes.length);
-    const si = chains.findIndex((c) => c.selector === lane.source.selector);
-    const di = chains.findIndex((c) => c.selector === lane.dest.selector);
-    const src = itemAt(CHAIN_SEEDS, si);
-    const dst = itemAt(CHAIN_SEEDS, di);
-    // Guarantee every state appears at least once, then follow the weights.
-    const state = n < STATE_WEIGHTS.length ? itemAt(STATE_WEIGHTS, n)[0] : pickState(rng);
-    const finalitySec = Math.round(src.finalitySec * (0.85 + rng.next() * 0.4));
-    const commitSec = rng.int(40, 600);
-    const execSec = rng.int(8, 240);
-    const total = finalitySec + commitSec + execSec;
-    let ageSec: number;
-    const flags: MessageFlag[] = [];
-    switch (state) {
-      case "sent":
-        ageSec = rng.int(5, Math.max(6, finalitySec - 5));
-        if (rng.chance(0.1)) flags.push("reorged");
-        break;
-      case "source_finalized":
-        ageSec = finalitySec + rng.int(5, commitSec);
-        if (ageSec > finalitySec + 1_200) flags.push("delayed");
-        break;
-      case "committed": {
-        const stalled = rng.chance(0.25);
-        ageSec = stalled ? total + rng.int(3_600, 20_000) : finalitySec + commitSec + rng.int(1, execSec);
-        if (stalled) flags.push("stalled", "manual_execution_eligible");
-        else if (rng.chance(0.2)) flags.push("delayed");
-        break;
+/** lane-status/v1 (ARCHITECTURE.md 21.3): the conclusions a side's gates support. */
+export function sideStatus(
+  role: "onramp" | "offramp",
+  gates: Schemas["LaneGates"],
+  blockNumber: number,
+  checkedAt: string,
+  unknownReason: string | null = null,
+): Schemas["LaneSideStatus"] {
+  const config = role === "onramp" ? [gates.enabled, gates.feeQuoterEnabled] : [gates.enabled];
+  const curses = [gates.cursed, gates.globallyCursed, gates.routerCursed];
+  return {
+    provenance: "inferred",
+    rule: "lane-status/v1",
+    gates,
+    enabled: config.includes(false) ? "disabled" : config.includes(null) ? "unknown" : "enabled",
+    cursed: curses.includes(true) ? "cursed" : curses.includes(null) ? "unknown" : "not_cursed",
+    blockNumber,
+    checkedAt,
+    unknownReason,
+  };
+}
+
+function buildLanes(rng: Rng, now: number, chains: Chain[]): LaneInfo[] {
+  return LANE_PAIRS.map(({ s, d, version }, laneIndex) => {
+    const srcChain = s < 0 ? undefined : itemAt(chains, s);
+    const dstChain = d < 0 ? undefined : itemAt(chains, d);
+    const source = srcChain ? chainRef(srcChain) : UNINDEXED_REF;
+    const dest = dstChain ? chainRef(dstChain) : UNINDEXED_REF;
+    const sides = [srcChain, dstChain].filter((c): c is Chain => c !== undefined);
+    const ds: DataSource = sides.some((c) => c.dataSource === "simulated") ? "simulated" : "live";
+    const watched = srcChain !== undefined && dstChain !== undefined;
+    const status = (chain: Chain, role: "onramp" | "offramp"): Ramp["status"] => {
+      if (!watched) return null;
+      const gates: Schemas["LaneGates"] = {
+        enabled: true,
+        feeQuoterEnabled: role === "onramp" ? true : null,
+        cursed: false,
+        globallyCursed: false,
+        routerCursed: false,
+      };
+      let reason: string | null = null;
+      // One lane is disabled on its OffRamp side, and one has a gate that could not be read.
+      if (laneIndex === 6 && role === "offramp") gates.enabled = false;
+      if (laneIndex === 2 && role === "onramp") {
+        gates.routerCursed = null;
+        reason = "routerCursed: the contract the Router asks about a global curse is not known";
       }
-      case "failed":
-        ageSec = total + rng.int(60, 80_000);
-        flags.push("manual_execution_eligible");
-        break;
-      default:
-        ageSec = total + rng.int(0, 86_000);
-        if (rng.chance(0.06)) flags.push("delayed");
-    }
-    const sentAtMs = now - ageSec * 1000;
-    const seq = (seqByLane.get(lane.id) ?? 1_000) + 1;
-    seqByLane.set(lane.id, seq);
-    const executed = state === "executed";
-    const committedOrLater = state === "committed" || executed || state === "failed";
-    const sourceTxHash = rng.hex(32);
-    const destTxHash = executed || state === "failed" ? rng.hex(32) : undefined;
-    const commitAtMs = sentAtMs + (finalitySec + commitSec) * 1000;
-    const execAtMs = commitAtMs + execSec * 1000;
-    const summary: MessageSummary = {
-      messageId: rng.hex(32),
-      source: lane.source,
-      dest: lane.dest,
-      laneId: lane.id,
-      dataSource: lane.dataSource,
-      sequenceNumber: seq,
-      state,
-      stateProvenance: state === "source_finalized" ? "inferred" : "observed",
-      flags,
-      sender: rng.hex(20),
-      receiver: rng.hex(20),
-      sentAt: iso(sentAtMs),
-      sourceTxHash,
-      tokenTransferCount: rng.chance(0.45) ? rng.int(1, 2) : 0,
-      ageSeconds: ageSec,
-      updatedAt: iso(executed ? execAtMs : committedOrLater ? commitAtMs : sentAtMs + Math.min(ageSec, finalitySec) * 1000),
+      return sideStatus(role, gates, chain.head?.number ?? 0, iso(now - rng.int(5, 60) * 1000), reason);
     };
-    if (destTxHash) summary.destTxHash = destTxHash;
-    if (executed) summary.endToEndSeconds = total;
-    const transfers = Array.from({ length: summary.tokenTransferCount }, () => ({
-      token: rng.hex(20),
-      amount: String(rng.int(1, 5_000) * 10 ** rng.int(0, 6)),
-    }));
-    out.push({
-      summary,
-      timing: {
-        finalitySec,
-        commitSec,
-        execSec,
-        sourceBlock: blockAt(src, now, sentAtMs),
-        commitBlock: committedOrLater ? blockAt(dst, now, commitAtMs) : undefined,
-        execBlock: destTxHash ? blockAt(dst, now, execAtMs) : undefined,
-        commitTxHash: committedOrLater ? rng.hex(32) : undefined,
-        failureReason: state === "failed" ? "Receiver reverted: execution ran out of gas" : undefined,
-      },
-      feeToken: rng.hex(20),
-      feeAmount: String(rng.int(100, 9_000) * 10 ** 11),
-      dataLength: rng.pick([0, 32, 64, 96, 128, 256]),
-      tokenTransfers: transfers,
+    const ramp = (chain: Chain, type: "OnRamp" | "OffRamp"): Ramp => ({
+      address: rng.hex(20),
+      chainSelector: chain.selector,
+      typeAndVersion: `${type} ${version}.0`,
+      family: version,
+      supported: true,
+      unsupportedReason: null,
+      active: true,
+      confirmed: true,
+      status: status(chain, type === "OnRamp" ? "onramp" : "offramp"),
     });
-  }
-  return out.sort((a, b) => b.summary.sentAt.localeCompare(a.summary.sentAt) || a.summary.messageId.localeCompare(b.summary.messageId));
-}
-
-function buildLanes(rng: Rng, chains: Chain[]): Lane[] {
-  return LANE_PAIRS.map(([s, d]) => {
-    const src = itemAt(chains, s);
-    const dst = itemAt(chains, d);
-    const ds: DataSource = src.dataSource === "simulated" || dst.dataSource === "simulated" ? "simulated" : "live";
-    return {
-      id: `${src.selector}-${dst.selector}`,
-      source: chainRef(src),
-      dest: chainRef(dst),
+    const onRamps: Ramp[] = srcChain ? [ramp(srcChain, "OnRamp")] : [];
+    const offRamps: Ramp[] = dstChain ? [ramp(dstChain, "OffRamp")] : [];
+    // A CCIP 1.5 ramp the Router no longer names, and a new OffRamp that is not confirmed yet (ARCHITECTURE.md 21.1).
+    if (laneIndex === 0 && srcChain) {
+      onRamps.push({
+        address: rng.hex(20),
+        chainSelector: srcChain.selector,
+        typeAndVersion: "EVM2EVMOnRamp 1.5.0",
+        family: null,
+        supported: false,
+        unsupportedReason: "older_version",
+        active: false,
+        confirmed: true,
+        status: null,
+      });
+    }
+    if (laneIndex === 1 && dstChain) offRamps.push({ ...ramp(dstChain, "OffRamp"), confirmed: false, status: null });
+    const lane: Lane = {
+      id: `${source.selector}-${dest.selector}`,
+      source,
+      dest,
       dataSource: ds,
-      enabled: true,
-      onRamp: { address: rng.hex(20), typeAndVersion: "OnRamp 1.6.0" },
-      offRamp: { address: rng.hex(20), typeAndVersion: "OffRamp 1.6.0" },
-      stats: { windowSeconds: 86_400, messages: 0, pending: 0, failed: 0 },
+      versions: [version],
+      onRamps,
+      offRamps,
+      counts: { windowSeconds: 86_400, messages: 0, notExecuted: 0, failed: 0, delayed: { count: 0, lowerBound: false }, endToEnd: null },
+    };
+    return {
+      lane,
+      src: s < 0 ? undefined : itemAt(CHAIN_SEEDS, s),
+      dst: d < 0 ? undefined : itemAt(CHAIN_SEEDS, d),
+      srcChain,
+      dstChain,
     };
   });
 }
 
-function fillLaneStats(lanes: Lane[], messages: MockMessage[]): void {
-  for (const lane of lanes) {
-    const ms = messages.filter((m) => m.summary.laneId === lane.id && m.summary.ageSeconds <= 86_400);
-    const durations = ms.flatMap((m) => (m.summary.endToEndSeconds !== undefined ? [m.summary.endToEndSeconds] : [])).sort((a, b) => a - b);
-    lane.stats = {
-      windowSeconds: 86_400,
-      messages: ms.length,
-      pending: ms.filter((m) => m.summary.state !== "executed" && m.summary.state !== "failed").length,
-      failed: ms.filter((m) => m.summary.state === "failed").length,
-    };
-    if (durations.length) {
-      lane.stats.p50Seconds = percentile(durations, 0.5);
-      lane.stats.p95Seconds = percentile(durations, 0.95);
-    }
-  }
+/** States that can be seen on a lane, given which of its chains are indexed and its version. */
+function possibleStates(info: LaneInfo): MessageState[] {
+  if (!info.srcChain) return ["failed", "executed"];
+  if (!info.dstChain) return ["sent", "source_finalized", "orphaned"];
+  const states: MessageState[] = ["sent", "source_finalized", "failed", "executed", "orphaned"];
+  if (info.lane.versions.includes("1.6")) states.push("committed");
+  return states;
 }
 
-export function percentile(sorted: number[], p: number): number {
-  if (sorted.length === 0) return 0;
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1));
-  return itemAt(sorted, idx);
-}
-
-const INCIDENT_TEMPLATES: { kind: IncidentKind; severity: Severity; title: (x: string) => string; summary: string }[] = [
-  { kind: "ingest_lag", severity: "warning", title: (c) => `${c} ingest is lagging`, summary: "Indexing is more than 50 blocks behind the chain head." },
-  { kind: "provider_outage", severity: "warning", title: (c) => `RPC provider down on ${c}`, summary: "A provider's circuit breaker is open after repeated failures." },
-  { kind: "deep_reorg", severity: "warning", title: (c) => `Deep reorg on ${c}`, summary: "A reorganisation replaced more blocks than the alert threshold." },
-  { kind: "reorg_beyond_finality", severity: "critical", title: (c) => `Reorg beyond finality on ${c}`, summary: "A block recorded as final was replaced. Ingestion of the chain halted until an operator intervenes." },
-  { kind: "reconciliation_mismatch", severity: "warning", title: (c) => `Reconciliation mismatch on ${c}`, summary: "A re-fetch of a finalized range found logs that were not stored." },
-  { kind: "lane_stalled", severity: "critical", title: (l) => `Lane ${l} is stalled`, summary: "No message on this lane has executed for longer than the threshold while messages are pending." },
-  { kind: "message_failed", severity: "warning", title: () => "Message execution failed", summary: "Execution on the destination chain reverted. The message is eligible for manual execution." },
-  { kind: "message_stalled", severity: "warning", title: () => "Message stalled after commit", summary: "The message was committed but has not executed within the expected time." },
-  { kind: "message_delayed", severity: "info", title: () => "Message delayed", summary: "The message is taking longer than the lane's usual latency." },
-  { kind: "chain_halted", severity: "critical", title: (c) => `${c} indexing halted`, summary: "Indexing stopped making progress." },
-  { kind: "head_stalled", severity: "warning", title: (c) => `${c} head has stopped advancing`, summary: "No provider has reported a new block for longer than the chain's expected block interval allows." },
-  { kind: "all_providers_down", severity: "critical", title: (c) => `All RPC providers down on ${c}`, summary: "No configured provider answered successfully within the window." },
+const STATE_WEIGHTS: [MessageState, number][] = [
+  ["executed", 0.55],
+  ["committed", 0.08],
+  ["source_finalized", 0.1],
+  ["sent", 0.12],
+  ["failed", 0.12],
+  ["orphaned", 0.03],
 ];
+
+function pickState(rng: Rng, allowed: MessageState[]): MessageState {
+  let r = rng.next();
+  for (const [s, w] of STATE_WEIGHTS) {
+    if (r < w) return allowed.includes(s) ? s : itemAt(allowed, allowed.length - 1);
+    r -= w;
+  }
+  return allowed.includes("executed") ? "executed" : itemAt(allowed, 0);
+}
+
+function buildMessages(rng: Rng, now: number, lanes: LaneInfo[], views: Record<string, DestinationView>, count: number): MockMessage[] {
+  const out: MockMessage[] = [];
+  const seqByLane = new Map<string, number>();
+  for (let n = 0; n < count; n++) {
+    // Every state appears at least once: the first messages take one state each on a lane that allows it.
+    const forced = n < STATE_WEIGHTS.length ? itemAt(STATE_WEIGHTS, n)[0] : undefined;
+    const fallback = itemAt(lanes, n % lanes.length);
+    const info = forced
+      ? (lanes.find((l, i) => i >= n % lanes.length && possibleStates(l).includes(forced)) ?? lanes.find((l) => possibleStates(l).includes(forced)) ?? fallback)
+      : fallback;
+    const state = forced ?? pickState(rng, possibleStates(info));
+    out.push(buildMessage(rng, now, info, views, state, seqByLane));
+  }
+  return out.sort(
+    (a, b) => b.summary.orderingTime.localeCompare(a.summary.orderingTime) || b.summary.messageId.localeCompare(a.summary.messageId),
+  );
+}
+
+/** The lateness judgement of ARCHITECTURE.md 25.1, as core.AssessMessage makes it. */
+export function assessReason(input: {
+  state: MessageState;
+  sentAt: number | null;
+  ready: boolean;
+  view: DestinationView | null;
+}): Schemas["AssessmentReason"] {
+  const { state, sentAt, ready, view } = input;
+  if (state === "executed") return "executed";
+  if (state === "orphaned") return "orphaned";
+  if (sentAt === null) return "send_not_observed";
+  if (!ready) return "not_ready";
+  if (!view || !view.indexed) return "destination_not_indexed";
+  if (view.status !== "live" || view.seenUntil === null || view.seenAt === null) return "destination_not_live";
+  if (view.incomplete) return "destination_incomplete";
+  if (view.liveFrom === null || sentAt < Date.parse(view.liveFrom)) return "before_coverage";
+  if (view.coverageFrom === null || sentAt < Date.parse(view.coverageFrom)) return "destination_catching_up";
+  return "assessed";
+}
+
+function buildMessage(
+  rng: Rng,
+  now: number,
+  info: LaneInfo,
+  views: Record<string, DestinationView>,
+  state: MessageState,
+  seqByLane: Map<string, number>,
+): MockMessage {
+  const { lane, src, dst, srcChain, dstChain } = info;
+  const version = itemAt(lane.versions, 0);
+  const v16 = version === "1.6";
+  const finalitySec = Math.round((src?.finalitySec ?? 600) * (0.85 + rng.next() * 0.4));
+  const commitSec = rng.int(40, 600);
+  const execSec = rng.int(8, 240);
+  const sendObserved = srcChain !== undefined;
+  const isReady = sendObserved && state !== "sent" && state !== "orphaned";
+  const hasCommit = v16 && dstChain !== undefined && (state === "committed" || state === "failed" || state === "executed") && rng.chance(0.9);
+  const attempted = state === "failed" || state === "executed";
+  const retried = state === "executed" && rng.chance(0.15);
+
+  let ageSec: number;
+  switch (state) {
+    case "sent":
+      ageSec = rng.int(5, Math.max(6, finalitySec - 5));
+      break;
+    case "source_finalized":
+    case "committed":
+      ageSec = finalitySec + (rng.chance(0.25) ? rng.int(STALLED_AFTER_SEC + 60, 20_000) : rng.int(5, DELAYED_AFTER_SEC + 900));
+      break;
+    case "orphaned":
+      ageSec = rng.int(30, 3_000);
+      break;
+    default:
+      ageSec = finalitySec + commitSec + execSec + rng.int(0, 86_000);
+  }
+  const sentAtMs = now - ageSec * 1000;
+  // Readiness is recorded on two clocks (ARCHITECTURE.md 22.3); most sends are witnessed, some were already ready when
+  // the service first looked, which makes both times upper bounds.
+  const witnessed = isReady && rng.chance(0.85);
+  const readyHeadMs = isReady ? sentAtMs + (finalitySec + (witnessed ? 0 : rng.int(60, 1_800))) * 1000 : null;
+  const readyObservedMs = readyHeadMs !== null ? readyHeadMs + rng.int(1, 4) * 1000 : null;
+  const commitAtMs = hasCommit ? sentAtMs + (finalitySec + commitSec) * 1000 : null;
+  const readyAtMs = readyHeadMs;
+  const execAtMs = attempted ? sentAtMs + (finalitySec + commitSec + execSec) * 1000 : null;
+  const failAtMs = retried && execAtMs !== null ? execAtMs - rng.int(60, 1_800) * 1000 : null;
+  const seq = (seqByLane.get(lane.id) ?? 1_000) + 1;
+  seqByLane.set(lane.id, seq);
+
+  const messageId = rng.hex(32);
+  const sender = sendObserved ? rng.hex(20) : null;
+  const receiver = sendObserved ? rng.hex(20) : null;
+  const canonical = state !== "orphaned";
+  const ref = (seed: ChainSeed, chain: Chain, ms: number, logIndex: number) => {
+    const block = blockAt(seed, now, ms);
+    return {
+      chainSelector: chain.selector,
+      blockNumber: block,
+      blockHash: rng.hex(32),
+      logIndex,
+      txHash: rng.hex(32),
+      final: canonical && block <= (chain.finalized?.number ?? 0),
+    };
+  };
+  const sendRef = src && srcChain ? ref(src, srcChain, sentAtMs, rng.int(0, 80)) : null;
+  const commitRef = dst && dstChain && commitAtMs !== null ? ref(dst, dstChain, commitAtMs, rng.int(0, 40)) : null;
+  const failRef = dst && dstChain && failAtMs !== null ? ref(dst, dstChain, failAtMs, rng.int(0, 120)) : null;
+  const execRef = dst && dstChain && execAtMs !== null ? ref(dst, dstChain, execAtMs, rng.int(0, 120)) : null;
+  const offRamp = lane.offRamps[0]?.address ?? rng.hex(20);
+  const onRamp = lane.onRamps[0]?.address ?? rng.hex(20);
+  const success = state === "executed";
+
+  const sourceReady: SourceReadiness | null =
+    sendRef && src && srcChain
+      ? {
+          provenance: "inferred",
+          rule: "source-ready/v1",
+          ready: isReady,
+          readyBy: isReady ? "finalized" : null,
+          readyBlockNumber: isReady ? sendRef.blockNumber + src.finalityLagBlocks : null,
+          readyHeadTime: readyHeadMs !== null ? iso(readyHeadMs) : null,
+          readyObservedAt: readyObservedMs !== null ? iso(readyObservedMs) : null,
+          witnessed,
+          inputs: {
+            sendChainSelector: srcChain.selector,
+            sendBlockNumber: sendRef.blockNumber,
+            requestedFinality: { mode: "finalized", depth: null, raw: v16 ? null : "0x00000000" },
+            finalityPolicy: srcChain.finality,
+          },
+        }
+      : null;
+
+  // Assessment, as core.AssessMessage would make it (ARCHITECTURE.md 25.1).
+  const view = dstChain ? (views[dstChain.selector] ?? null) : null;
+  const reason = assessReason({ state, sentAt: sendObserved ? sentAtMs : null, ready: isReady, view });
+  const assessed = reason === "assessed";
+  const baseMs = assessed ? readyHeadMs : null;
+  const seenUntilMs = view?.seenUntil ? Date.parse(view.seenUntil) : null;
+  const seenAtMs = view?.seenAt ? Date.parse(view.seenAt) : null;
+  const flags: MessageFlag[] = [];
+  const late = (threshold: number) =>
+    baseMs !== null && readyObservedMs !== null && seenUntilMs !== null && seenAtMs !== null && seenUntilMs >= baseMs + threshold * 1000 && seenAtMs >= readyObservedMs + threshold * 1000;
+  if (assessed && late(DELAYED_AFTER_SEC)) flags.push("delayed");
+  if (assessed && late(STALLED_AFTER_SEC)) flags.push("stalled");
+  const manual =
+    state === "failed" ||
+    (v16 && state === "committed" && commitAtMs !== null && seenUntilMs !== null && seenUntilMs - commitAtMs > MANUAL_THRESHOLD_SEC * 1000);
+  if (manual) flags.push("manual_execution_eligible");
+  const reorged = state === "orphaned" || rng.chance(0.04);
+  if (reorged) flags.push("reorged");
+
+  const orderingMs = sentAtMs !== null && sendObserved ? sentAtMs : (failAtMs ?? execAtMs ?? sentAtMs);
+  const lastWrite = Math.max(readyAtMs ?? 0, commitAtMs ?? 0, execAtMs ?? 0, sendObserved ? sentAtMs : 0);
+  const deciding = execRef;
+  void readyAtMs;
+  const attempts = attempted ? (failRef ? 2 : 1) : 0;
+  const summary: MessageSummary = {
+    messageId,
+    version,
+    state,
+    stateProvenance: state === "source_finalized" ? "inferred" : "observed",
+    dataSource: lane.dataSource,
+    laneId: lane.id,
+    source: lane.source,
+    dest: lane.dest,
+    sequenceNumber: seq,
+    sender,
+    receiver,
+    sentAt: sendObserved ? iso(sentAtMs) : null,
+    send: sendRef ? { ...sendRef, at: iso(sentAtMs) } : null,
+    sourceReady,
+    committedAt: commitAtMs !== null ? iso(commitAtMs) : null,
+    commit: commitRef && commitAtMs !== null ? { ...commitRef, rootIndex: 0, at: iso(commitAtMs) } : null,
+    executedAt: success && execAtMs !== null ? iso(execAtMs) : null,
+    execution: deciding && execAtMs !== null ? { ...deciding, at: iso(execAtMs), success, offRamp } : null,
+    attempts,
+    failedAttempts: state === "failed" ? 1 : failRef ? 1 : 0,
+    firstAttemptAt: failAtMs !== null ? iso(failAtMs) : execAtMs !== null ? iso(execAtMs) : null,
+    lastAttemptAt: execAtMs !== null ? iso(execAtMs) : null,
+    flags,
+    assessment: { rule: "execution-delay/v1", reason },
+    orderingTime: iso(orderingMs),
+    updatedAt: iso(lastWrite + 2_000),
+  };
+
+  // Detail.
+  const timeline: TimelineEntry[] = [];
+  const empty = { sourceReady: null, commit: null, execution: null, anomaly: null } as const;
+  const pointer = (r: NonNullable<typeof sendRef>) => ({
+    chainSelector: r.chainSelector,
+    blockNumber: r.blockNumber,
+    blockHash: r.blockHash,
+    logIndex: r.logIndex,
+    txHash: r.txHash,
+  });
+  if (sendRef) {
+    timeline.push({ ...empty, kind: "send", status: "done", provenance: "observed", canonical, final: sendRef.final, at: iso(sentAtMs), ref: pointer(sendRef), detail: "CCIPMessageSent on the source OnRamp." });
+    timeline.push({
+      ...empty,
+      kind: "source_finality",
+      status: isReady ? "done" : "pending",
+      provenance: "inferred",
+      canonical,
+      final: null,
+      at: sourceReady?.readyHeadTime ?? null,
+      ref: null,
+      sourceReady,
+      detail: isReady
+        ? witnessed
+          ? "The finality the message asked for was reached on the source chain. The service saw it happen: the moment lies between two consecutive recorded positions of the chain."
+          : "The finality the message asked for had been reached when the service recorded it. The service did not see it happen, so the recorded time is only an upper bound."
+        : "Waiting for the finality the message asked for on the source chain.",
+    });
+  }
+  if (commitRef && commitAtMs !== null) {
+    timeline.push({
+      ...empty,
+      kind: "commit",
+      status: "done",
+      provenance: "observed",
+      canonical,
+      final: commitRef.final,
+      at: iso(commitAtMs),
+      ref: pointer(commitRef),
+      commit: {
+        offRamp,
+        sourceSelector: lane.source.selector,
+        onRamp: `0x${"00".repeat(12)}${onRamp.slice(2)}`,
+        minSeqNr: Math.max(0, seq - rng.int(0, 10)),
+        maxSeqNr: seq + rng.int(0, 10),
+        merkleRoot: rng.hex(32),
+        blessed: rng.chance(0.5),
+        rootIndex: 0,
+      },
+      detail: "CommitReportAccepted with a Merkle root whose range covers the message's sequence number.",
+    });
+  }
+  if (!v16 && (sendRef || execRef)) {
+    timeline.push({
+      ...empty,
+      kind: "verification",
+      status: "not_observable",
+      provenance: null,
+      canonical: true,
+      final: null,
+      at: null,
+      ref: null,
+      detail: "CCIP 2.0 verifies messages off-chain; nothing is recorded on either chain before execution, so this step cannot be observed.",
+    });
+  }
+  const attempt = (r: NonNullable<typeof execRef>, ms: number, ok: boolean): TimelineEntry => ({
+    ...empty,
+    kind: "execution",
+    status: ok ? "done" : "failed",
+    provenance: "observed",
+    canonical,
+    final: r.final,
+    at: iso(ms),
+    ref: pointer(r),
+    execution: {
+      success: ok,
+      sequenceNumber: seq,
+      offRamp,
+      returnData: ok ? "0x" : `0x0a8d6e8c${"00".repeat(32)}`,
+      messageHash: v16 ? rng.hex(32) : null,
+      gasUsed: v16 ? String(rng.int(80_000, 400_000)) : null,
+      details: {
+        status: "done",
+        txFrom: rng.hex(20),
+        txTo: offRamp,
+        functionSelector: v16 ? "0x3f4e6b2a" : "0x9e3b1c5d",
+        manual: v16 ? !ok && rng.chance(0.5) : null,
+        verifiers: v16 ? null : [rng.hex(20), rng.hex(20)],
+        gasLimitOverride: v16 ? null : false,
+      },
+    },
+    detail: ok ? "ExecutionStateChanged with state success." : "ExecutionStateChanged with state failure.",
+  });
+  if (failRef && failAtMs !== null) timeline.push(attempt(failRef, failAtMs, false));
+  if (execRef && execAtMs !== null) timeline.push(attempt(execRef, execAtMs, success));
+
+  const row = (r: NonNullable<typeof sendRef>, contract: string, eventName: EventRow["eventName"], rootIndex: number | null = null): EventRow => ({
+    ...pointer(r),
+    rootIndex,
+    contract,
+    eventName,
+    version,
+    canonical,
+    final: r.final,
+  });
+  const events: EventRow[] = [];
+  if (sendRef) events.push(row(sendRef, onRamp, "CCIPMessageSent"));
+  if (commitRef) events.push(row(commitRef, offRamp, "CommitReportAccepted", 0));
+  if (failRef) events.push(row(failRef, offRamp, "ExecutionStateChanged"));
+  if (execRef) events.push(row(execRef, offRamp, "ExecutionStateChanged"));
+
+  const latency = (from: number | null, to: number | null, inferred: boolean, lowerBound = false): Schemas["Latency"] | null =>
+    from !== null && to !== null
+      ? {
+          seconds: Math.max(0, Math.floor((to - from) / 1000)),
+          provenance: inferred ? "inferred" : "observed",
+          rule: inferred ? "source-ready/v1" : null,
+          lowerBound,
+        }
+      : null;
+  const sentMs = sendObserved ? sentAtMs : null;
+  const executedMs = success ? execAtMs : null;
+  const transfers = sendObserved && rng.chance(0.45) ? 1 : 0;
+  const detail: MessageDetail = {
+    ...summary,
+    sendDetails: sendObserved
+      ? {
+          onRamp,
+          bodyDecoded: true,
+          feeToken: rng.hex(20),
+          feeAmount: String(rng.int(100, 9_000) * 10 ** 11),
+          tokenTransfers: Array.from({ length: transfers }, () => {
+            const amount = String(rng.int(1, 5_000) * 10 ** rng.int(0, 6));
+            return {
+              sourcePool: v16 ? rng.hex(20) : rng.hex(32),
+              sourceToken: v16 ? null : rng.hex(32),
+              destToken: rng.hex(20),
+              receiver: v16 ? null : receiver,
+              amount,
+              requestedAmount: v16 ? null : amount,
+            };
+          }),
+          payloadLength: rng.pick([0, 32, 64, 96, 128, 256]),
+          requestedFinality: { mode: "finalized", depth: null, raw: v16 ? null : "0x00000000" },
+        }
+      : null,
+    timeline,
+    events,
+    expectations: {
+      provenance: "inferred",
+      rule: "execution-delay/v1",
+      reason,
+      base: baseMs !== null ? iso(baseMs) : null,
+      baseWitnessed: assessed ? witnessed : null,
+      executionDue: baseMs !== null ? iso(baseMs + DELAYED_AFTER_SEC * 1000) : null,
+      stalledAt: baseMs !== null ? iso(baseMs + STALLED_AFTER_SEC * 1000) : null,
+      inputs: {
+        delayedAfterSeconds: DELAYED_AFTER_SEC,
+        stalledAfterSeconds: STALLED_AFTER_SEC,
+        manualExecutionThresholdSeconds: v16 && dstChain ? MANUAL_THRESHOLD_SEC : null,
+        destination: view ?? {
+          indexed: false,
+          status: null,
+          seenUntil: null,
+          seenAt: null,
+          liveFrom: null,
+          coverageFrom: null,
+          catchingUp: false,
+          incomplete: false,
+        },
+      },
+    },
+    latency: {
+      endToEnd: latency(sentMs, executedMs, false),
+      commit: latency(sentMs, commitAtMs, false),
+      sourceFinality: witnessed ? latency(sentMs, readyHeadMs, true) : null,
+      executionAfterReady: latency(readyHeadMs, executedMs, true, !witnessed),
+    },
+    anomalies: [],
+  };
+  return {
+    summary,
+    detail,
+    times: { sentAt: sentMs, readyHeadTime: readyHeadMs, readyWitnessed: witnessed, committedAt: commitAtMs, executedAt: executedMs, orderingTime: orderingMs },
+  };
+}
+
+/** Nearest-rank percentile of ascending samples, as percentile_disc (ARCHITECTURE.md 28.4); null without a sample. */
+export function percentile(sorted: number[], p: number): number | null {
+  if (sorted.length === 0) return null;
+  return itemAt(sorted, Math.max(1, Math.ceil(p * sorted.length)) - 1);
+}
+
+/**
+ * Whether the lateness of a lane's messages can be judged at all (ARCHITECTURE.md 25.3): a count of late messages on
+ * a lane that cannot be judged, or is catching up, is only a lower bound (28.4).
+ */
+export function laneJudged(lane: Lane, views: Record<string, DestinationView>): boolean {
+  const v = lane.dest.indexed ? views[lane.dest.selector] : undefined;
+  return Boolean(v && v.status === "live" && v.seenUntil && !v.incomplete && v.liveFrom && v.coverageFrom && !v.catchingUp);
+}
+
+/** Lane counts over the messages whose orderingTime lies in the window ending at `now` (ARCHITECTURE.md 28.4). */
+export function laneCounts(lane: Lane, messages: MockMessage[], views: Record<string, DestinationView>, now: number, windowSeconds: number): Lane["counts"] {
+  const from = now - windowSeconds * 1000;
+  const ms = messages.filter((m) => m.summary.laneId === lane.id && m.times.orderingTime >= from);
+  const durations = ms
+    .flatMap((m) => (m.times.executedAt !== null && m.times.sentAt !== null ? [Math.floor((m.times.executedAt - m.times.sentAt) / 1000)] : []))
+    .sort((a, b) => a - b);
+  const p50 = percentile(durations, 0.5);
+  const p95 = percentile(durations, 0.95);
+  return {
+    windowSeconds,
+    messages: ms.length,
+    notExecuted: ms.filter((m) => ["sent", "source_finalized", "committed", "failed"].includes(m.summary.state)).length,
+    failed: ms.filter((m) => m.summary.state === "failed").length,
+    delayed: { count: ms.filter((m) => m.summary.flags.includes("delayed")).length, lowerBound: !laneJudged(lane, views) },
+    endToEnd: p50 !== null && p95 !== null ? { p50, p95 } : null,
+  };
+}
+
+const INCIDENT_TEMPLATES: { kind: IncidentKind; severity: Severity; scope: "chain" | "lane"; title: (x: string) => string; summary: string }[] = [
+  { kind: "messages_delayed", severity: "warning", scope: "lane", title: (l) => `Messages delayed from ${l}`, summary: "Messages of the lane are past their execution due time." },
+  { kind: "head_stalled", severity: "warning", scope: "chain", title: (c) => `${c} head has stopped advancing`, summary: "The block time of the recorded head is older than the chain's head-stall threshold." },
+  { kind: "executions_failed", severity: "warning", scope: "lane", title: (l) => `Executions failed from ${l}`, summary: "Messages of the lane failed to execute and have not been retried successfully." },
+  { kind: "reorg_beyond_finality", severity: "critical", scope: "chain", title: (c) => `Reorganisation beyond finality on ${c}`, summary: "A block recorded as final was replaced. Ingestion of the chain halted until an operator intervenes." },
+  { kind: "reconciliation_mismatch", severity: "warning", scope: "chain", title: (c) => `Reconciliation mismatch on ${c}`, summary: "A final range, read again, differed from what was stored." },
+  { kind: "finality_stalled", severity: "critical", scope: "chain", title: (c) => `Finality stalled on ${c}`, summary: "The finalized block has stopped following the head for longer than the chain's threshold." },
+  { kind: "lane_cursed", severity: "critical", scope: "lane", title: (l) => `Lane cursed: ${l}`, summary: "The last status check found the lane cursed." },
+  { kind: "lane_disabled", severity: "info", scope: "lane", title: (l) => `Lane disabled: ${l}`, summary: "The last status check found the lane disabled on one side." },
+  { kind: "commit_unexecuted", severity: "warning", scope: "chain", title: (c) => `Committed messages not executed on ${c}`, summary: "Committed sequence numbers have no execution attempt." },
+  { kind: "chain_halted", severity: "critical", scope: "chain", title: (c) => `${c} ingestion halted`, summary: "A range kept failing and the live stream halted." },
+  { kind: "all_providers_down", severity: "critical", scope: "chain", title: (c) => `All RPC providers down on ${c}`, summary: "No provider of the chain could be used." },
+  { kind: "unsupported_contract", severity: "warning", scope: "chain", title: (c) => `Unsupported contract on ${c}`, summary: "Discovery found a ramp of a version that is not indexed." },
+  { kind: "decode_failures", severity: "warning", scope: "chain", title: (c) => `Logs that do not decode on ${c}`, summary: "Logs of indexed contracts are quarantined because they do not decode." },
+];
+
+function laneName(l: Lane): string {
+  return `${l.source.displayName ?? l.source.selector} to ${l.dest.displayName ?? l.dest.selector}`;
+}
 
 function buildIncidents(rng: Rng, now: number, chains: Chain[], lanes: Lane[], messages: MockMessage[], reorgs: Reorg[]): Incident[] {
   const out: Incident[] = [];
-  const failed = messages.filter((m) => m.summary.state === "failed");
-  const stalled = messages.filter((m) => m.summary.flags.includes("stalled"));
-  const delayed = messages.filter((m) => m.summary.flags.includes("delayed"));
   for (let n = 0; n < 22; n++) {
     const t = itemAt(INCIDENT_TEMPLATES, n % INCIDENT_TEMPLATES.length);
     const open = n < 7 || n === 12;
     const openedMs = now - (open ? rng.int(2, 240) : rng.int(300, 4_000)) * 60_000;
     const base = {
-      id: `inc-${String(n + 1).padStart(4, "0")}`,
+      id: String(n + 1),
       kind: t.kind,
       severity: t.severity,
       status: open ? ("open" as const) : ("resolved" as const),
+      // Every third resolved incident aged out of its rule's lookback rather than clearing (ARCHITECTURE.md 25.2).
+      resolution: open ? null : n % 3 === 0 ? ("expired" as const) : ("cleared" as const),
       openedAt: iso(openedMs),
       updatedAt: iso(openedMs + rng.int(1, 30) * 60_000),
     };
     let inc: Incident;
-    if (t.kind === "lane_stalled") {
-      const lane = rng.pick(lanes);
+    if (t.scope === "lane") {
+      const indexedLanes = lanes.filter((l) => l.source.indexed && l.dest.indexed);
+      const lane = rng.pick(indexedLanes);
+      const affected = messages.filter((m) => m.summary.laneId === lane.id && m.summary.state !== "executed" && m.summary.state !== "orphaned");
+      const oldest = affected[affected.length - 1]?.summary;
       inc = {
         ...base,
-        title: t.title(`${lane.source.displayName} to ${lane.dest.displayName}`),
+        title: t.title(laneName(lane)),
         summary: t.summary,
         provenance: "inferred",
         dataSource: lane.dataSource,
         laneId: lane.id,
         evidence: [
-          { label: "Pending messages", value: String(rng.int(3, 20)) },
-          { label: "Oldest pending age", value: `${rng.int(2, 9)}h ${rng.int(0, 59)}m` },
+          { label: "Affected messages", value: String(affected.length) },
+          ...(oldest ? [{ label: "Oldest", value: oldest.messageId, href: `/api/v1/messages/${oldest.messageId}` }] : []),
           { label: "Lane", value: lane.id, href: `/api/v1/messages?sourceSelector=${lane.source.selector}&destSelector=${lane.dest.selector}` },
-        ],
-      };
-    } else if (t.kind.startsWith("message_")) {
-      const pool = t.kind === "message_failed" ? failed : t.kind === "message_stalled" ? stalled : delayed;
-      const m = (pool.length ? rng.pick(pool) : rng.pick(messages)).summary;
-      inc = {
-        ...base,
-        title: t.title(""),
-        summary: t.summary,
-        provenance: t.kind === "message_failed" ? "observed" : "inferred",
-        dataSource: m.dataSource,
-        chainSelector: m.dest.selector,
-        laneId: m.laneId,
-        messageId: m.messageId,
-        evidence: [
-          { label: "Message", value: m.messageId, href: `/api/v1/messages/${m.messageId}` },
-          { label: "Sent", value: m.sentAt },
-          { label: "State", value: m.state },
         ],
       };
     } else {
@@ -636,7 +1053,7 @@ function buildIncidents(rng: Rng, now: number, chains: Chain[], lanes: Lane[], m
         ...base,
         title: t.title(c.displayName),
         summary: t.summary,
-        provenance: t.kind === "ingest_lag" || t.kind === "reconciliation_mismatch" || t.kind.includes("reorg") ? "observed" : "inferred",
+        provenance: t.kind === "reconciliation_mismatch" || t.kind === "reorg_beyond_finality" || t.kind === "chain_halted" || t.kind === "decode_failures" ? "observed" : "inferred",
         dataSource: c.dataSource,
         chainSelector: c.selector,
         evidence: [
@@ -651,14 +1068,47 @@ function buildIncidents(rng: Rng, now: number, chains: Chain[], lanes: Lane[], m
   return out.sort((a, b) => b.openedAt.localeCompare(a.openedAt));
 }
 
-function buildAlertRules(): AlertRule[] {
-  return [
-    { id: "rule-message-delayed", kind: "message_delayed", description: "Alert when a message takes longer than the threshold to execute.", severity: "warning", enabled: true, thresholdSeconds: 3_600, channels: ["ops-chat"] },
-    { id: "rule-message-failed", kind: "message_failed", description: "Alert when message execution fails on the destination chain.", severity: "warning", enabled: true, thresholdSeconds: null, channels: ["ops-chat", "pager"] },
-    { id: "rule-lane-stalled", kind: "lane_stalled", description: "Alert when a lane has pending messages and no execution for the threshold.", severity: "critical", enabled: true, thresholdSeconds: 7_200, channels: ["pager"] },
-    { id: "rule-ingest-lag", kind: "ingest_lag", description: "Alert when indexing falls behind the chain head.", severity: "warning", enabled: true, thresholdSeconds: 300, channels: ["ops-chat"] },
-    { id: "rule-reorg-beyond-finality", kind: "reorg_beyond_finality", description: "Alert when a block recorded as final is replaced.", severity: "critical", enabled: true, thresholdSeconds: null, channels: ["pager"] },
+function buildAlertRules(chains: Chain[]): Schemas["AlertRuleList"] {
+  const perChain = (name: Schemas["ThresholdName"], factor: number) =>
+    chains.map((c, i) => ({ name, seconds: Math.max(600, itemAt(CHAIN_SEEDS, i).finalitySec * factor), laneId: null, chainSelector: c.selector }));
+  const rules: AlertRule[] = [
+    {
+      kind: "messages_delayed",
+      enabled: true,
+      thresholds: [
+        { name: "delayedAfter", seconds: DELAYED_AFTER_SEC, laneId: null, chainSelector: null },
+        { name: "stalledAfter", seconds: STALLED_AFTER_SEC, laneId: null, chainSelector: null },
+        { name: "delayedLookback", seconds: 604_800, laneId: null, chainSelector: null },
+      ],
+    },
+    {
+      kind: "executions_failed",
+      enabled: true,
+      thresholds: [
+        { name: "failedAfter", seconds: 600, laneId: null, chainSelector: null },
+        { name: "failedLookback", seconds: 86_400, laneId: null, chainSelector: null },
+      ],
+    },
+    {
+      kind: "commit_unexecuted",
+      enabled: true,
+      thresholds: [
+        { name: "commitExecutionBudget", seconds: 3_600, laneId: null, chainSelector: null },
+        { name: "commitLookback", seconds: 604_800, laneId: null, chainSelector: null },
+      ],
+    },
+    { kind: "finality_stalled", enabled: true, thresholds: perChain("finalityStallAfter", 3) },
+    { kind: "head_stalled", enabled: true, thresholds: chains.map((c) => ({ name: "headStallAfter" as const, seconds: 120, laneId: null, chainSelector: c.selector })) },
+    { kind: "lane_cursed", enabled: true, thresholds: [] },
+    { kind: "lane_disabled", enabled: false, thresholds: [] },
   ];
+  return {
+    rules,
+    channels: [
+      { name: "log", type: "log", minSeverity: "info", kinds: [...ALL_KINDS], dataSources: ["live", "simulated"] },
+      { name: "ops", type: "webhook", minSeverity: "warning", kinds: [...ALL_KINDS], dataSources: ["live"] },
+    ],
+  };
 }
 
 export function generateFixtures(options: FixtureOptions = {}): Fixtures {
@@ -670,14 +1120,18 @@ export function generateFixtures(options: FixtureOptions = {}): Fixtures {
   const sync = buildSync(rng, now, chains);
   const reorgs = buildReorgs(rng, now, chains);
   const reconciliations = buildReconciliations(rng, now, chains);
-  const lanes = buildLanes(rng, chains);
-  const messages = buildMessages(rng, now, chains, lanes, options.messageCount ?? 320);
-  fillLaneStats(lanes, messages);
+  const laneInfos = buildLanes(rng, now, chains);
+  if (options.dataSource) for (const l of laneInfos) l.lane.dataSource = options.dataSource;
+  const lanes = laneInfos.map((l) => l.lane);
+  const views = buildViews(now, chains);
+  const messages = buildMessages(rng, now, laneInfos, views, options.messageCount ?? 320);
+  for (const lane of lanes) lane.counts = laneCounts(lane, messages, views, now, 86_400);
   const incidents = buildIncidents(rng, now, chains, lanes, messages, reorgs);
   return {
     now,
     startedAt: now - 6 * 3_600_000,
     chains,
+    views,
     providers,
     sync,
     reorgs,
@@ -685,178 +1139,11 @@ export function generateFixtures(options: FixtureOptions = {}): Fixtures {
     lanes,
     messages,
     incidents,
-    alertRules: buildAlertRules(),
+    alertRules: buildAlertRules(chains),
   };
 }
 
-/** Expands a stored message into the detail shape, including timeline and events. */
+/** The detail shape of a stored message, with its timeline and events. */
 export function messageDetail(m: MockMessage): MessageDetail {
-  const s = m.summary;
-  const t = m.timing;
-  const sentMs = Date.parse(s.sentAt);
-  const finalMs = sentMs + t.finalitySec * 1000;
-  const commitMs = finalMs + t.commitSec * 1000;
-  const execMs = commitMs + t.execSec * 1000;
-  const reached = (stage: MessageState) => {
-    const order: MessageState[] = ["sent", "source_finalized", "committed", "executed"];
-    const current = s.state === "failed" ? 2 : order.indexOf(s.state);
-    return order.indexOf(stage) <= current;
-  };
-  const finalityRule = {
-    id: "source-finality-v1",
-    description: "A message is source-finalized once its block is at or below the chain's finalized block.",
-    inputs: [
-      { label: "Message block", value: String(t.sourceBlock) },
-      { label: "Finality policy", value: "Chain finality policy at the time of observation", href: `/api/v1/chains/${s.source.selector}` },
-    ],
-  };
-  const timeline: TimelineEntry[] = [
-    {
-      stage: "sent",
-      status: "done",
-      provenance: "observed",
-      at: s.sentAt,
-      chainSelector: s.source.selector,
-      txHash: s.sourceTxHash,
-      blockNumber: t.sourceBlock,
-      logIndex: (t.sourceBlock % 40) + 1,
-      detail: "Message sent on the source chain.",
-    },
-    reached("source_finalized")
-      ? {
-          stage: "source_finalized",
-          status: "done",
-          provenance: "inferred",
-          at: new Date(finalMs).toISOString().replace(/\.\d{3}Z$/, "Z"),
-          chainSelector: s.source.selector,
-          detail: "Source block is at or below the finalized block.",
-          rule: finalityRule,
-        }
-      : {
-          stage: "source_finalized",
-          status: "pending",
-          provenance: "inferred",
-          chainSelector: s.source.selector,
-          detail: "Waiting for the source block to reach finality.",
-          rule: finalityRule,
-        },
-    reached("committed")
-      ? {
-          stage: "committed",
-          status: "done",
-          provenance: "observed",
-          at: new Date(commitMs).toISOString().replace(/\.\d{3}Z$/, "Z"),
-          chainSelector: s.dest.selector,
-          ...(t.commitTxHash ? { txHash: t.commitTxHash } : {}),
-          ...(t.commitBlock !== undefined ? { blockNumber: t.commitBlock, logIndex: (t.commitBlock % 12) + 1 } : {}),
-          detail: "Commit report accepted on the destination chain.",
-        }
-      : {
-          stage: "committed",
-          status: "expected",
-          provenance: "inferred",
-          chainSelector: s.dest.selector,
-          detail: "A commit report is expected after source finality.",
-        },
-    s.state === "executed"
-      ? {
-          stage: "executed",
-          status: "done",
-          provenance: "observed",
-          at: new Date(execMs).toISOString().replace(/\.\d{3}Z$/, "Z"),
-          chainSelector: s.dest.selector,
-          ...(s.destTxHash ? { txHash: s.destTxHash } : {}),
-          ...(t.execBlock !== undefined ? { blockNumber: t.execBlock, logIndex: (t.execBlock % 30) + 1 } : {}),
-          detail: "Message executed on the destination chain.",
-        }
-      : s.state === "failed"
-        ? {
-            stage: "executed",
-            status: "failed",
-            provenance: "observed",
-            at: new Date(execMs).toISOString().replace(/\.\d{3}Z$/, "Z"),
-            chainSelector: s.dest.selector,
-            ...(s.destTxHash ? { txHash: s.destTxHash } : {}),
-            ...(t.execBlock !== undefined ? { blockNumber: t.execBlock, logIndex: (t.execBlock % 30) + 1 } : {}),
-            detail: t.failureReason ?? "Execution failed.",
-          }
-        : {
-            stage: "executed",
-            status: s.flags.includes("stalled") ? "pending" : "expected",
-            provenance: "inferred",
-            chainSelector: s.dest.selector,
-            detail: s.flags.includes("stalled")
-              ? "Execution is overdue: the message was committed but has not executed."
-              : "Execution is expected soon after commit.",
-          },
-  ];
-  const events: EventRef[] = [
-    {
-      chainSelector: s.source.selector,
-      blockNumber: t.sourceBlock,
-      blockHash: hashFrom(s.messageId, 1),
-      txHash: s.sourceTxHash,
-      logIndex: (t.sourceBlock % 40) + 1,
-      contract: hashFrom(s.laneId, 2).slice(0, 42),
-      eventName: "CCIPMessageSent",
-      canonical: true,
-    },
-  ];
-  if (s.flags.includes("reorged")) {
-    events.unshift({ ...itemAt(events, 0), blockHash: hashFrom(s.messageId, 9), canonical: false });
-  }
-  if (t.commitTxHash && t.commitBlock !== undefined) {
-    events.push({
-      chainSelector: s.dest.selector,
-      blockNumber: t.commitBlock,
-      blockHash: hashFrom(s.messageId, 3),
-      txHash: t.commitTxHash,
-      logIndex: (t.commitBlock % 12) + 1,
-      contract: hashFrom(s.laneId, 4).slice(0, 42),
-      eventName: "CommitReportAccepted",
-      canonical: true,
-    });
-  }
-  if (s.destTxHash && t.execBlock !== undefined) {
-    events.push({
-      chainSelector: s.dest.selector,
-      blockNumber: t.execBlock,
-      blockHash: hashFrom(s.messageId, 5),
-      txHash: s.destTxHash,
-      logIndex: (t.execBlock % 30) + 1,
-      contract: hashFrom(s.laneId, 4).slice(0, 42),
-      eventName: "ExecutionStateChanged",
-      canonical: true,
-    });
-  }
-  const detail: MessageDetail = {
-    ...s,
-    feeToken: m.feeToken,
-    feeAmount: m.feeAmount,
-    dataLength: m.dataLength,
-    tokenTransfers: m.tokenTransfers,
-    timeline,
-    events,
-  };
-  if (s.state !== "executed" && s.state !== "failed") {
-    detail.expectations = {
-      sourceFinalityBy: iso(sentMs + t.finalitySec * 1.5 * 1000),
-      commitBy: iso(sentMs + (t.finalitySec + 1_800) * 1000),
-      executionBy: iso(sentMs + (t.finalitySec + 3_600) * 1000),
-      ruleIds: ["source-finality-v1", "lane-latency-p95-v1"],
-    };
-  }
-  return detail;
-}
-
-/** Deterministic 32-byte hex derived from a string, for secondary hashes. */
-function hashFrom(input: string, salt: number): string {
-  let h = 2166136261 ^ salt;
-  let out = "0x";
-  for (let i = 0; out.length < 66; i++) {
-    h ^= input.charCodeAt(i % input.length) + i;
-    h = Math.imul(h, 16777619) >>> 0;
-    out += (h & 0xff).toString(16).padStart(2, "0");
-  }
-  return out;
+  return m.detail;
 }

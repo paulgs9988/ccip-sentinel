@@ -65,6 +65,15 @@ export function IncidentDetailPage() {
               { label: "Opened", value: <RelativeTime iso={i.openedAt} focusable /> },
               { label: "Last update", value: <RelativeTime iso={i.updatedAt} focusable /> },
               { label: "Resolved", value: i.resolvedAt ? <RelativeTime iso={i.resolvedAt} focusable /> : "Still open" },
+              {
+                label: "Resolution",
+                value:
+                  i.resolution === "expired"
+                    ? "Expired: the evidence aged out of the rule's lookback; nothing is known to have been fixed"
+                    : i.resolution === "cleared"
+                      ? "Cleared: the condition no longer holds"
+                      : "–",
+              },
             ]}
           />
         </Panel>

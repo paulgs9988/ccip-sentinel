@@ -16,25 +16,34 @@ import { EmptyRows, EntityTable, type Column } from "../ui/Table";
 import { IncidentScope } from "./IncidentsPage";
 
 function Headline() {
-  const stats = useStatsOverview({ windowSeconds: 86_400 });
+  const stats = useStatsOverview();
   if (stats.isPending) return <Loading label="Loading totals" />;
   if (stats.isError) return <ErrorState error={stats.error} onRetry={() => void stats.refetch()} context="Totals" />;
   const s = stats.data;
+  const sum = (o: Record<string, number>) => Object.values(o).reduce((a, b) => a + b, 0);
+  // A count that reached the scan limit is a lower bound (ARCHITECTURE.md 28.4).
+  const bounded = (c: { count: number; lowerBound: boolean }) => `${formatInt(c.count)}${c.lowerBound ? "+" : ""}`;
+  const openIncidents = sum(s.openIncidents);
+  const chainsTotal = sum(s.chains);
   const items: { label: string; value: string; to: string; alert?: boolean }[] = [
-    { label: "Messages, 24h", value: formatInt(s.messagesTotal), to: "/messages" },
-    { label: "Pending", value: formatInt(s.pending), to: "/messages?state=sent&state=source_finalized&state=committed" },
-    { label: "Failed", value: formatInt(s.failed), to: "/messages?state=failed", alert: s.failed > 0 },
-    { label: "Stalled", value: formatInt(s.stalled), to: "/messages?flag=stalled", alert: s.stalled > 0 },
-    { label: "Open incidents", value: formatInt(s.openIncidents), to: "/incidents?status=open", alert: s.openIncidents > 0 },
-    { label: "Chains live", value: `${s.chainsLive} of ${s.chainsTotal}`, to: "/chains", alert: s.chainsLive < s.chainsTotal },
+    { label: "Messages", value: formatInt(sum(s.messagesByState)), to: "/messages" },
+    { label: "Not executed", value: formatInt(s.notExecuted), to: "/messages?state=sent&state=source_finalized&state=committed&state=failed" },
+    { label: "Failed", value: formatInt(s.messagesByState.failed), to: "/messages?state=failed", alert: s.messagesByState.failed > 0 },
+    { label: "Delayed", value: bounded(s.delayed), to: "/messages?flag=delayed", alert: s.delayed.count > 0 },
+    { label: "Stalled", value: bounded(s.stalled), to: "/messages?flag=stalled", alert: s.stalled.count > 0 },
+    { label: "Open incidents", value: formatInt(openIncidents), to: "/incidents?status=open", alert: openIncidents > 0 },
+    { label: "Chains live", value: `${s.chains.live} of ${chainsTotal}`, to: "/chains", alert: s.chains.live < chainsTotal },
   ];
   // The figures come with their own data mode, which is authoritative for them
   // (the banner reflects /meta, which may have been fetched earlier).
   return (
-    <section className="headline-block" aria-label="Last 24 hours" data-mode={s.dataMode}>
+    <section className="headline-block" aria-label="Totals" data-mode={s.dataMode}>
       <p className="headline-block__mode">
-        Last 24 hours <DataModeTag mode={s.dataMode} />
+        All stored messages <DataModeTag mode={s.dataMode} />
       </p>
+      {s.delayed.lowerBound || s.stalled.lowerBound ? (
+        <p className="muted small">Delayed and stalled counts marked + are lower bounds: some lanes cannot be judged, or too many messages to examine.</p>
+      ) : null}
     <dl className="headline">
       {items.map((i) => (
         <div key={i.label} className={`headline__item${i.alert ? " is-alert" : ""}`}>

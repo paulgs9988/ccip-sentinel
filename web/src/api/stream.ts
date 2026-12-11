@@ -1,31 +1,52 @@
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import type { components } from "./schema";
+import type { StreamTopic } from "./types";
 
 type Schemas = components["schemas"];
 
 /** Event names and payloads from the x-sse-events extension of GET /api/v1/stream. */
 export interface StreamHints {
+  resync: Schemas["ResyncEvent"];
   "chain.updated": Schemas["ChainUpdatedEvent"];
   "provider.updated": Schemas["ProviderUpdatedEvent"];
   "sync.updated": Schemas["SyncUpdatedEvent"];
   "reorg.detected": Schemas["ReorgDetectedEvent"];
   "incident.updated": Schemas["IncidentUpdatedEvent"];
+  "lane.updated": Schemas["LaneUpdatedEvent"];
   "message.updated": Schemas["MessageUpdatedEvent"];
+  "messages.changed": Schemas["MessagesChangedEvent"];
 }
 export type HintName = keyof StreamHints;
 
+/** The stream topic (subscription) each event belongs to; resync is sent whatever the topics. */
+export const HINT_TOPIC: { [K in HintName]: StreamTopic | null } = {
+  resync: null,
+  "chain.updated": "chain",
+  "provider.updated": "provider",
+  "sync.updated": "sync",
+  "reorg.detected": "reorg",
+  "incident.updated": "incident",
+  "lane.updated": "lane",
+  "message.updated": "messages",
+  "messages.changed": "messages",
+};
+
 /**
  * Which cached queries each hint makes stale. Hints carry no data: the
- * dashboard always refetches through the REST endpoints.
+ * dashboard always refetches through the REST endpoints. An empty list means
+ * every query: resync says that hints may have been lost.
  */
 export const HINT_INVALIDATIONS: { [K in HintName]: (payload: StreamHints[K]) => QueryKey[] } = {
-  "chain.updated": (p) => [["chains", "list"], ["chains", "detail", p.chainSelector], ["stats"], ["meta"]],
+  resync: () => [[]],
+  "chain.updated": (p) => [["chains", "list"], ["chains", "detail", p.chainSelector], ["stats"], ["meta"], ["lanes"]],
   "provider.updated": () => [["providers"], ["chains"]],
   "sync.updated": () => [["sync"], ["chains"]],
   "reorg.detected": (p) => [["reorgs"], ["reconciliations"], ["chains", "list"], ["chains", "detail", p.chainSelector]],
   "incident.updated": (p) => [["incidents", "list"], ["incidents", "detail", p.incidentId], ["stats"]],
+  "lane.updated": () => [["lanes"]],
   "message.updated": (p) => [["messages", "list"], ["messages", "detail", p.messageId], ["stats"], ["lanes"]],
+  "messages.changed": () => [["messages"], ["stats"], ["lanes"]],
 };
 
 export const HINT_NAMES = Object.keys(HINT_INVALIDATIONS) as HintName[];

@@ -12,7 +12,6 @@ const COPY: Record<DataMode, { title: string; text: string }> = {
     title: "Mixed live and simulated data",
     text: "Some chains are simulated. Check the badge beside each chain, lane, message and incident before acting on it.",
   },
-  empty: { title: "No data yet", text: "The indexer has not stored anything from any chain." },
 };
 
 /** Persistent banner stating which kind of data the service is serving (GET /api/v1/meta dataMode). */

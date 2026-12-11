@@ -97,11 +97,20 @@ export function EntityCard({
   );
 }
 
-/** A chain reference (from a lane or message) with its own data-source badge. */
+/**
+ * A chain reference (from a lane or message) with its own data-source badge. A
+ * chain the service does not index has no data source of its own: its badge says unknown.
+ */
 export function ChainRefLabel({ chain }: { chain: ChainRef }) {
   return (
-    <EntityIdentity kind="chain" dataSource={chain.dataSource}>
-      {chain.indexed ? <Link to={`/chains/${chain.selector}`}>{chain.displayName}</Link> : <span title={`Selector ${chain.selector}; not indexed`}>{chain.displayName}</span>}
+    <EntityIdentity kind="chain" dataSource={chain.dataSource ?? "unknown"}>
+      {chain.indexed ? (
+        <Link to={`/chains/${chain.selector}`}>{chain.displayName ?? chain.selector}</Link>
+      ) : (
+        <span title={`Selector ${chain.selector}; not indexed`} data-chain-indexed="false">
+          {chain.displayName ?? `Chain ${chain.selector}`}
+        </span>
+      )}
     </EntityIdentity>
   );
 }
