@@ -56,7 +56,11 @@ type ChainClient interface {
 	TransactionByHash(ctx context.Context, hash Hash) (Transaction, error)
 
 	// Call executes a read-only contract call (eth_call) against the state at
-	// the given block and returns the raw return data.
+	// exactly the given block and returns the raw return data. A call that
+	// reverts returns an error that wraps ErrCallReverted. A block the
+	// upstream does not know, or no longer has on its canonical chain, is
+	// KindNotFound. A call to an address without code succeeds with empty
+	// return data, as on the chain.
 	Call(ctx context.Context, to Address, data []byte, at BlockRef) ([]byte, error)
 }
 

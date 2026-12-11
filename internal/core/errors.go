@@ -47,8 +47,9 @@ const (
 	// KindInvalidRequest means the request itself is wrong: a bug or a bad
 	// configuration value. Never retry.
 	KindInvalidRequest
-	// KindFatal means the provider cannot be used at all (wrong chain id,
-	// rejected credentials).
+	// KindFatal means the provider cannot be used at all: it serves a chain
+	// other than the configured one. Rejected credentials are
+	// KindUnsupported, because the chain's other providers can still serve.
 	KindFatal
 	// KindCanceled means the caller's context ended.
 	KindCanceled
@@ -202,4 +203,8 @@ var (
 	// ErrChainMismatch is returned when a provider reports a chain id other
 	// than the configured one.
 	ErrChainMismatch = errors.New("provider serves a different chain")
+	// ErrCallReverted is returned by ChainClient.Call when the contract call
+	// reverted. The error has KindInvalidRequest: the same call at the same
+	// block reverts on every provider, so it is never retried.
+	ErrCallReverted = errors.New("contract call reverted")
 )

@@ -118,7 +118,7 @@ evaluator is a leased singleton; alert delivery workers compete for outbox rows 
 | `HeaderByTag` | `eth_getBlockByNumber("latest"\|"safe"\|"finalized", false)` | An upstream that rejects the tag is `KindUnsupported`. |
 | `Logs` | `eth_getLogs` + `eth_getBlockByNumber(to, false)` | See 5.1. |
 | `TransactionByHash` | `eth_getTransactionByHash` | `null`, or a transaction without a block hash, is `KindNotFound`. |
-| `Call` | `eth_call` at a block hash (EIP-1898) | Falls back to the block number when the upstream rejects the object form. |
+| `Call` | `eth_call` at a block hash (EIP-1898) | Falls back to the block number, anchored, when the upstream cannot parse the object form (5.1). A call that reverts is `core.ErrCallReverted`. |
 | (internal) | `eth_chainId` | Checked before a provider is first used and whenever its circuit closes again. |
 
 ### 5.1 Anchored range reads
@@ -132,12 +132,20 @@ past blocks it never read. So:
    one backend. Where it does not, the header is read from the same upstream immediately after the logs.
 2. A `null` anchor is `KindNotFound`: the upstream is behind. The pool may answer from another provider; a pinned client
    returns the error.
-3. The client validates what came back: every log lies in `from..to`, matches the filter, has a block hash, and no two
-   logs share a block hash and log index. Logs are sorted by block number and log index. A violation is
+3. The client validates what came back: every log lies in `from..to`, matches the filter, has a block hash, no two
+   logs share a block hash and log index, no two logs of one block number carry different block hashes, and a log in
+   block `to` carries the anchor's hash. Logs are sorted by block number and log index. A violation is
    `KindInconsistent`.
 
 The anchor is not proof against a provider that answers the two halves of one batch from two different forks. Section 6.4
 says what covers that case.
+
+`Call` is anchored too. It names the block by hash with `requireCanonical`, so an upstream either evaluates the call at
+exactly that block or fails; an answer that the block is unknown or not canonical is `KindNotFound`. An upstream that
+cannot parse the object form (an invalid-parameters error that says nothing about the block being unknown) is asked
+again by block number, together with the header of that number, read as in point 1. A header whose hash is not the
+requested one is `KindInconsistent`. The client remembers that an upstream needs the number form only once the number
+form has succeeded there, so an error that merely resembles a parse failure cannot switch it for good.
 
 ### 5.2 Provider pool
 
@@ -162,8 +170,13 @@ A batch takes one token per call it contains, because that is how providers coun
 limit. This is where back-pressure from a slow or limited provider reaches the ingestion loops.
 
 **Batches.** Calls that belong together (5.1) and multi-header reads travel as JSON-RPC batches of at most the
-provider's `MaxBatch` calls; a larger read is split. A provider that rejects a batch is switched to single calls until
-the process restarts, and its status says so.
+provider's `MaxBatch` calls; a larger read is split. A provider that refuses batching as such is switched to single
+calls until the process restarts, and its status says so; the calls of the refused batch are sent again singly, once.
+A refusal is a reply to a batch that is not an array of answers to the calls sent, has an HTTP status other than 429 or
+5xx, and either mentions batches in its error message or carries JSON-RPC error `-32600` or `-32700` with a message
+that matches none of the classification table's message patterns. Every other error for a whole batch (a rate limit, a
+server error, a range limit) is classified as usual and is the result of each call in the batch; it says nothing about
+batching.
 
 **Retries.** A failed call is retried when its error kind is retryable (`core.ErrorKind.Retryable`), on the next
 provider in order when there is one. The delay before attempt *n* is drawn uniformly from
@@ -194,7 +207,9 @@ them, because the provider's other answers keep resetting its count. They are ha
   `KindUnsupported`.
 - A range limit reported for a read of a single block cannot be a range limit. It is reclassified as `KindUnsupported`
   and makes `eth_getLogs` unavailable on that provider immediately.
-- HTTP 401 and 403, and messages that ask for a key, a token or a paid plan, are `KindUnsupported`. When the refused
+- HTTP 401 and 403, and messages that ask for a key, a token or a paid plan, are `KindUnsupported`. So is a reply
+  showing that the URL does not serve JSON-RPC at all: HTTP 404, 405 or 410, or a redirect, which the client does not
+  follow. When the refused
   request named a block range, the pool remembers the highest refused block as that provider's **history floor** for
   the cooldown period and sends requests at or below it elsewhere; a refusal that named no block, or a block within
   `HistoryFloorSlack` of the provider's head, makes the method unavailable instead.
@@ -207,7 +222,16 @@ providers report both with overlapping codes (`-32005`, `-32602`, HTTP 429, 413 
 by backing off, or to a rate limit by shrinking the range, stalls ingestion. The table is seeded from the messages
 observed on public endpoints and every entry has a test. Where a range-limit message states the limit ("limited to a 200
 range", "maximum of 100 blocks"), the pool remembers it for that provider and rejects larger ranges itself, so the
-caller's search for a span that fits costs no further requests. An error the table does not recognise is `KindUnknown`.
+caller's search for a span that fits costs no further requests. A stated limit is remembered only from an error
+classified as a range limit, and only when it is smaller than the span that was refused. An error the table does not
+recognise is `KindUnknown`. Three rules settle cases the codes leave open:
+
+- For `eth_getLogs` the code `-32602` decides nothing by itself, because providers use it for range limits as well as
+  for malformed requests: with an unrecognised message it is `KindUnknown`, not `KindInvalidRequest`.
+- HTTP 413 with an unrecognised message means "ask for less" on `eth_getLogs` (`KindResponseTooLarge`) and
+  `KindUnsupported` on every other method, whose requests do not get smaller by asking again.
+- A call that fails after the caller's context has ended is `KindCanceled`, whatever the transport reported. Only the
+  client's own per-request timeout is a provider fault (`KindTransient`).
 
 **Chain identity.** A provider whose `eth_chainId` differs from the configured chain is disabled until restart and
 reported with `KindFatal`. A mistyped URL must not be able to feed one chain's logs into another chain's tables.
