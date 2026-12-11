@@ -61,7 +61,10 @@ func endpointFor(t *testing.T, serverURL string, modify func(*ProviderConfig)) *
 func hashHex(n byte) string    { return "0x" + strings.Repeat(fmt.Sprintf("%02x", n), 32) }
 func addressHex(n byte) string { return "0x" + strings.Repeat(fmt.Sprintf("%02x", n), 20) }
 func headerJSON(n uint64) map[string]any {
-	return map[string]any{"number": quantity(n), "hash": hashHex(1), "parentHash": hashHex(2), "timestamp": "0x64"}
+	return headerJSONWithHash(n, hashHex(1))
+}
+func headerJSONWithHash(n uint64, hash string) map[string]any {
+	return map[string]any{"number": quantity(n), "hash": hash, "parentHash": hashHex(2), "timestamp": "0x64"}
 }
 func response(id uint64, result any) map[string]any {
 	return map[string]any{"jsonrpc": "2.0", "id": id, "result": result}
@@ -157,9 +160,21 @@ func TestLogsAnchoringAndValidation(t *testing.T) {
 	filter := core.LogFilter{Addresses: []core.Address{address}, Topic0: []core.Hash{topic}}
 	validLog := func(block, index uint64) map[string]any {
 		return map[string]any{
-			"blockNumber": quantity(block), "blockHash": hashHex(3), "transactionHash": hashHex(4),
+			"blockNumber": quantity(block), "blockHash": hashHex(1), "transactionHash": hashHex(4),
 			"transactionIndex": "0x0", "logIndex": quantity(index), "address": address.Hex(), "topics": []string{topic.Hex()}, "data": "0x01", "removed": false,
 		}
+	}
+	with := func(log map[string]any, key string, value any) map[string]any {
+		copy := make(map[string]any, len(log))
+		for k, v := range log {
+			copy[k] = v
+		}
+		if value == nil {
+			delete(copy, key)
+		} else {
+			copy[key] = value
+		}
+		return copy
 	}
 	tests := []struct {
 		name      string
@@ -170,10 +185,15 @@ func TestLogsAnchoringAndValidation(t *testing.T) {
 	}{
 		{name: "null anchor", logs: []any{}, anchor: nil, want: core.KindNotFound},
 		{name: "outside range", logs: []any{validLog(9, 0)}, anchor: headerJSON(12), want: core.KindInconsistent},
+		{name: "above range", logs: []any{validLog(13, 0)}, anchor: headerJSON(12), want: core.KindInconsistent},
+		{name: "filter mismatch", logs: []any{with(validLog(10, 0), "address", addressHex(8))}, anchor: headerJSON(12), want: core.KindInconsistent},
 		{name: "duplicate identity", logs: []any{validLog(10, 1), validLog(10, 1)}, anchor: headerJSON(12), want: core.KindInconsistent},
+		{name: "mixed block hashes", logs: []any{validLog(10, 1), with(validLog(10, 2), "blockHash", hashHex(6))}, anchor: headerJSON(12), want: core.KindInconsistent},
+		{name: "tip log differs from anchor", logs: []any{with(validLog(12, 1), "blockHash", hashHex(6))}, anchor: headerJSON(12), want: core.KindInconsistent},
+		{name: "wrong anchor height", logs: []any{}, anchor: headerJSON(11), want: core.KindInconsistent},
 		{name: "unsorted sorted", logs: []any{validLog(12, 2), validLog(10, 3), validLog(10, 1)}, anchor: headerJSON(12), wantOrder: []uint64{1, 3, 2}},
 		{name: "removed", logs: []any{func() map[string]any { l := validLog(10, 0); l["removed"] = true; return l }()}, anchor: headerJSON(12), want: core.KindInconsistent},
-		{name: "pending", logs: []any{func() map[string]any { l := validLog(10, 0); delete(l, "blockHash"); return l }()}, anchor: headerJSON(12), want: core.KindInconsistent},
+		{name: "pending", logs: []any{with(validLog(10, 0), "blockHash", nil)}, anchor: headerJSON(12), want: core.KindInconsistent},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -207,14 +227,25 @@ func TestCallEIP1898FallbackRemembered(t *testing.T) {
 	t.Parallel()
 	var objectCalls atomic.Int32
 	server := testServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		call := decodeRequests(t, r)[0]
-		params := call.Params.([]any)
-		if _, ok := params[1].(map[string]any); ok {
+		calls := decodeRequests(t, r)
+		if len(calls) == 1 {
+			params := calls[0].Params.([]any)
+			if _, ok := params[1].(map[string]any); !ok {
+				t.Fatal("expected object-form call")
+			}
 			objectCalls.Add(1)
-			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "error": map[string]any{"code": -32602, "message": "invalid params"}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": calls[0].ID, "error": map[string]any{"code": -32602, "message": "invalid params"}})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(response(call.ID, "0x1234"))
+		out := make([]map[string]any, len(calls))
+		for i, call := range calls {
+			if call.Method == "eth_call" {
+				out[i] = response(call.ID, "0x1234")
+			} else {
+				out[i] = response(call.ID, headerJSONWithHash(3, hashHex(2)))
+			}
+		}
+		_ = json.NewEncoder(w).Encode(out)
 	}))
 	e := endpointFor(t, server.URL, nil)
 	address, _ := core.ParseAddress(addressHex(1))
@@ -309,7 +340,7 @@ func TestLearnedRangeRefusedLocally(t *testing.T) {
 		calls := decodeRequests(t, r)
 		call := calls[0]
 		w.WriteHeader(400)
-		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "error": map[string]any{"code": -32602, "message": "ranges over 100 blocks are not supported on free plan"}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "error": map[string]any{"code": -32600, "message": "ranges over 100 blocks are not supported on free plan"}})
 	}))
 	e := endpointFor(t, server.URL, nil)
 	address, _ := core.ParseAddress(addressHex(1))
@@ -325,6 +356,9 @@ func TestLearnedRangeRefusedLocally(t *testing.T) {
 	}
 	if requests.Load() != requestsBeforeLocalRefusal {
 		t.Fatalf("requests before=%d after=%d", requestsBeforeLocalRefusal, requests.Load())
+	}
+	if requests.Load() != 1 || !e.BatchSupported() {
+		t.Fatalf("requests=%d batching=%v", requests.Load(), e.BatchSupported())
 	}
 }
 

@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -13,8 +14,9 @@ import (
 )
 
 type requestShape struct {
-	rangeLen uint64
-	blockTag bool
+	rangeLen      uint64
+	rangeOverflow bool
+	blockTag      bool
 }
 
 type failure struct {
@@ -24,6 +26,7 @@ type failure struct {
 	method     string
 	shape      requestShape
 	cause      error
+	callerErr  error
 	retryAfter string
 }
 
@@ -42,41 +45,49 @@ func containsAny(s string, values ...string) bool {
 }
 
 var classificationRules = []classificationRule{
-	{core.KindRangeTooLarge, func(f failure, m string) bool {
-		return f.method == "eth_getLogs" && (containsAny(m,
-			"range limit", "range is too large", "block range is too wide", "block range too large", "too many blocks", "maximum block range",
-			"exceeds the maximum of", "ranges over", "limited to a") ||
-			m == "limit exceeded" || m == "query limit exceeded" ||
-			limitedBlocksPattern.MatchString(m))
-	}},
-	{core.KindResponseTooLarge, func(f failure, m string) bool {
-		return f.status == http.StatusRequestEntityTooLarge || containsAny(m,
-			"too many results", "response size", "response too large", "query returned", "result window", "log response size exceeded")
-	}},
 	{core.KindRateLimited, func(f failure, m string) bool {
 		return f.status == http.StatusTooManyRequests || containsAny(m,
-			"request limit reached", "too many requests", "rate limit", "rate-limit", "requests per second", "compute units per second")
+			"request limit reached", "too many requests", "rate limit", "rate-limit", "rate exceeded", "request rate",
+			"requests per second", "compute units per second")
+	}},
+	{core.KindResponseTooLarge, func(f failure, m string) bool {
+		return containsAny(m,
+			"too many results", "response size", "response too large", "query returned", "result window", "log response size exceeded")
+	}},
+	{core.KindRangeTooLarge, func(f failure, m string) bool {
+		return f.method == "eth_getLogs" && isRangeLimitMessage(m)
 	}},
 	{core.KindUnsupported, func(f failure, m string) bool {
-		return f.status == http.StatusUnauthorized || f.status == http.StatusForbidden || f.rpcCode == -32601 ||
+		return (f.status >= 300 && f.status < 400) || f.status == http.StatusUnauthorized || f.status == http.StatusForbidden ||
+			f.status == http.StatusNotFound || f.status == http.StatusMethodNotAllowed || f.status == http.StatusGone ||
+			(f.status == http.StatusRequestEntityTooLarge && f.method != "eth_getLogs") || f.rpcCode == -32601 ||
 			(f.shape.blockTag && (f.rpcCode == -32602 || containsAny(m, "invalid argument", "invalid params"))) ||
 			containsAny(m, "api key", "personal token", "access token", "paid plan", "free plan", "method not found",
 				"method is not available", "method not supported", "unsupported method", "safe block not found", "finalized block not found",
 				"archive requests", "historical state", "missing trie node", "state is not available", "pruned", "cannot fulfill request", "chain is not available")
 	}},
 	{core.KindNotFound, func(f failure, m string) bool {
-		return containsAny(m, "unknown block", "header not found", "block not found", "unknown transaction", "transaction not found")
+		return containsAny(m, "unknown block", "header not found", "block not found", "unknown transaction", "transaction not found",
+			"for hash not found", "not currently canonical", "beyond current head")
 	}},
 	{core.KindInvalidRequest, func(f failure, m string) bool {
-		return f.rpcCode == -32602 || (f.method == "eth_call" && containsAny(m, "execution reverted", "revert")) ||
-			containsAny(m, "invalid params", "invalid parameter", "invalid argument")
+		return (f.method == "eth_call" && (f.rpcCode == 3 || containsAny(m, "execution reverted"))) ||
+			(f.rpcCode == -32602 && f.method != "eth_getLogs") ||
+			(f.method != "eth_getLogs" && containsAny(m, "invalid params", "invalid parameter", "invalid argument"))
 	}},
 	{core.KindTransient, func(f failure, _ string) bool {
 		return f.status >= 500 || f.cause != nil
 	}},
 }
 
-var limitedBlocksPattern = regexp.MustCompile(`limited to\s+(?:[0-9][0-9,]*\s*-\s*)?[0-9][0-9,]*\s+blocks`)
+var limitedBlocksPattern = regexp.MustCompile(`limited to\s+(?:a\s+)?(?:[0-9][0-9,]*\s*-\s*)?[0-9][0-9,]*\s+blocks`)
+
+func isRangeLimitMessage(message string) bool {
+	return containsAny(message, "range limit", "range is too large", "block range is too wide", "block range too large",
+		"too many blocks", "maximum block range", "exceeds the maximum of", "ranges over") ||
+		message == "limit exceeded" || message == "query limit exceeded" || limitedBlocksPattern.MatchString(message) ||
+		statedRangeLimit(message) > 0
+}
 
 var rangeLimitPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`ranges? over\s+([0-9][0-9,]*)\s+blocks?`),
@@ -88,6 +99,8 @@ var rangeLimitPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`maximum allowed range(?: is|:)\s*([0-9][0-9,]*)`),
 	regexp.MustCompile(`limited to\s+([0-9][0-9,]*)\s+blocks?`),
 	regexp.MustCompile(`up to\s+([0-9][0-9,]*)\s+blocks?`),
+	regexp.MustCompile(`up to\s+a\s+([0-9][0-9,]*)\s+blocks?\s+range`),
+	regexp.MustCompile(`block range too large,?\s*max(?:imum)?\s+([0-9][0-9,]*)`),
 	regexp.MustCompile(`([0-9][0-9,]*)[- ]block cap`),
 }
 
@@ -110,16 +123,17 @@ func classifyFailure(chain core.ChainID, provider string, now time.Time, f failu
 	m := strings.ToLower(strings.TrimSpace(f.message))
 	kind := core.KindUnknown
 	switch {
-	case errors.Is(f.cause, context.Canceled):
+	case f.callerErr != nil:
 		kind = core.KindCanceled
-	case errors.Is(f.cause, context.DeadlineExceeded):
-		kind = core.KindTransient
 	default:
 		for _, rule := range classificationRules {
 			if rule.match(f, m) {
 				kind = rule.kind
 				break
 			}
+		}
+		if kind == core.KindUnknown && f.status == http.StatusRequestEntityTooLarge && f.method == "eth_getLogs" {
+			kind = core.KindResponseTooLarge
 		}
 	}
 	if kind == core.KindRangeTooLarge && f.shape.rangeLen == 1 {
@@ -129,7 +143,13 @@ func classifyFailure(chain core.ChainID, provider string, now time.Time, f failu
 	if kind == core.KindRateLimited {
 		ce.RetryAfter = parseRetryAfter(now, f.retryAfter)
 	}
-	if f.cause != nil {
+	switch {
+	case f.callerErr != nil:
+		ce.Err = f.callerErr
+	case kind == core.KindInvalidRequest && f.method == "eth_call" &&
+		(f.rpcCode == 3 || containsAny(m, "execution reverted")):
+		ce.Err = fmt.Errorf("JSON-RPC error %d: %w", f.rpcCode, core.ErrCallReverted)
+	case f.cause != nil:
 		switch kind {
 		case core.KindCanceled:
 			ce.Err = context.Canceled
@@ -143,10 +163,34 @@ func classifyFailure(chain core.ChainID, provider string, now time.Time, f failu
 			core.KindNotFound, core.KindUnsupported, core.KindInconsistent, core.KindInvalidRequest, core.KindFatal:
 			ce.Err = errors.New("provider request failed")
 		}
-	} else if f.status != 0 || f.rpcCode != 0 || f.message != "" {
-		ce.Err = errors.New("provider rejected request")
+	case f.status != 0 || f.rpcCode != 0 || f.message != "":
+		ce.Err = providerRejection(f.status, f.rpcCode)
 	}
 	return ce
+}
+
+func providerRejection(status, code int) error {
+	switch {
+	case status != 0 && code != 0:
+		return fmt.Errorf("provider rejected request (HTTP %d, JSON-RPC %d)", status, code)
+	case status != 0:
+		return fmt.Errorf("provider rejected request (HTTP %d)", status)
+	case code != 0:
+		return fmt.Errorf("provider rejected request (JSON-RPC %d)", code)
+	default:
+		return errors.New("provider rejected request")
+	}
+}
+
+func matchesClassificationMessage(method string, shape requestShape, message string) bool {
+	f := failure{method: method, shape: shape}
+	m := strings.ToLower(strings.TrimSpace(message))
+	for _, rule := range classificationRules {
+		if rule.match(f, m) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseRetryAfter(now time.Time, value string) time.Duration {
