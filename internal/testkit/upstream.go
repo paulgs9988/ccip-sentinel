@@ -44,12 +44,11 @@ type failure struct {
 }
 
 type chainSnapshot struct {
-	id            core.ChainID
-	blocks        []chainBlock
-	transactions  *transactionIndex
-	finalized     uint64
-	safe          uint64
-	headerNumbers map[core.Hash]uint64
+	id           core.ChainID
+	blocks       []chainBlock
+	transactions *transactionIndex
+	finalized    uint64
+	safe         uint64
 }
 
 // Upstream is an independently controlled view of a Chain.
@@ -76,7 +75,7 @@ var _ core.ChainClient = (*Upstream)(nil)
 
 // Freeze preserves the current chain and tag view.
 func (u *Upstream) Freeze() {
-	snapshot := u.chain.frozenSnapshot()
+	snapshot := u.chain.snapshot()
 	u.mu.Lock()
 	u.frozen = &snapshot
 	u.mu.Unlock()
@@ -199,7 +198,7 @@ func (u *Upstream) HeaderByHash(hash core.Hash) (core.Header, bool) {
 	if frozen == nil {
 		return u.chain.headerByHash(hash, lag)
 	}
-	number, ok := frozen.headerNumbers[hash]
+	number, ok := u.chain.headerNumber(hash)
 	if !ok {
 		return core.Header{}, false
 	}

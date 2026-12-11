@@ -314,18 +314,22 @@ func TestTruncatedBodyRejectsLengthAtOrAboveAnswer(t *testing.T) {
 
 func TestHeldResponseEndsWhenClientLeaves(t *testing.T) {
 	hold := NewHold()
+	defer hold.Release()
 	server := New(t, testkit.NewChain(t, 1).Client(), WithFault("eth_chainId", HeldResponse(hold), 1))
 	client := newClient(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { _, _, err := doRaw(ctx, client, server.URL(), request(1, "eth_chainId", []any{})); done <- err }()
-	if err := hold.Await(context.Background()); err != nil {
+	if err := awaitHold(hold); err != nil {
 		t.Fatal(err)
 	}
 	cancel()
 	if err := awaitError(t, done); !errors.Is(err, context.Canceled) {
 		t.Fatalf("request error = %v", err)
 	}
+	stopped := make(chan struct{})
+	go func() { server.Stop(); close(stopped) }()
+	awaitSignal(t, stopped, "the held handler's end after the client left")
 	if len(testkitCalls(server.upstream)) != 0 {
 		t.Fatal("held canceled request reached upstream")
 	}
@@ -340,14 +344,14 @@ func TestHeldResponseCanBeReleased(t *testing.T) {
 		_, _, err := doRaw(context.Background(), client, server.URL(), request(1, "eth_chainId", []any{}))
 		done <- err
 	}()
-	if err := hold.Await(context.Background()); err != nil {
+	if err := awaitHold(hold); err != nil {
 		t.Fatal(err)
 	}
 	if len(server.upstream.Calls()) != 0 {
 		t.Fatal("held response reached upstream before release")
 	}
 	hold.Release()
-	if err := <-done; err != nil {
+	if err := awaitError(t, done); err != nil {
 		t.Fatal(err)
 	}
 	if len(server.upstream.Calls()) != 1 {
@@ -456,6 +460,7 @@ func TestCallerCancellationDoesNotReportServerError(t *testing.T) {
 			if err := awaitError(t, done); !errors.Is(err, context.Canceled) {
 				t.Fatalf("request error = %v", err)
 			}
+			server.Stop()
 			if got := recorder.Errors(); len(got) != 0 {
 				t.Fatalf("server errors = %q", got)
 			}
@@ -512,6 +517,12 @@ func TestStopAndStartSameAddress(t *testing.T) {
 }
 
 func TestStopWaitsForHeldHandler(t *testing.T) {
+	for range 25 {
+		stopWaitsForHeldHandler(t)
+	}
+}
+
+func stopWaitsForHeldHandler(t *testing.T) {
 	chain := testkit.NewChain(t, 1)
 	address := testAddress(1)
 	header := chain.Mine(1)[0]
@@ -843,6 +854,12 @@ func (t *recordingTB) Errors() []string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return append([]string(nil), t.errors...)
+}
+
+func awaitHold(hold *Hold) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return hold.Await(ctx)
 }
 
 func awaitSignal(t testing.TB, signal <-chan struct{}, name string) {

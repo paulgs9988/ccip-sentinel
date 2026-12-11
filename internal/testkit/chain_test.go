@@ -204,9 +204,12 @@ func TestUpstreamHeaderByHashUsesCurrentView(t *testing.T) {
 		t.Fatal("HeaderByHash() found an unknown hash")
 	}
 	upstream.Freeze()
-	chain.Reorg(1, nil)
+	replacement := chain.Reorg(1, nil)[0]
 	if got, ok := upstream.HeaderByHash(header.Hash); !ok || got != header {
 		t.Fatalf("frozen HeaderByHash() = (%+v, %v), want (%+v, true)", got, ok, header)
+	}
+	if _, ok := upstream.HeaderByHash(replacement.Hash); ok {
+		t.Fatal("frozen HeaderByHash() found a block mined after the freeze")
 	}
 	upstream.Lag(1)
 	if _, ok := upstream.HeaderByHash(header.Hash); ok {
@@ -216,6 +219,15 @@ func TestUpstreamHeaderByHashUsesCurrentView(t *testing.T) {
 	upstream.Thaw()
 	if _, ok := upstream.HeaderByHash(header.Hash); ok {
 		t.Fatal("thawed HeaderByHash found a reorganised-away header")
+	}
+	tip := chain.Mine(1)[0]
+	upstream.Lag(1)
+	if _, ok := upstream.HeaderByHash(tip.Hash); ok {
+		t.Fatal("lagged live HeaderByHash() found a hidden header")
+	}
+	upstream.Lag(0)
+	if got, ok := upstream.HeaderByHash(tip.Hash); !ok || got != tip {
+		t.Fatalf("live HeaderByHash() = (%+v, %v), want (%+v, true)", got, ok, tip)
 	}
 	if calls := upstream.Calls(); len(calls) != 0 {
 		t.Fatalf("HeaderByHash recorded %d calls, want none", len(calls))

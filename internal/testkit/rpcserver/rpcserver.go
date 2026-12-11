@@ -20,6 +20,10 @@
 // Cancellation caused by the HTTP request's own context ending is silent.
 //
 // Fault counts are HTTP-request counts, not JSON-RPC entries in a batch.
+//
+// With WithBlockTimestamps the time of each log comes from a second lookup of
+// its block. A test that reorganises the chain while a request is in flight
+// can therefore see eth_getLogs answer -32000 "header for hash not found".
 package rpcserver
 
 import (
@@ -87,6 +91,9 @@ func JSONRPCError(code int, message string, data any) Fault {
 	return Fault{kind: faultRPC, code: code, message: message, data: data}
 }
 
+// TruncatedBody sends the first after bytes of the response and then closes
+// the connection. after must be shorter than the response; otherwise the
+// test fails and an empty response is sent.
 func TruncatedBody(after int) Fault { return Fault{kind: faultTruncate, bytes: after} }
 func InvalidJSON(body string) Fault { return Fault{kind: faultInvalidJSON, body: body} }
 func HeldResponse(hold *Hold) Fault { return Fault{kind: faultHold, hold: hold} }

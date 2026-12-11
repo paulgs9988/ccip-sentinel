@@ -26,7 +26,7 @@ func TestForwards(t *testing.T) {
 	proxy := New(t, backend.Addr())
 	client := dial(t, proxy.Addr())
 	server := backend.Next(t)
-	if err := proxy.AwaitActive(context.Background(), 1); err != nil {
+	if err := awaitActiveBounded(proxy, 1); err != nil {
 		t.Fatal(err)
 	}
 	write(t, client, []byte("request"))
@@ -54,17 +54,17 @@ func TestCutAllBreaksEstablishedConnection(t *testing.T) {
 	proxy := New(t, backend.Addr())
 	client := dial(t, proxy.Addr())
 	_ = backend.Next(t)
-	if err := proxy.AwaitActive(context.Background(), 1); err != nil {
+	if err := awaitActiveBounded(proxy, 1); err != nil {
 		t.Fatal(err)
 	}
 	proxy.CutAll()
-	if err := proxy.AwaitActive(context.Background(), 0); err != nil {
+	if err := awaitActiveBounded(proxy, 0); err != nil {
 		t.Fatal(err)
 	}
 	assertEOF(t, client)
 	client2 := dial(t, proxy.Addr())
 	_ = backend.Next(t)
-	if err := proxy.AwaitActive(context.Background(), 1); err != nil {
+	if err := awaitActiveBounded(proxy, 1); err != nil {
 		t.Fatal(err)
 	}
 	_ = client2.Close()
@@ -75,7 +75,7 @@ func TestCutAllCanReset(t *testing.T) {
 	proxy := New(t, backend.Addr())
 	client := dial(t, proxy.Addr())
 	_ = backend.Next(t)
-	if err := proxy.AwaitActive(context.Background(), 1); err != nil {
+	if err := awaitActiveBounded(proxy, 1); err != nil {
 		t.Fatal(err)
 	}
 	proxy.CutAll(ResetConnections())
@@ -97,7 +97,7 @@ func TestHoldStallsWithoutClosing(t *testing.T) {
 	proxy := New(t, backend.Addr())
 	client := dial(t, proxy.Addr())
 	server := backend.Next(t)
-	if err := proxy.AwaitActive(context.Background(), 1); err != nil {
+	if err := awaitActiveBounded(proxy, 1); err != nil {
 		t.Fatal(err)
 	}
 	proxy.Hold()
@@ -126,7 +126,7 @@ func TestDirectionalHolds(t *testing.T) {
 			proxy := New(t, backend.Addr())
 			client := dial(t, proxy.Addr())
 			server := backend.Next(t)
-			if err := proxy.AwaitActive(context.Background(), 1); err != nil {
+			if err := awaitActiveBounded(proxy, 1); err != nil {
 				t.Fatal(err)
 			}
 			test.hold(proxy)
@@ -164,7 +164,7 @@ func TestBytesParkedDuringHoldArriveAtRestoreAfterHalfClose(t *testing.T) {
 	proxy := New(t, backend.Addr())
 	client := dialTCP(t, proxy.Addr())
 	server := backend.Next(t)
-	if err := proxy.AwaitActive(context.Background(), 1); err != nil {
+	if err := awaitActiveBounded(proxy, 1); err != nil {
 		t.Fatal(err)
 	}
 	proxy.HoldToBackend()
@@ -177,8 +177,7 @@ func TestBytesParkedDuringHoldArriveAtRestoreAfterHalfClose(t *testing.T) {
 	}
 	proxy.Restore()
 	assertReadBounded(t, server, "commit")
-	buffer := make([]byte, 1)
-	if _, err := server.Read(buffer); !errors.Is(err, io.EOF) {
+	if err := readFailsBounded(server); !errors.Is(err, io.EOF) {
 		t.Fatalf("half-close error = %v", err)
 	}
 }
@@ -188,7 +187,7 @@ func TestHalfCloseKeepsReplyDirectionOpen(t *testing.T) {
 	proxy := New(t, backend.Addr())
 	client := dialTCP(t, proxy.Addr())
 	server := backend.Next(t)
-	if err := proxy.AwaitActive(context.Background(), 1); err != nil {
+	if err := awaitActiveBounded(proxy, 1); err != nil {
 		t.Fatal(err)
 	}
 	write(t, client, []byte("request"))
@@ -205,16 +204,16 @@ func TestCutReleasesParkedReader(t *testing.T) {
 	proxy := New(t, backend.Addr())
 	client := dial(t, proxy.Addr())
 	_ = backend.Next(t)
-	if err := proxy.AwaitActive(context.Background(), 1); err != nil {
+	if err := awaitActiveBounded(proxy, 1); err != nil {
 		t.Fatal(err)
 	}
 	proxy.HoldToBackend()
 	write(t, client, []byte("park"))
-	if err := proxy.AwaitParked(context.Background(), 4); err != nil {
+	if err := awaitParkedBounded(proxy, 4); err != nil {
 		t.Fatal(err)
 	}
 	proxy.CutAll()
-	if err := proxy.AwaitActive(context.Background(), 0); err != nil {
+	if err := awaitActiveBounded(proxy, 0); err != nil {
 		t.Fatal(err)
 	}
 	if got := proxy.Parked(); got != (ParkedBytes{}) {
@@ -227,11 +226,11 @@ func TestDownAndUp(t *testing.T) {
 	proxy := New(t, backend.Addr())
 	client := dial(t, proxy.Addr())
 	_ = backend.Next(t)
-	if err := proxy.AwaitActive(context.Background(), 1); err != nil {
+	if err := awaitActiveBounded(proxy, 1); err != nil {
 		t.Fatal(err)
 	}
 	proxy.Down(ResetConnections())
-	if err := proxy.AwaitActive(context.Background(), 0); err != nil {
+	if err := awaitActiveBounded(proxy, 0); err != nil {
 		t.Fatal(err)
 	}
 	_ = client.Close()
@@ -239,7 +238,7 @@ func TestDownAndUp(t *testing.T) {
 	proxy.Up()
 	restored := dial(t, proxy.Addr())
 	_ = backend.Next(t)
-	if err := proxy.AwaitActive(context.Background(), 1); err != nil {
+	if err := awaitActiveBounded(proxy, 1); err != nil {
 		t.Fatal(err)
 	}
 	_ = restored.Close()
@@ -273,7 +272,7 @@ func TestRefuseAndCutCatchesConnectionsBeingSetUp(t *testing.T) {
 	} else if !errors.Is(result.err, syscall.ECONNRESET) {
 		t.Fatalf("connect error = %v; want reset", result.err)
 	}
-	if err := proxy.AwaitActive(context.Background(), 0); err != nil {
+	if err := awaitActiveBounded(proxy, 0); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -322,7 +321,7 @@ func TestRestoreAfterEachMode(t *testing.T) {
 			proxy.Restore()
 			client := dial(t, proxy.Addr())
 			_ = backend.Next(t)
-			if err := proxy.AwaitActive(context.Background(), 1); err != nil {
+			if err := awaitActiveBounded(proxy, 1); err != nil {
 				t.Fatal(err)
 			}
 			_ = client.Close()
@@ -335,12 +334,12 @@ func TestNoGoroutinesLeft(t *testing.T) {
 	proxy := New(t, backend.Addr())
 	client := dial(t, proxy.Addr())
 	_ = backend.Next(t)
-	if err := proxy.AwaitActive(context.Background(), 1); err != nil {
+	if err := awaitActiveBounded(proxy, 1); err != nil {
 		t.Fatal(err)
 	}
 	proxy.Hold()
 	write(t, client, []byte("x"))
-	if err := proxy.AwaitParked(context.Background(), 1); err != nil {
+	if err := awaitParkedBounded(proxy, 1); err != nil {
 		t.Fatal(err)
 	}
 	proxy.close()
@@ -401,11 +400,16 @@ func newTCPBackend(t testing.TB) *tcpBackend {
 func (b *tcpBackend) Addr() string { return b.listener.Addr().String() }
 func (b *tcpBackend) Next(t testing.TB) net.Conn {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	select {
 	case connection := <-b.accepted:
 		return connection
 	case <-b.closed:
 		t.Fatal("backend closed before accepting")
+		return nil
+	case <-ctx.Done():
+		t.Fatalf("backend accepted no connection: %v", ctx.Err())
 		return nil
 	}
 }
@@ -436,18 +440,12 @@ func write(t testing.TB, connection net.Conn, value []byte) {
 }
 func assertRead(t testing.TB, connection net.Conn, want string) {
 	t.Helper()
-	got := make([]byte, len(want))
-	if _, err := io.ReadFull(connection, got); err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != want {
-		t.Fatalf("read = %q, want %q", got, want)
-	}
+	assertReadBounded(t, connection, want)
 }
 
 func assertReset(t testing.TB, connection net.Conn) {
 	t.Helper()
-	_, readErr := connection.Read(make([]byte, 1))
+	readErr := readFailsBounded(connection)
 	if !errors.Is(readErr, syscall.ECONNRESET) {
 		t.Fatalf("connection read error = %v; want connection reset", readErr)
 	}
@@ -455,7 +453,7 @@ func assertReset(t testing.TB, connection net.Conn) {
 
 func assertEOF(t testing.TB, connection net.Conn) {
 	t.Helper()
-	if _, err := connection.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+	if err := readFailsBounded(connection); !errors.Is(err, io.EOF) {
 		t.Fatalf("connection read error = %v; want EOF", err)
 	}
 }
@@ -471,6 +469,12 @@ func assertRefused(t testing.TB, address string) {
 	}
 	t.Cleanup(func() { _ = connection.Close() })
 	assertReset(t, connection)
+}
+
+func awaitActiveBounded(proxy *Proxy, n int) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return proxy.AwaitActive(ctx, n)
 }
 
 func awaitParkedBounded(proxy *Proxy, n int) error {

@@ -168,9 +168,6 @@ func (c *Chain) reorg(depth int, allowFinalized bool, replacements ...[]LogSpec)
 		return nil
 	}
 	retained := len(c.blocks) - depth
-	for _, block := range c.blocks[retained:] {
-		delete(c.headerNumbers, block.header.Hash)
-	}
 	oldFinalized := c.finalized
 	oldSafe := c.safe
 	next := make([]chainBlock, retained)
@@ -472,17 +469,11 @@ func (c *Chain) snapshot() chainSnapshot {
 	return chainSnapshot{id: c.id, blocks: c.blocks, transactions: c.transactions, finalized: c.finalized, safe: c.safe}
 }
 
-func (c *Chain) frozenSnapshot() chainSnapshot {
+func (c *Chain) headerNumber(hash core.Hash) (uint64, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	headerNumbers := make(map[core.Hash]uint64, len(c.headerNumbers))
-	for hash, number := range c.headerNumbers {
-		headerNumbers[hash] = number
-	}
-	return chainSnapshot{
-		id: c.id, blocks: c.blocks, transactions: c.transactions, finalized: c.finalized,
-		safe: c.safe, headerNumbers: headerNumbers,
-	}
+	number, ok := c.headerNumbers[hash]
+	return number, ok
 }
 
 func (c *Chain) headerByHash(hash core.Hash, lag uint64) (core.Header, bool) {
