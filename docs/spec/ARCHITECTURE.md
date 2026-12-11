@@ -172,6 +172,8 @@ limit. This is where back-pressure from a slow or limited provider reaches the i
 **Batches.** Calls that belong together (5.1) and multi-header reads travel as JSON-RPC batches of at most the
 provider's `MaxBatch` calls; a larger read is split. A provider that refuses batching as such is switched to single
 calls until the process restarts, and its status says so; the calls of the refused batch are sent again singly, once.
+The refusal is recorded against the provider, not against the methods the batch carried: each of those calls counts
+once, with the outcome of its own request.
 A refusal is a reply to a batch that is not an array of answers to the calls sent, has an HTTP status other than 429 or
 5xx, and either mentions batches in its error message or carries JSON-RPC error `-32600` or `-32700` with a message
 that matches none of the classification table's message patterns. Every other error for a whole batch (a rate limit, a
@@ -226,12 +228,16 @@ caller's search for a span that fits costs no further requests. A stated limit i
 classified as a range limit, and only when it is smaller than the span that was refused. An error the table does not
 recognise is `KindUnknown`. Three rules settle cases the codes leave open:
 
-- For `eth_getLogs` the code `-32602` decides nothing by itself, because providers use it for range limits as well as
-  for malformed requests: with an unrecognised message it is `KindUnknown`, not `KindInvalidRequest`.
+- For `eth_getLogs` the code `-32602` decides nothing, because providers use it for range limits as well as for
+  malformed requests, and neither does the text that usually comes with it ("invalid params", "invalid argument").
+  Unless the message matches a range, response-size or rate pattern, the error is `KindUnknown`, not
+  `KindInvalidRequest`. The client builds every `eth_getLogs` request itself, so a provider that calls one invalid
+  is far more likely to be refusing it than to be right, and the read must be tried elsewhere.
 - HTTP 413 with an unrecognised message means "ask for less" on `eth_getLogs` (`KindResponseTooLarge`) and
   `KindUnsupported` on every other method, whose requests do not get smaller by asking again.
-- A call that fails after the caller's context has ended is `KindCanceled`, whatever the transport reported. Only the
-  client's own per-request timeout is a provider fault (`KindTransient`).
+- A call that fails after the caller's context has ended is `KindCanceled`, whatever the transport reported, and so is
+  one that was still waiting for a token or a concurrency slot when that happened. Only the client's own per-request
+  timeout is a provider fault (`KindTransient`).
 
 **Chain identity.** A provider whose `eth_chainId` differs from the configured chain is disabled until restart and
 reported with `KindFatal`. A mistyped URL must not be able to feed one chain's logs into another chain's tables.
