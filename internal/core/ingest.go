@@ -32,11 +32,28 @@ type LogBatch struct {
 	Source BatchSource
 	// ObservedAt is when the service read the batch from the chain.
 	ObservedAt time.Time
-	// FinalizedKnown and FinalizedNumber give the chain's finalized height as
-	// recorded in the same transaction. Logs at or below it are final when
-	// they arrive, and LogSink.Finalized will not be called for them again.
+	// FinalizedKnown and FinalizedNumber give the chain's recorded finalized
+	// height at the time of the batch. Logs at or below it were already final
+	// when the service read them.
 	FinalizedKnown  bool
 	FinalizedNumber uint64
+}
+
+// ChainAdvance describes the position of a chain as recorded in the current
+// transaction.
+type ChainAdvance struct {
+	ChainID    ChainID
+	ObservedAt time.Time
+	// Head, Safe and Finalized are the recorded blocks. Safe is nil when the
+	// chain does not serve a safe tag.
+	Head      BlockRef
+	HeadTime  time.Time
+	Safe      *BlockRef
+	Finalized BlockRef
+	// PreviousFinalized is the finalized block recorded before this
+	// transaction, or the zero BlockRef when there was none. It equals
+	// Finalized when the finalized block did not move.
+	PreviousFinalized BlockRef
 }
 
 // LogSink turns canonical logs into derived state. The message lifecycle
@@ -69,10 +86,14 @@ type LogSink interface {
 	// reconciliation found them to be wrong. The raw logs of those blocks are
 	// already marked non-canonical when Revert is called.
 	Revert(ctx context.Context, tx pgx.Tx, chain ChainID, orphaned []BlockRef, at time.Time) error
-	// Finalized is called when the chain's finalized block advances from
-	// previous (exclusive) to finalized (inclusive). previous is the zero
-	// BlockRef when no finalized block was recorded before.
-	Finalized(ctx context.Context, tx pgx.Tx, chain ChainID, previous, finalized BlockRef, observedAt time.Time) error
+	// Advanced is called whenever the engine records a new position for the
+	// chain, after any Apply in the same transaction. A sink uses it to derive
+	// facts that depend on how far the chain has come rather than on a log:
+	// that a block has become final, that the safe block has passed it, or
+	// that it has reached a given depth below the head. Because the head can
+	// be reorganised, anything derived from Head or Safe must be undone by
+	// Revert when the block it was derived for is orphaned.
+	Advanced(ctx context.Context, tx pgx.Tx, advance ChainAdvance) error
 }
 
 // NopSink is a LogSink that derives nothing. It is useful for running the
@@ -85,6 +106,4 @@ func (NopSink) Apply(context.Context, pgx.Tx, LogBatch) error { return nil }
 
 func (NopSink) Revert(context.Context, pgx.Tx, ChainID, []BlockRef, time.Time) error { return nil }
 
-func (NopSink) Finalized(context.Context, pgx.Tx, ChainID, BlockRef, BlockRef, time.Time) error {
-	return nil
-}
+func (NopSink) Advanced(context.Context, pgx.Tx, ChainAdvance) error { return nil }

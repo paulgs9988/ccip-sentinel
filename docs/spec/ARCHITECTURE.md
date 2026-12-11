@@ -281,8 +281,8 @@ The engine for a chain runs this loop while it holds the chain's lease.
    stored tip, no reorganisation), record it, and after `StaleObservations` in a row release the pin so that the pool
    can choose again.
 3. If the observation carries a `Reorg`, run the rollback transaction (7.4) and start the loop again.
-4. Choose a range: `from = next_block`, `to = min(head, from + span - 1)`. If `from > head`, record the position and
-   wait for the next poll.
+4. Choose a range: `from = next_block`, `to = min(head, from + span - 1)`. If `from > head`, record the position (7.3)
+   and wait for the next poll.
 5. `logs, anchor = Logs(filter, from, to)`. On `KindRangeTooLarge` or `KindResponseTooLarge` shrink the span (7.6) and
    try again.
 6. Fetch the headers of the distinct blocks that contain logs (`HeadersByNumbers`; the anchor already covers its own
@@ -308,11 +308,14 @@ One transaction per range, `READ COMMITTED`, in this order (the order is the loc
    orphaned_at = NULL WHERE NOT raw_logs.canonical`. A log that is already stored and canonical is left alone; a log
    whose block was orphaned and is canonical again is restored.
 5. `LogSink.Apply` with every log of the range, new or not, and the finalized height.
-6. If the finalized block advanced: `LogSink.Finalized(previous, finalized)`, then `BlockWindowWriter.Prune` through the
-   finalized height.
-7. `BlockWindowWriter.SetPosition`, and `SetStatus` when the status changed.
-8. Advance the cursor to `to + 1`.
-9. Commit.
+6. `BlockWindowWriter.SetPosition`, and `SetStatus` when the status changed.
+7. `LogSink.Advanced` with the recorded head, safe and finalized blocks and the previously recorded finalized block.
+8. If the finalized block advanced: `BlockWindowWriter.Prune` through the finalized height.
+9. Advance the cursor to `to + 1`.
+10. Commit.
+
+When there is nothing to read (`from > head`) the engine still records the position, in a transaction that consists of
+steps 1, 2, 6, 7, 8 and 10, at most once per poll.
 
 Either all of this happens or none of it. A crash before the commit leaves the cursor where it was, and the range is
 read again on restart; because inserts are keyed by the log's identity and the sink is idempotent, reading a range twice
@@ -453,8 +456,9 @@ incident transition committed.
 ## 10. Projection seam
 
 `core.LogSink` is the boundary between this foundation and everything that understands CCIP. The engine hands it
-canonical logs (`Apply`), tells it which blocks stopped being canonical (`Revert`), and tells it when the finalized
-block advances (`Finalized`), always inside the transaction in which the engine records the same facts. The sink's
+canonical logs (`Apply`), tells it which blocks stopped being canonical (`Revert`), and tells it how far the chain has
+come each time it records a new position (`Advanced`: head, safe and finalized block), always inside the transaction in
+which the engine records the same facts. The sink's
 obligations (idempotent, order-insensitive across chains, reversible, no side effects outside the transaction) are
 stated on the interface.
 
