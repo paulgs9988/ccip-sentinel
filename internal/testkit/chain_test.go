@@ -155,7 +155,7 @@ func TestUpstreamViewsAndTags(t *testing.T) {
 
 func TestUpstreamHeaderByHashUsesCurrentView(t *testing.T) {
 	chain := NewChain(t, 1)
-	header := chain.Mine(1)[0]
+	header := chain.Mine(2)[1]
 	upstream := chain.Client()
 
 	got, ok := upstream.HeaderByHash(header.Hash)
@@ -164,6 +164,15 @@ func TestUpstreamHeaderByHashUsesCurrentView(t *testing.T) {
 	}
 	if _, ok := upstream.HeaderByHash(core.Hash{1}); ok {
 		t.Fatal("HeaderByHash() found an unknown hash")
+	}
+	upstream.Freeze()
+	chain.Reorg(1, nil)
+	if got, ok := upstream.HeaderByHash(header.Hash); !ok || got != header {
+		t.Fatalf("frozen HeaderByHash() = (%+v, %v), want (%+v, true)", got, ok, header)
+	}
+	upstream.Lag(1)
+	if _, ok := upstream.HeaderByHash(header.Hash); ok {
+		t.Fatal("lagged HeaderByHash() found a hidden header")
 	}
 	if calls := upstream.Calls(); len(calls) != 0 {
 		t.Fatalf("HeaderByHash recorded %d calls, want none", len(calls))

@@ -1,20 +1,22 @@
 // Package rpcserver exposes a scripted testkit upstream through Ethereum
 // JSON-RPC over HTTP.
 //
-// Classified upstream errors use these provider-style wire forms:
+// Each request consumes exactly one matching upstream operation:
+// eth_chainId uses ChainID, eth_getBlockByNumber uses HeaderByNumber or
+// HeaderByTag, eth_getLogs uses Logs, eth_getTransactionByHash uses
+// TransactionByHash, and eth_call uses Call. Timestamp and block-parameter
+// resolution use unrecorded lookups and consume no failure or OnCall hook.
 //
-//	KindUnknown          -32000  "unknown provider error"
-//	KindTransient        -32000  "upstream temporarily unavailable"
-//	KindRateLimited      -32005  "rate limit exceeded"
-//	KindRangeTooLarge    -32602  "query exceeds max block range"
-//	KindResponseTooLarge -32005  "query returned more than allowed results"
-//	KindUnsupported      -32601  "method or tag unsupported"
-//	KindInconsistent     -32000  "inconsistent upstream response"
-//	KindInvalidRequest   -32602  "invalid parameters"
-//	KindFatal            -32000  "provider chain mismatch"
-//	KindCanceled         -32000  "request canceled"
-//
-// KindNotFound is represented by a null result.
+// Classified errors use provider wire forms recognized by internal/rpc:
+// KindUnknown is JSON-RPC -32000; KindTransient is HTTP 503; KindRateLimited
+// is HTTP 429 with Retry-After when supplied; KindRangeTooLarge is -32602 with
+// "eth_getLogs is limited to a N range"; KindResponseTooLarge is -32005 with
+// "query returned more than allowed results"; KindUnsupported is -32601;
+// KindInvalidRequest is -32602, except call reverts use code 3. Not-found
+// blocks and transactions are null, while missing log anchors and call blocks
+// are -32000 errors containing "header not found". KindInconsistent,
+// KindFatal, and KindCanceled are internal states that cannot be scripted onto
+// a provider wire; encountering one fails the test.
 package rpcserver
 
 import (
@@ -52,6 +54,7 @@ type Fault struct {
 	bytes      int
 	body       string
 	hold       *Hold
+	persistent bool
 }
 
 type faultKind uint8
@@ -63,10 +66,16 @@ const (
 	faultInvalidJSON
 	faultHold
 	faultOversized
+	faultDisconnect
 )
 
-func HTTPStatus(status int, retryAfter string) Fault {
-	return Fault{kind: faultHTTP, status: status, retryAfter: retryAfter}
+// HTTPStatus returns an HTTP fault. The optional body is written verbatim.
+func HTTPStatus(status int, retryAfter string, body ...string) Fault {
+	fault := Fault{kind: faultHTTP, status: status, retryAfter: retryAfter}
+	if len(body) > 0 {
+		fault.body = body[0]
+	}
+	return fault
 }
 
 func JSONRPCError(code int, message string, data any) Fault {
@@ -74,21 +83,22 @@ func JSONRPCError(code int, message string, data any) Fault {
 }
 
 func TruncatedBody(after int) Fault { return Fault{kind: faultTruncate, bytes: after} }
-
 func InvalidJSON(body string) Fault { return Fault{kind: faultInvalidJSON, body: body} }
-
 func HeldResponse(hold *Hold) Fault { return Fault{kind: faultHold, hold: hold} }
-
 func OversizedBody(bytes int) Fault { return Fault{kind: faultOversized, bytes: bytes} }
+func Disconnect() Fault             { return Fault{kind: faultDisconnect} }
+
+// CloseConnection is an alias for Disconnect.
+func CloseConnection() Fault { return Disconnect() }
+
+// UntilCleared makes a fault remain active until ClearFaults is called.
+func UntilCleared(fault Fault) Fault { fault.persistent = true; return fault }
 
 func WithFault(method string, fault Fault, times int) Option {
-	return func(c *config) {
-		c.faults[method] = append(c.faults[method], scriptedFault{fault: fault, left: times})
-	}
+	return func(c *config) { c.faults[method] = append(c.faults[method], scriptedFault{fault: fault, left: times}) }
 }
 
-func WithBlockTimestamps() Option { return func(c *config) { c.blockTimestamps = true } }
-
+func WithBlockTimestamps() Option        { return func(c *config) { c.blockTimestamps = true } }
 func WithChainID(id core.ChainID) Option { return func(c *config) { c.chainID = &id } }
 
 type BatchRefusal uint8
@@ -100,7 +110,9 @@ const (
 )
 
 func WithBatchRefusal(style BatchRefusal, times int) Option {
-	return func(c *config) { c.batchRefusals = append(c.batchRefusals, counted[BatchRefusal]{style, times}) }
+	return func(c *config) {
+		c.batchRefusals = append(c.batchRefusals, counted[BatchRefusal]{value: style, left: times})
+	}
 }
 
 func WithEIP1898Refusal(times int) Option { return func(c *config) { c.eip1898 = times } }
@@ -114,7 +126,9 @@ const (
 )
 
 func WithBatchMutation(mutation BatchMutation, times int) Option {
-	return func(c *config) { c.batchMutations = append(c.batchMutations, counted[BatchMutation]{mutation, times}) }
+	return func(c *config) {
+		c.batchMutations = append(c.batchMutations, counted[BatchMutation]{value: mutation, left: times})
+	}
 }
 
 type Hold struct {
@@ -124,11 +138,9 @@ type Hold struct {
 	entered     chan struct{}
 }
 
-func NewHold() *Hold { return &Hold{ch: make(chan struct{}), entered: make(chan struct{})} }
-
+func NewHold() *Hold     { return &Hold{ch: make(chan struct{}), entered: make(chan struct{})} }
 func (h *Hold) Release() { h.once.Do(func() { close(h.ch) }) }
 
-// Await blocks until a response reaches this hold or ctx ends.
 func (h *Hold) Await(ctx context.Context) error {
 	select {
 	case <-h.entered:
@@ -139,17 +151,19 @@ func (h *Hold) Await(ctx context.Context) error {
 }
 
 type Request struct {
-	Method    string
-	Params    json.RawMessage
-	Batch     bool
-	BatchSize int
-	Headers   http.Header
+	HTTPMethod string
+	Path       string
+	Method     string
+	Params     json.RawMessage
+	Batch      bool
+	BatchSize  int
+	Headers    http.Header
 }
 
 type Server struct {
+	t        testing.TB
 	upstream *testkit.Upstream
-	server   *http.Server
-	listener net.Listener
+	address  string
 	url      string
 
 	mu              sync.Mutex
@@ -160,8 +174,14 @@ type Server struct {
 	eip1898         int
 	blockTimestamps bool
 	chainID         *core.ChainID
-	closeOnce       sync.Once
-	wg              sync.WaitGroup
+	knownHashes     map[core.Hash]struct{}
+
+	lifeMu   sync.Mutex
+	server   *http.Server
+	listener net.Listener
+	closed   bool
+	serveWG  sync.WaitGroup
+	handlers sync.WaitGroup
 }
 
 type config struct {
@@ -177,10 +197,10 @@ type scriptedFault struct {
 	fault Fault
 	left  int
 }
-
 type counted[T any] struct {
-	value T
-	left  int
+	value      T
+	left       int
+	persistent bool
 }
 
 func New(t testing.TB, upstream *testkit.Upstream, opts ...Option) *Server {
@@ -197,23 +217,62 @@ func New(t testing.TB, upstream *testkit.Upstream, opts ...Option) *Server {
 		t.Fatalf("rpcserver.New: listen: %v", err)
 	}
 	s := &Server{
-		upstream: upstream, listener: listener, url: "http://" + listener.Addr().String(),
+		t: t, upstream: upstream, address: listener.Addr().String(), url: "http://" + listener.Addr().String(),
 		faults: c.faults, batchRefusals: c.batchRefusals, batchMutations: c.batchMutations,
 		eip1898: c.eip1898, blockTimestamps: c.blockTimestamps, chainID: c.chainID,
+		knownHashes: make(map[core.Hash]struct{}),
 	}
-	s.server = &http.Server{Handler: s, ReadHeaderTimeout: 5 * time.Second}
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		if serveErr := s.server.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			t.Errorf("rpcserver: serve: %v", serveErr)
-		}
-	}()
+	s.validateScripts()
+	s.startWithListener(listener)
 	t.Cleanup(s.close)
 	return s
 }
 
 func (s *Server) URL() string { return s.url }
+
+// Fault appends a fault script while the server is running.
+func (s *Server) Fault(method string, fault Fault, times int) {
+	if err := validateFault(method, fault, times); err != nil {
+		s.t.Errorf("rpcserver.Fault: %v", err)
+		return
+	}
+	s.mu.Lock()
+	s.faults[method] = append(s.faults[method], scriptedFault{fault: fault, left: times})
+	s.mu.Unlock()
+}
+
+func (s *Server) FaultUntilCleared(method string, fault Fault) {
+	s.Fault(method, UntilCleared(fault), 1)
+}
+
+func (s *Server) ClearFaults() {
+	s.mu.Lock()
+	s.faults = make(map[string][]scriptedFault)
+	s.mu.Unlock()
+}
+
+// RefuseBatches appends a batch-refusal script while the server is running.
+func (s *Server) RefuseBatches(style BatchRefusal, times int) {
+	if err := validateBatchRefusal(style, times); err != nil {
+		s.t.Errorf("rpcserver.RefuseBatches: %v", err)
+		return
+	}
+	s.mu.Lock()
+	s.batchRefusals = append(s.batchRefusals, counted[BatchRefusal]{value: style, left: times})
+	s.mu.Unlock()
+}
+
+func (s *Server) RefuseBatchesUntilCleared(style BatchRefusal) {
+	if err := validateBatchRefusal(style, 1); err != nil {
+		s.t.Errorf("rpcserver.RefuseBatchesUntilCleared: %v", err)
+		return
+	}
+	s.mu.Lock()
+	s.batchRefusals = append(s.batchRefusals, counted[BatchRefusal]{value: style, left: 1, persistent: true})
+	s.mu.Unlock()
+}
+
+func (s *Server) ClearBatchRefusals() { s.mu.Lock(); s.batchRefusals = nil; s.mu.Unlock() }
 
 func (s *Server) Requests() []Request {
 	s.mu.Lock()
@@ -227,18 +286,129 @@ func (s *Server) Requests() []Request {
 	return out
 }
 
-func (s *Server) Reset() {
-	s.mu.Lock()
-	s.requests = nil
-	s.mu.Unlock()
+func (s *Server) Reset() { s.mu.Lock(); s.requests = nil; s.mu.Unlock() }
+
+// Stop makes the address refuse connections and waits for every handler.
+func (s *Server) Stop() {
+	s.lifeMu.Lock()
+	server, listener := s.server, s.listener
+	s.server, s.listener = nil, nil
+	s.lifeMu.Unlock()
+	if server == nil {
+		return
+	}
+	_ = server.Close()
+	_ = listener.Close()
+	s.serveWG.Wait()
+	s.handlers.Wait()
+}
+
+// Start resumes service on the same address after Stop.
+func (s *Server) Start() {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	if s.closed {
+		s.t.Error("rpcserver.Start: server cleanup has run")
+		return
+	}
+	if s.server != nil {
+		return
+	}
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", s.address)
+	if err != nil {
+		s.t.Errorf("rpcserver.Start: listen: %v", err)
+		return
+	}
+	s.startWithListenerLocked(listener)
+}
+
+func (s *Server) startWithListener(listener net.Listener) {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	s.startWithListenerLocked(listener)
+}
+
+func (s *Server) startWithListenerLocked(listener net.Listener) {
+	server := &http.Server{Handler: s, ReadHeaderTimeout: 24 * time.Hour}
+	s.server, s.listener = server, listener
+	s.serveWG.Add(1)
+	go func() {
+		defer s.serveWG.Done()
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.t.Errorf("rpcserver: serve: %v", err)
+		}
+	}()
 }
 
 func (s *Server) close() {
-	s.closeOnce.Do(func() {
-		_ = s.server.Close()
-		_ = s.listener.Close()
-		s.wg.Wait()
-	})
+	s.Stop()
+	s.lifeMu.Lock()
+	s.closed = true
+	s.lifeMu.Unlock()
+}
+
+func (s *Server) validateScripts() {
+	for method, queue := range s.faults {
+		for _, script := range queue {
+			if err := validateFault(method, script.fault, script.left); err != nil {
+				s.t.Errorf("rpcserver.New: %v", err)
+			}
+		}
+	}
+	for _, script := range s.batchRefusals {
+		if err := validateBatchRefusal(script.value, script.left); err != nil {
+			s.t.Errorf("rpcserver.New: %v", err)
+		}
+	}
+	if s.eip1898 < 0 {
+		s.t.Error("rpcserver.New: EIP-1898 refusal count must not be negative")
+	}
+}
+
+func validateFault(method string, fault Fault, times int) error {
+	if !validRPCMethod(method) {
+		return fmt.Errorf("unknown method %q", method)
+	}
+	if times <= 0 {
+		return fmt.Errorf("times must be positive")
+	}
+	if fault.kind < faultHTTP || fault.kind > faultDisconnect {
+		return fmt.Errorf("unknown fault")
+	}
+	if fault.kind == faultHold && fault.hold == nil {
+		return fmt.Errorf("HeldResponse requires a hold")
+	}
+	if fault.kind == faultHTTP && fault.status <= 0 {
+		return fmt.Errorf("HTTPStatus requires a positive status")
+	}
+	if fault.kind == faultTruncate && fault.bytes < 0 {
+		return fmt.Errorf("TruncatedBody requires a non-negative byte count")
+	}
+	if fault.kind == faultOversized && fault.bytes < 0 {
+		return fmt.Errorf("OversizedBody requires a non-negative byte count")
+	}
+	return nil
+}
+
+func validRPCMethod(method string) bool {
+	switch method {
+	case BatchMethod, "eth_chainId", "eth_getBlockByNumber", "eth_getLogs", "eth_getTransactionByHash", "eth_call":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateBatchRefusal(style BatchRefusal, times int) error {
+	if times <= 0 {
+		return fmt.Errorf("times must be positive")
+	}
+	switch style {
+	case BatchErrorObject, BatchHTTP400, BatchInvalidRequest:
+		return nil
+	default:
+		return fmt.Errorf("unknown batch refusal %d", style)
+	}
 }
 
 type rpcRequest struct {
@@ -247,83 +417,133 @@ type rpcRequest struct {
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params"`
 }
-
 type rpcResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
 	Result  any             `json:"result,omitempty"`
 	Error   *rpcError       `json:"error,omitempty"`
 }
-
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 	Data    any    `json:"data,omitempty"`
 }
+type httpFailure struct {
+	status     int
+	retryAfter string
+	response   rpcResponse
+}
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.handlers.Add(1)
+	defer s.handlers.Done()
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		http.Error(w, "read request", http.StatusBadRequest)
+		s.writeJSON(w, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error"}})
 		return
 	}
 	trimmed := bytes.TrimSpace(body)
 	batch := len(trimmed) > 0 && trimmed[0] == '['
-	var requests []rpcRequest
-	if batch {
-		if err := json.Unmarshal(trimmed, &requests); err != nil || len(requests) == 0 {
-			s.writeJSON(w, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
-			return
-		}
-	} else {
-		var request rpcRequest
-		if err := json.Unmarshal(trimmed, &request); err != nil {
-			s.writeJSON(w, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
-			return
-		}
-		requests = []rpcRequest{request}
+	requests, ok := decodeRequests(trimmed, batch)
+	if !ok {
+		s.writeJSON(w, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error"}})
+		return
 	}
-	s.record(requests, batch, r.Header)
+	s.record(requests, batch, r)
 	if batch {
-		if refusal, ok := s.takeBatchRefusal(); ok {
+		if refusal, found := s.takeBatchRefusal(); found {
 			s.refuseBatch(w, refusal)
 			return
 		}
 	}
-	if fault, ok := s.takeFault(requests, batch); ok && s.applyWholeFault(w, r, fault) {
-		return
+	selected, hasFault := s.takeFault(requests, batch)
+	var postFault *Fault
+	if hasFault {
+		switch selected.fault.kind {
+		case faultRPC:
+			// Applied below so method-scoped batch faults replace only one item.
+		case faultHold:
+			selected.fault.hold.enteredOnce.Do(func() { close(selected.fault.hold.entered) })
+			select {
+			case <-selected.fault.hold.ch:
+			case <-r.Context().Done():
+				return
+			}
+		case faultTruncate:
+			postFault = &selected.fault
+		case faultHTTP, faultInvalidJSON, faultOversized, faultDisconnect:
+			if s.applyImmediateFault(w, selected.fault) {
+				return
+			}
+		}
 	}
 	responses := make([]rpcResponse, len(requests))
+	responseIsBatch := batch
 	for i := range requests {
-		responses[i] = s.answer(r.Context(), requests[i])
-		if fault, ok := s.takeMethodRPCFault(requests[i].Method); ok {
-			responses[i].Result = nil
-			responses[i].Error = &rpcError{Code: fault.code, Message: fault.message, Data: fault.data}
+		if hasFault && selected.fault.kind == faultRPC && (selected.whole || selected.index == i) {
+			id := slices.Clone(requests[i].ID)
+			if selected.whole {
+				id = json.RawMessage("null")
+			}
+			responses[i] = rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: selected.fault.code, Message: selected.fault.message, Data: selected.fault.data}}
+			if selected.whole {
+				responses = responses[:1]
+				responseIsBatch = false
+				break
+			}
+			continue
+		}
+		var failure *httpFailure
+		responses[i], failure = s.answer(r.Context(), requests[i])
+		if failure != nil {
+			s.writeHTTPFailure(w, *failure)
+			return
 		}
 	}
-	if batch {
-		if mutation, ok := s.takeBatchMutation(); ok {
+	if responseIsBatch {
+		if mutation, found := s.takeBatchMutation(); found {
 			responses = mutateBatch(responses, mutation)
 		}
-		s.writeJSON(w, responses)
+	}
+	value := any(responses)
+	if !responseIsBatch {
+		value = responses[0]
+	}
+	encoded, _ := json.Marshal(value)
+	encoded = append(encoded, '\n')
+	if postFault != nil {
+		s.writeTruncated(w, encoded, postFault.bytes)
 		return
 	}
-	s.writeJSON(w, responses[0])
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(encoded)
 }
 
-func (s *Server) record(requests []rpcRequest, batch bool, headers http.Header) {
+func decodeRequests(body []byte, batch bool) ([]rpcRequest, bool) {
+	if batch {
+		var requests []rpcRequest
+		if err := json.Unmarshal(body, &requests); err != nil || len(requests) == 0 {
+			return nil, false
+		}
+		return requests, true
+	}
+	var request rpcRequest
+	if err := json.Unmarshal(body, &request); err != nil {
+		return nil, false
+	}
+	return []rpcRequest{request}, true
+}
+
+func (s *Server) record(requests []rpcRequest, batch bool, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, request := range requests {
-		s.requests = append(s.requests, Request{
-			Method: request.Method, Params: slices.Clone(request.Params), Batch: batch,
-			BatchSize: len(requests), Headers: headers.Clone(),
-		})
+		s.requests = append(s.requests, Request{HTTPMethod: r.Method, Path: r.URL.Path, Method: request.Method, Params: slices.Clone(request.Params), Batch: batch, BatchSize: len(requests), Headers: r.Header.Clone()})
 	}
 }
 
-func (s *Server) answer(ctx context.Context, request rpcRequest) rpcResponse {
-	response := rpcResponse{JSONRPC: "2.0", ID: slices.Clone(request.ID)}
+func (s *Server) answer(ctx context.Context, request rpcRequest) (rpcResponse, *httpFailure) {
+	response := rpcResponse{JSONRPC: "2.0", ID: nonemptyID(request.ID)}
 	var result any
 	var err error
 	switch request.Method {
@@ -343,18 +563,65 @@ func (s *Server) answer(ctx context.Context, request rpcRequest) rpcResponse {
 		result, err = s.call(ctx, request.Params)
 	default:
 		response.Error = &rpcError{Code: -32601, Message: "method not found"}
-		return response
+		return response, nil
 	}
-	if err != nil {
-		if core.KindOf(err) == core.KindNotFound {
-			response.Result = json.RawMessage("null")
-			return response
+	if err == nil {
+		response.Result = result
+		return response, nil
+	}
+	if core.KindOf(err) == core.KindNotFound && (request.Method == "eth_getBlockByNumber" || request.Method == "eth_getTransactionByHash") {
+		response.Result = json.RawMessage("null")
+		return response, nil
+	}
+	if failure := s.classifiedFailure(request, err); failure != nil {
+		return response, failure
+	}
+	response.Error = wireError(err)
+	return response, nil
+}
+
+func nonemptyID(id json.RawMessage) json.RawMessage {
+	if len(id) == 0 {
+		return json.RawMessage("null")
+	}
+	return slices.Clone(id)
+}
+
+func (s *Server) classifiedFailure(request rpcRequest, err error) *httpFailure {
+	kind := core.KindOf(err)
+	if !providerCanRepresent(kind) {
+		s.t.Errorf("rpcserver: error kind %s cannot be represented by a provider response", kind)
+		return nil
+	}
+	switch kind {
+	case core.KindTransient:
+		return &httpFailure{status: http.StatusServiceUnavailable, response: rpcResponse{JSONRPC: "2.0", ID: nonemptyID(request.ID), Error: &rpcError{Code: -32000, Message: "upstream temporarily unavailable"}}}
+	case core.KindRateLimited:
+		retry := ""
+		if delay, ok := core.RetryAfter(err); ok {
+			retry = strconv.FormatInt(int64(delay.Seconds()), 10)
 		}
-		response.Error = wireError(err)
-		return response
+		return &httpFailure{status: http.StatusTooManyRequests, retryAfter: retry, response: rpcResponse{JSONRPC: "2.0", ID: nonemptyID(request.ID), Error: &rpcError{Code: -32005, Message: "rate limit exceeded"}}}
+	case core.KindUnknown, core.KindRangeTooLarge, core.KindResponseTooLarge, core.KindNotFound,
+		core.KindUnsupported, core.KindInvalidRequest:
+		return nil
+	case core.KindInconsistent, core.KindFatal, core.KindCanceled:
+		return nil
+	default:
+		return nil
 	}
-	response.Result = result
-	return response
+}
+
+func providerCanRepresent(kind core.ErrorKind) bool {
+	switch kind {
+	case core.KindInconsistent, core.KindFatal, core.KindCanceled:
+		return false
+	case core.KindUnknown, core.KindTransient, core.KindRateLimited, core.KindRangeTooLarge,
+		core.KindResponseTooLarge, core.KindNotFound, core.KindUnsupported, core.KindInvalidRequest:
+		return true
+	default:
+		return true
+	}
 }
 
 func (s *Server) block(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -380,11 +647,14 @@ func (s *Server) block(ctx context.Context, raw json.RawMessage) (any, error) {
 		number, err = parseQuantity(selector)
 		if err == nil {
 			header, err = s.upstream.HeaderByNumber(ctx, number)
+		} else {
+			err = core.E(core.KindInvalidRequest, "eth_getBlockByNumber", err)
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
+	s.remember(header.Hash)
 	return blockJSON(header), nil
 }
 
@@ -406,74 +676,93 @@ func (s *Server) logs(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, core.E(core.KindInvalidRequest, "eth_getLogs", err)
 	}
-	filter := core.LogFilter{}
-	if len(params[0].Address) > 0 && string(params[0].Address) != "null" {
-		if params[0].Address[0] == '[' {
-			var values []string
-			if err := json.Unmarshal(params[0].Address, &values); err != nil {
-				return nil, core.E(core.KindInvalidRequest, "eth_getLogs", err)
-			}
-			for _, value := range values {
-				address, err := core.ParseAddress(value)
-				if err != nil {
-					return nil, core.E(core.KindInvalidRequest, "eth_getLogs", err)
+	filter, err := parseFilter(params[0].Address, params[0].Topics)
+	if err != nil {
+		return nil, err
+	}
+	logs, _, err := s.upstream.Logs(ctx, filter, from, to)
+	if err != nil {
+		switch {
+		case core.KindOf(err) == core.KindNotFound && strings.Contains(err.Error(), "anchor block"):
+			logs = s.upstream.LogsAvailable(filter, from, to)
+		case core.KindOf(err) == core.KindRangeTooLarge:
+			limit := s.upstream.RangeLimit()
+			if limit == 0 {
+				limit = 1
+				if to > from {
+					limit = to - from
 				}
-				filter.Addresses = append(filter.Addresses, address)
 			}
-		} else {
-			var value string
-			if err := json.Unmarshal(params[0].Address, &value); err != nil {
-				return nil, core.E(core.KindInvalidRequest, "eth_getLogs", err)
-			}
-			address, err := core.ParseAddress(value)
-			if err != nil {
-				return nil, core.E(core.KindInvalidRequest, "eth_getLogs", err)
-			}
-			filter.Addresses = []core.Address{address}
+			return nil, &forcedRPCError{code: -32602, message: fmt.Sprintf("eth_getLogs is limited to a %d range", limit)}
+		default:
+			return nil, err
 		}
 	}
-	if len(params[0].Topics) > 0 && string(params[0].Topics[0]) != "null" {
+	result := make([]map[string]any, len(logs))
+	for i, log := range logs {
+		result[i] = map[string]any{"address": log.Address.Hex(), "topics": hashes(log.Topics), "data": dataHex(log.Data), "blockNumber": quantity(log.BlockNumber), "blockHash": log.BlockHash.Hex(), "transactionHash": log.TxHash.Hex(), "transactionIndex": quantity(uint64(log.TxIndex)), "logIndex": quantity(uint64(log.LogIndex)), "removed": false}
+		s.remember(log.BlockHash)
+		if s.blockTimestamps {
+			header, ok := s.upstream.HeaderByHash(log.BlockHash)
+			if !ok {
+				return nil, &forcedRPCError{code: -32000, message: "header for hash not found"}
+			}
+			result[i]["blockTimestamp"] = quantity(uint64(header.Time.Unix()))
+		} // #nosec G115 -- EVM timestamps are non-negative.
+	}
+	return result, nil
+}
+
+func parseFilter(rawAddress json.RawMessage, topics []json.RawMessage) (core.LogFilter, error) {
+	if len(rawAddress) == 0 || string(rawAddress) == "null" {
+		return core.LogFilter{}, &forcedRPCError{code: -32602, message: "invalid params: address is required"}
+	}
+	filter := core.LogFilter{}
+	if rawAddress[0] == '[' {
 		var values []string
-		if params[0].Topics[0][0] == '[' {
-			if err := json.Unmarshal(params[0].Topics[0], &values); err != nil {
-				return nil, core.E(core.KindInvalidRequest, "eth_getLogs", err)
+		if err := json.Unmarshal(rawAddress, &values); err != nil || len(values) == 0 {
+			return filter, &forcedRPCError{code: -32602, message: "invalid params: address is required"}
+		}
+		for _, value := range values {
+			address, err := core.ParseAddress(value)
+			if err != nil {
+				return filter, core.E(core.KindInvalidRequest, "eth_getLogs", err)
+			}
+			filter.Addresses = append(filter.Addresses, address)
+		}
+	} else {
+		var value string
+		if err := json.Unmarshal(rawAddress, &value); err != nil {
+			return filter, core.E(core.KindInvalidRequest, "eth_getLogs", err)
+		}
+		address, err := core.ParseAddress(value)
+		if err != nil {
+			return filter, core.E(core.KindInvalidRequest, "eth_getLogs", err)
+		}
+		filter.Addresses = []core.Address{address}
+	}
+	if len(topics) > 0 && string(topics[0]) != "null" {
+		var values []string
+		if topics[0][0] == '[' {
+			if err := json.Unmarshal(topics[0], &values); err != nil {
+				return filter, core.E(core.KindInvalidRequest, "eth_getLogs", err)
 			}
 		} else {
 			var value string
-			if err := json.Unmarshal(params[0].Topics[0], &value); err != nil {
-				return nil, core.E(core.KindInvalidRequest, "eth_getLogs", err)
+			if err := json.Unmarshal(topics[0], &value); err != nil {
+				return filter, core.E(core.KindInvalidRequest, "eth_getLogs", err)
 			}
 			values = []string{value}
 		}
 		for _, value := range values {
 			topic, err := core.ParseHash(value)
 			if err != nil {
-				return nil, core.E(core.KindInvalidRequest, "eth_getLogs", err)
+				return filter, core.E(core.KindInvalidRequest, "eth_getLogs", err)
 			}
 			filter.Topic0 = append(filter.Topic0, topic)
 		}
 	}
-	logs, _, err := s.upstream.Logs(ctx, filter, from, to)
-	if err != nil {
-		return nil, err
-	}
-	result := make([]map[string]any, len(logs))
-	for i, log := range logs {
-		result[i] = map[string]any{
-			"address": log.Address.Hex(), "topics": hashes(log.Topics), "data": dataHex(log.Data),
-			"blockNumber": quantity(log.BlockNumber), "blockHash": log.BlockHash.Hex(),
-			"transactionHash": log.TxHash.Hex(), "transactionIndex": quantity(uint64(log.TxIndex)),
-			"logIndex": quantity(uint64(log.LogIndex)), "removed": false,
-		}
-		if s.blockTimestamps {
-			header, headerErr := s.upstream.HeaderByNumber(ctx, log.BlockNumber)
-			if headerErr != nil {
-				return nil, headerErr
-			}
-			result[i]["blockTimestamp"] = quantity(uint64(header.Time.Unix())) // #nosec G115 -- EVM timestamps are non-negative.
-		}
-	}
-	return result, nil
+	return filter, nil
 }
 
 func (s *Server) transaction(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -493,10 +782,7 @@ func (s *Server) transaction(ctx context.Context, raw json.RawMessage) (any, err
 	if tx.To != nil {
 		to = tx.To.Hex()
 	}
-	return map[string]any{
-		"hash": tx.Hash.Hex(), "blockNumber": quantity(tx.BlockNumber), "blockHash": tx.BlockHash.Hex(),
-		"transactionIndex": quantity(uint64(tx.Index)), "from": tx.From.Hex(), "to": to, "input": dataHex(tx.Input),
-	}, nil
+	return map[string]any{"hash": tx.Hash.Hex(), "blockNumber": quantity(tx.BlockNumber), "blockHash": tx.BlockHash.Hex(), "transactionIndex": quantity(uint64(tx.Index)), "from": tx.From.Hex(), "to": to, "input": dataHex(tx.Input)}, nil
 }
 
 func (s *Server) call(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -527,11 +813,10 @@ func (s *Server) call(ctx context.Context, raw json.RawMessage) (any, error) {
 	var header core.Header
 	if len(params[1]) > 0 && params[1][0] == '{' {
 		if s.takeEIP1898Refusal() {
-			return nil, &forcedRPCError{-32602, "invalid argument 1: cannot unmarshal object", nil}
+			return nil, &forcedRPCError{code: -32602, message: "invalid argument 1: cannot unmarshal object"}
 		}
 		var block struct {
-			BlockHash        string `json:"blockHash"`
-			RequireCanonical bool   `json:"requireCanonical"`
+			BlockHash string `json:"blockHash"`
 		}
 		if err := json.Unmarshal(params[1], &block); err != nil || block.BlockHash == "" {
 			return nil, core.Errorf(core.KindInvalidRequest, "eth_call", "invalid block object")
@@ -543,7 +828,10 @@ func (s *Server) call(ctx context.Context, raw json.RawMessage) (any, error) {
 		var ok bool
 		header, ok = s.upstream.HeaderByHash(hash)
 		if !ok {
-			return nil, core.Errorf(core.KindNotFound, "eth_call", "block %s", hash)
+			if s.wasKnown(hash) {
+				return nil, &forcedRPCError{code: -32000, message: fmt.Sprintf("hash %s is not currently canonical", hash)}
+			}
+			return nil, &forcedRPCError{code: -32000, message: "header for hash not found"}
 		}
 	} else {
 		var selector string
@@ -554,16 +842,36 @@ func (s *Server) call(ctx context.Context, raw json.RawMessage) (any, error) {
 		if parseErr != nil {
 			return nil, core.E(core.KindInvalidRequest, "eth_call", parseErr)
 		}
-		header, err = s.upstream.HeaderByNumber(ctx, number)
-		if err != nil {
-			return nil, err
+		var ok bool
+		header, ok = s.upstream.HeaderByNumberUnrecorded(number)
+		if !ok {
+			return nil, &forcedRPCError{code: -32000, message: "header not found"}
 		}
 	}
+	s.remember(header.Hash)
 	result, err := s.upstream.Call(ctx, address, data, header.Ref())
 	if err != nil {
+		if errors.Is(err, core.ErrCallReverted) {
+			return nil, &forcedRPCError{code: 3, message: "execution reverted", data: "0x"}
+		}
+		if core.KindOf(err) == core.KindNotFound {
+			return nil, &forcedRPCError{code: -32000, message: "header not found"}
+		}
 		return nil, err
 	}
 	return dataHex(result), nil
+}
+
+func (s *Server) remember(hash core.Hash) {
+	s.mu.Lock()
+	s.knownHashes[hash] = struct{}{}
+	s.mu.Unlock()
+}
+func (s *Server) wasKnown(hash core.Hash) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.knownHashes[hash]
+	return ok
 }
 
 type forcedRPCError struct {
@@ -582,46 +890,38 @@ func wireError(err error) *rpcError {
 	switch core.KindOf(err) {
 	case core.KindUnknown:
 		return &rpcError{Code: -32000, Message: "unknown provider error"}
+	case core.KindRangeTooLarge:
+		return &rpcError{Code: -32602, Message: "eth_getLogs is limited to a 1 range"}
+	case core.KindResponseTooLarge:
+		return &rpcError{Code: -32005, Message: "query returned more than allowed results"}
+	case core.KindNotFound:
+		return &rpcError{Code: -32000, Message: "header not found"}
+	case core.KindUnsupported:
+		return &rpcError{Code: -32601, Message: "method or tag unsupported"}
+	case core.KindInvalidRequest:
+		return &rpcError{Code: -32602, Message: "invalid parameters"}
 	case core.KindTransient:
 		return &rpcError{Code: -32000, Message: "upstream temporarily unavailable"}
 	case core.KindRateLimited:
 		return &rpcError{Code: -32005, Message: "rate limit exceeded"}
-	case core.KindRangeTooLarge:
-		return &rpcError{Code: -32602, Message: "query exceeds max block range"}
-	case core.KindResponseTooLarge:
-		return &rpcError{Code: -32005, Message: "query returned more than allowed results"}
-	case core.KindUnsupported:
-		return &rpcError{Code: -32601, Message: "method or tag unsupported"}
-	case core.KindInconsistent:
-		return &rpcError{Code: -32000, Message: "inconsistent upstream response"}
-	case core.KindInvalidRequest:
-		return &rpcError{Code: -32602, Message: "invalid parameters"}
-	case core.KindFatal:
-		return &rpcError{Code: -32000, Message: "provider chain mismatch"}
-	case core.KindCanceled:
-		return &rpcError{Code: -32000, Message: "request canceled"}
-	case core.KindNotFound:
-		return &rpcError{Code: -32000, Message: "unknown provider error"}
+	case core.KindInconsistent, core.KindFatal, core.KindCanceled:
+		return &rpcError{Code: -32000, Message: "unrepresentable provider error"}
 	default:
 		return &rpcError{Code: -32000, Message: "unknown provider error"}
 	}
 }
 
 func blockJSON(header core.Header) map[string]any {
-	return map[string]any{"number": quantity(header.Number), "hash": header.Hash.Hex(), "parentHash": header.ParentHash.Hex(), "timestamp": quantity(uint64(header.Time.Unix()))} // #nosec G115 -- EVM timestamps are non-negative.
-}
-
+	return map[string]any{"number": quantity(header.Number), "hash": header.Hash.Hex(), "parentHash": header.ParentHash.Hex(), "timestamp": quantity(uint64(header.Time.Unix()))}
+}                                  // #nosec G115 -- EVM timestamps are non-negative.
 func quantity(value uint64) string { return fmt.Sprintf("0x%x", value) }
-
 func parseQuantity(value string) (uint64, error) {
-	if !strings.HasPrefix(value, "0x") || len(value) < 3 {
+	if !strings.HasPrefix(value, "0x") || len(value) < 3 || (len(value) > 3 && value[2] == '0') {
 		return 0, fmt.Errorf("invalid quantity %q", value)
 	}
 	return strconv.ParseUint(value[2:], 16, 64)
 }
-
 func dataHex(data []byte) string { return "0x" + hex.EncodeToString(data) }
-
 func parseData(value string) ([]byte, error) {
 	if value == "" {
 		return nil, nil
@@ -631,7 +931,6 @@ func parseData(value string) ([]byte, error) {
 	}
 	return hex.DecodeString(value[2:])
 }
-
 func hashes(values []core.Hash) []string {
 	out := make([]string, len(values))
 	for i := range values {
@@ -640,83 +939,97 @@ func hashes(values []core.Hash) []string {
 	return out
 }
 
-func (s *Server) takeFault(requests []rpcRequest, batch bool) (Fault, bool) {
-	methods := make([]string, 0, len(requests)+1)
-	if batch {
-		methods = append(methods, BatchMethod)
-	}
-	for _, request := range requests {
-		methods = append(methods, request.Method)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, method := range methods {
-		queue := s.faults[method]
-		if len(queue) == 0 || queue[0].fault.kind == faultRPC {
-			continue
-		}
-		fault := queue[0].fault
-		queue[0].left--
-		if queue[0].left <= 0 {
-			queue = queue[1:]
-		}
-		s.faults[method] = queue
-		return fault, true
-	}
-	return Fault{}, false
+type selectedFault struct {
+	fault Fault
+	index int
+	whole bool
 }
 
-func (s *Server) takeMethodRPCFault(method string) (Fault, bool) {
+func (s *Server) takeFault(requests []rpcRequest, batch bool) (selectedFault, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	queue := s.faults[method]
-	if len(queue) == 0 || queue[0].fault.kind != faultRPC {
+	if batch {
+		if fault, ok := takeScript(s.faults, BatchMethod); ok {
+			return selectedFault{fault: fault, whole: true, index: -1}, true
+		}
+	}
+	for i, request := range requests {
+		if fault, ok := takeScript(s.faults, request.Method); ok {
+			return selectedFault{fault: fault, index: i}, true
+		}
+	}
+	return selectedFault{}, false
+}
+
+func takeScript(scripts map[string][]scriptedFault, method string) (Fault, bool) {
+	queue := scripts[method]
+	if len(queue) == 0 {
 		return Fault{}, false
 	}
-	fault := queue[0].fault
-	queue[0].left--
-	if queue[0].left <= 0 {
-		queue = queue[1:]
+	script := &queue[0]
+	fault := script.fault
+	if !fault.persistent {
+		script.left--
+		if script.left == 0 {
+			queue = queue[1:]
+		}
 	}
-	s.faults[method] = queue
+	scripts[method] = queue
 	return fault, true
 }
 
-func (s *Server) applyWholeFault(w http.ResponseWriter, r *http.Request, fault Fault) bool {
+func (s *Server) applyImmediateFault(w http.ResponseWriter, fault Fault) bool {
 	switch fault.kind {
 	case faultHTTP:
 		if fault.retryAfter != "" {
 			w.Header().Set("Retry-After", fault.retryAfter)
 		}
+		if json.Valid([]byte(fault.body)) {
+			w.Header().Set("Content-Type", "application/json")
+		}
 		w.WriteHeader(fault.status)
+		if fault.body != "" {
+			_, _ = io.WriteString(w, fault.body)
+		}
 		return true
 	case faultInvalidJSON:
 		_, _ = io.WriteString(w, fault.body)
 		return true
-	case faultHold:
-		if fault.hold == nil {
-			return false
-		}
-		fault.hold.enteredOnce.Do(func() { close(fault.hold.entered) })
-		select {
-		case <-fault.hold.ch:
-			return false
-		case <-r.Context().Done():
-			return true
-		}
-	case faultTruncate:
-		body, _ := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("1"), Result: "ok"})
-		n := min(max(fault.bytes, 0), len(body))
-		_, _ = w.Write(body[:n])
-		return true
 	case faultOversized:
-		s.writeJSON(w, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("1"), Result: strings.Repeat("x", max(fault.bytes, 0))})
+		s.writeJSON(w, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Result: strings.Repeat("x", fault.bytes)})
 		return true
-	case faultRPC:
+	case faultDisconnect:
+		s.disconnect(w)
+		return true
+	case faultRPC, faultTruncate, faultHold:
 		return false
 	default:
 		return false
 	}
+}
+
+func (s *Server) disconnect(w http.ResponseWriter) {
+	if hijacker, ok := w.(http.Hijacker); ok {
+		connection, _, err := hijacker.Hijack()
+		if err == nil {
+			_ = connection.Close()
+		}
+	}
+}
+
+func (s *Server) writeTruncated(w http.ResponseWriter, body []byte, after int) {
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		return
+	}
+	connection, buffer, err := hijacker.Hijack()
+	if err != nil {
+		return
+	}
+	defer func() { _ = connection.Close() }()
+	_, _ = fmt.Fprintf(buffer, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(body))
+	_, _ = buffer.Write(body[:min(after, len(body))])
+	_ = buffer.Flush()
 }
 
 func (s *Server) takeBatchRefusal() (BatchRefusal, bool) {
@@ -734,10 +1047,13 @@ func takeCounted[T any](queue *[]counted[T]) (T, bool) {
 	if len(*queue) == 0 {
 		return zero, false
 	}
-	value := (*queue)[0].value
-	(*queue)[0].left--
-	if (*queue)[0].left <= 0 {
-		*queue = (*queue)[1:]
+	script := &(*queue)[0]
+	value := script.value
+	if !script.persistent {
+		script.left--
+		if script.left == 0 {
+			*queue = (*queue)[1:]
+		}
 	}
 	return value, true
 }
@@ -753,15 +1069,15 @@ func (s *Server) takeEIP1898Refusal() bool {
 }
 
 func (s *Server) refuseBatch(w http.ResponseWriter, style BatchRefusal) {
+	response := rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32000, Message: "batch requests are not supported"}}
 	switch style {
 	case BatchHTTP400:
-		http.Error(w, "batch requests are not supported", http.StatusBadRequest)
+		s.writeJSONStatus(w, http.StatusBadRequest, response)
 	case BatchInvalidRequest:
-		s.writeJSON(w, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32600, Message: "invalid request"}})
+		response.Error = &rpcError{Code: -32600, Message: "invalid request"}
+		s.writeJSON(w, response)
 	case BatchErrorObject:
-		s.writeJSON(w, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32000, Message: "batch requests are not supported"}})
-	default:
-		s.writeJSON(w, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32000, Message: "batch requests are not supported"}})
+		s.writeJSON(w, response)
 	}
 }
 
@@ -781,7 +1097,17 @@ func mutateBatch(responses []rpcResponse, mutation BatchMutation) []rpcResponse 
 	return responses
 }
 
+func (s *Server) writeHTTPFailure(w http.ResponseWriter, failure httpFailure) {
+	if failure.retryAfter != "" {
+		w.Header().Set("Retry-After", failure.retryAfter)
+	}
+	s.writeJSONStatus(w, failure.status, failure.response)
+}
 func (s *Server) writeJSON(w http.ResponseWriter, value any) {
+	s.writeJSONStatus(w, http.StatusOK, value)
+}
+func (s *Server) writeJSONStatus(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }

@@ -55,16 +55,19 @@ type chainSnapshot struct {
 type Upstream struct {
 	chain *Chain
 
-	mu         sync.Mutex
-	frozen     *chainSnapshot
-	lag        uint64
-	maxRange   uint64
-	maxResults int
-	disabled   map[core.BlockTag]bool
-	split      *Upstream
-	hook       func(Call)
-	calls      []Call
-	failures   map[Method][]failure
+	mu          sync.Mutex
+	frozen      *chainSnapshot
+	lag         uint64
+	maxRange    uint64
+	maxResults  int
+	disabled    map[core.BlockTag]bool
+	split       *Upstream
+	hook        func(Call)
+	calls       []Call
+	failures    map[Method][]failure
+	headerIndex map[core.Hash]core.Header
+	indexedHead core.Hash
+	indexedLen  int
 }
 
 var _ core.ChainClient = (*Upstream)(nil)
@@ -189,12 +192,49 @@ func (u *Upstream) Calls() []Call {
 // resolve an EIP-1898 block hash before invoking Call.
 func (u *Upstream) HeaderByHash(hash core.Hash) (core.Header, bool) {
 	view := u.view()
-	for i := len(view.blocks) - 1; i >= 0; i-- {
-		if view.blocks[i].header.Hash == hash {
-			return view.blocks[i].header, true
+	head := view.blocks[len(view.blocks)-1].header.Hash
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.headerIndex == nil || u.indexedHead != head || u.indexedLen != len(view.blocks) {
+		u.headerIndex = make(map[core.Hash]core.Header, len(view.blocks))
+		for i := range view.blocks {
+			header := view.blocks[i].header
+			u.headerIndex[header.Hash] = header
 		}
+		u.indexedHead = head
+		u.indexedLen = len(view.blocks)
 	}
-	return core.Header{}, false
+	header, ok := u.headerIndex[hash]
+	return header, ok
+}
+
+// HeaderByNumberUnrecorded looks up a canonical block without consuming a
+// scripted call, invoking OnCall or adding to Calls.
+func (u *Upstream) HeaderByNumberUnrecorded(number uint64) (core.Header, bool) {
+	view := u.view()
+	if number >= uint64(len(view.blocks)) {
+		return core.Header{}, false
+	}
+	return view.blocks[number].header, true
+}
+
+// LogsAvailable returns the matching logs that exist in the current view,
+// without requiring the requested upper bound to exist and without consuming
+// a scripted call.
+func (u *Upstream) LogsAvailable(filter core.LogFilter, from, to uint64) []core.Log {
+	view := u.view()
+	logs := logsInBlocks(view.blocks, filter, from, to)
+	for i := range logs {
+		logs[i].BlockTime = core.Header{}.Time
+	}
+	return logs
+}
+
+// RangeLimit returns the currently configured eth_getLogs block limit.
+func (u *Upstream) RangeLimit() uint64 {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.maxRange
 }
 
 // ChainID returns the scripted chain id.
