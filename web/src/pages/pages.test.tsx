@@ -1,0 +1,166 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { http, HttpResponse } from "msw";
+import { describe, expect, it } from "vitest";
+import { server, testFixtures } from "../mocks/server";
+import { renderApp } from "../test/render";
+
+const T = { timeout: 4_000 };
+
+describe("app shell", () => {
+  it("shows navigation, the mock marker, the stream state and the non-affiliation notice", async () => {
+    renderApp("/");
+    expect(screen.getByRole("navigation", { name: "Main" })).toBeInTheDocument();
+    expect(screen.getByText("Mock API")).toBeInTheDocument();
+    expect(document.querySelector("[data-stream-state]")).toHaveTextContent(/Polling|Connecting|Live updates|Reconnecting/);
+    expect(screen.getByRole("contentinfo")).toHaveTextContent("not affiliated with, sponsored by or endorsed by Chainlink Labs");
+    expect(await screen.findByRole("heading", { name: "Overview", level: 1 })).toBeInTheDocument();
+  });
+
+  it("renders a not-found view for unknown paths", async () => {
+    renderApp("/nope");
+    expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+    expect(screen.getByRole("contentinfo")).toBeInTheDocument();
+  });
+});
+
+describe("Overview", () => {
+  it("summarises chain health, open incidents and sync progress", async () => {
+    const fx = testFixtures();
+    renderApp("/");
+    for (const c of fx.chains) expect((await screen.findAllByRole("link", { name: c.displayName }, T)).length).toBeGreaterThan(0);
+    const incidents = await screen.findByRole("table", { name: "Open incidents" });
+    await waitFor(() => expect(within(incidents).getAllByRole("row").length).toBeGreaterThan(1), T);
+    const backfills = screen.getByRole("table", { name: "Backfills" });
+    await waitFor(() => expect(within(backfills).getAllByRole("progressbar").length).toBeGreaterThan(0), T);
+    expect(await screen.findByRole("link", { name: String(fx.messages.filter((m) => m.summary.ageSeconds <= 86_400).length) }, T)).toHaveAttribute(
+      "href",
+      "/messages",
+    );
+  });
+});
+
+describe("Messages", () => {
+  it("pages forward and back with cursors", async () => {
+    const user = userEvent.setup();
+    const fx = testFixtures();
+    renderApp("/messages");
+    const table = await screen.findByRole("table", { name: "Messages" });
+    await waitFor(() => expect(within(table).getAllByRole("row")).toHaveLength(51), T);
+    const first = fx.messages[0]!.summary.messageId;
+    expect(within(table).getByRole("link", { name: new RegExp(first.slice(0, 10)) })).toBeInTheDocument();
+
+    const pager = screen.getByRole("navigation", { name: "Messages pages" });
+    await user.click(within(pager).getByRole("button", { name: "Next" }));
+    await waitFor(() => expect(pager).toHaveTextContent("Page 2"), T);
+    const fiftyFirst = fx.messages[50]!.summary.messageId;
+    await waitFor(() => expect(within(table).getByRole("link", { name: new RegExp(fiftyFirst.slice(0, 10)) })).toBeInTheDocument(), T);
+    await user.click(within(pager).getByRole("button", { name: "Previous" }));
+    await waitFor(() => expect(within(table).getByRole("link", { name: new RegExp(first.slice(0, 10)) })).toBeInTheDocument(), T);
+  });
+
+  it("filters by state through the URL and offers to clear filters when nothing matches", async () => {
+    const user = userEvent.setup();
+    let lastUrl = "";
+    server.events.on("request:start", ({ request }) => {
+      if (request.url.includes("/api/v1/messages")) lastUrl = request.url;
+    });
+    const { router } = renderApp("/messages");
+    await screen.findByRole("table", { name: "Messages" });
+    await user.click(screen.getByRole("checkbox", { name: "Failed" }));
+    await waitFor(() => expect(router.state.location.search).toBe("?state=failed"));
+    await waitFor(() => expect(lastUrl).toContain("state=failed"), T);
+    const table = screen.getByRole("table", { name: "Messages" });
+    await waitFor(() => {
+      const pills = within(table).getAllByText("Failed");
+      expect(pills.length).toBeGreaterThan(0);
+    }, T);
+
+    server.use(http.get("*/api/v1/messages", () => HttpResponse.json({ items: [], nextCursor: null })));
+    await user.type(screen.getByRole("searchbox"), "0xdeadbeef{Enter}");
+    expect(await screen.findByText("No messages match these filters", undefined, T)).toBeInTheDocument();
+    const clearButtons = screen.getAllByRole("button", { name: "Clear filters" });
+    await user.click(clearButtons[clearButtons.length - 1]!);
+    await waitFor(() => expect(router.state.location.search).toBe(""));
+    server.events.removeAllListeners();
+  });
+});
+
+describe("Message detail", () => {
+  it("shows source and destination transaction references", async () => {
+    const fx = testFixtures();
+    const m = fx.messages.find((x) => x.summary.state === "executed")!.summary;
+    renderApp(`/messages/${m.messageId}`);
+    expect(await screen.findByRole("button", { name: "Copy source transaction hash" }, T)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy destination transaction hash" })).toBeInTheDocument();
+    expect(screen.getByRole("table", { name: "On-chain events" })).toBeInTheDocument();
+  });
+});
+
+describe("Reorgs", () => {
+  it("shows depth as an upper bound and flags reorgs beyond finality", async () => {
+    renderApp("/reorgs");
+    const table = await screen.findByRole("table", { name: "Reorgs" });
+    await waitFor(() => expect(within(table).getAllByRole("row").length).toBeGreaterThan(1), T);
+    expect(within(table).getAllByText(/^≤ \d/).length).toBeGreaterThan(0);
+    expect(within(table).getByText("Beyond finality: ingest halted")).toBeInTheDocument();
+    expect(within(table).getByText("None survived")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: "Reconciliation runs" }));
+    expect(await screen.findByRole("table", { name: "Reconciliation runs" })).toBeInTheDocument();
+  });
+});
+
+describe("Incidents", () => {
+  it("opens the detail view with evidence linked to dashboard views", async () => {
+    const user = userEvent.setup();
+    const fx = testFixtures();
+    const inc = fx.incidents.find((i) => i.evidence.some((e) => e.href?.startsWith("/api/v1/chains/")))!;
+    renderApp("/incidents");
+    const link = await screen.findByRole("link", { name: inc.title }, T);
+    await user.click(link);
+    expect(await screen.findByRole("heading", { level: 2, name: "Evidence" }, T)).toBeInTheDocument();
+    const ev = inc.evidence.find((e) => e.href?.startsWith("/api/v1/chains/"))!;
+    expect(screen.getByRole("link", { name: ev.value })).toHaveAttribute("href", ev.href!.replace("/api/v1", ""));
+  });
+});
+
+describe("Providers and Sync", () => {
+  it("lists providers with state, circuit and last error, and the chain's data source", async () => {
+    renderApp("/providers");
+    const table = await screen.findByRole("table", { name: "RPC providers" });
+    await waitFor(() => expect(within(table).getAllByText("Circuit open").length).toBeGreaterThan(0), T);
+    expect(within(table).getAllByText("Rate limited").length).toBeGreaterThan(0);
+    await waitFor(() => expect(table.querySelector('[data-source-badge="unknown"]')).toBeNull(), T);
+  });
+
+  it("lists sync streams with progress", async () => {
+    renderApp("/sync");
+    const table = await screen.findByRole("table", { name: "Sync streams" });
+    await waitFor(() => expect(within(table).getAllByRole("progressbar").length).toBeGreaterThan(0), T);
+    expect(within(table).getAllByText("Live tail").length).toBeGreaterThan(0);
+  });
+});
+
+describe("Latency", () => {
+  it("shows percentiles and a distribution, and narrows to a lane", async () => {
+    const user = userEvent.setup();
+    const { router } = renderApp("/latency");
+    expect(await screen.findByRole("group", { name: /messages per latency range/ }, T)).toBeInTheDocument();
+    const percentiles = document.querySelector<HTMLElement>(".percentiles")!;
+    expect(within(percentiles).getByText("p95")).toBeInTheDocument();
+    const lanes = screen.getByRole("table", { name: "Lanes" });
+    await waitFor(() => expect(within(lanes).getAllByRole("button", { name: "Show distribution" }).length).toBeGreaterThan(0), T);
+    await user.click(within(lanes).getAllByRole("button", { name: "Show distribution" })[0]!);
+    await waitFor(() => expect(router.state.location.search).toMatch(/sourceSelector=\d+&destSelector=\d+/));
+  });
+
+  it("explains an empty sample", async () => {
+    server.use(
+      http.get("*/api/v1/stats/latency", () =>
+        HttpResponse.json({ windowSeconds: 3600, stage: "end_to_end", count: 0, percentiles: { p50: null, p90: null, p95: null, p99: null }, histogram: [] }),
+      ),
+    );
+    renderApp("/latency");
+    expect(await screen.findByText("No samples in this window", undefined, T)).toBeInTheDocument();
+  });
+});
