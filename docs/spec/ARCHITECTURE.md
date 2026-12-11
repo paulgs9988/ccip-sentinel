@@ -369,7 +369,10 @@ A failed cycle is retried with capped exponential backoff and jitter, whatever t
 failure counts against the range. A failure that says nothing about the range does not count: `KindTransient`,
 `KindRateLimited` and `KindCanceled` (the database or a provider is unavailable, or the process is shutting down); if it
 persists the chain becomes `degraded` (7.7). Any other failure of the write transaction or of the sink counts,
-including `KindUnknown`: it is not known to pass by itself. After `PoisonAttempts` consecutive counted failures on the
+including `KindUnknown`: it is not known to pass by itself. One transient database error counts as well: a statement
+of the write transaction that the server cancelled for running longer than `coord.TxStatementTimeout`
+(`store.IsStatementTimeout`). It says the range is more work than one transaction may do, so the span is halved (7.6)
+and, when that does not help, the stream halts like any other range that keeps failing instead of retrying for ever. After `PoisonAttempts` consecutive counted failures on the
 same range the stream halts (`status = 'halted'`, `halt_kind = 'range_failed'`, with the reason), the chain is set to
 `halted` and a `chain_halted` incident opens. The engine never skips a range to get past an error; 7.7 says how a halted
 stream resumes.
@@ -394,11 +397,16 @@ sink.
 
 A `Reorg` beyond finality means one of three things: the provider served a chain that is not the canonical one, the
 finality policy is too optimistic for this chain, or the chain really did replace a final block. The engine first rules
-out the provider. It asks for a second opinion (`PinOther`) and observes again through that provider:
+out the provider. It asks for a second opinion (`PinOther`) and observes again through that provider. The opinion of a
+provider that is behind settles nothing, because it may simply not have seen the replacement yet: the second provider
+counts only if its head is not older than the first provider's head by more than `MaxHeadLag`, measured on block
+timestamps. One that is behind is released and the next is asked (`PinOther` avoiding both).
 
-- The second provider agrees with the recorded finalized block: the first one was wrong. `Distrust` it, keep the
-  second provider's observation, and carry on. Nothing halts.
-- The second provider also contradicts the record, or there is no other usable provider: the engine changes no data.
+- A current second provider agrees with the recorded finalized block: the first one was wrong. `Distrust` it, keep
+  the second provider's observation, and carry on. Nothing halts. Should it be the second provider that was wrong, the
+  contradiction returns as soon as it catches up, and the engine halts then; in the meantime it has stored only data
+  that agrees with what it already had.
+- The second provider also contradicts the record, or no other current provider is left: the engine changes no data.
   In one transaction it records the reorganisation with `beyond_finality = TRUE`, halts the live stream
   (`halt_kind = 'finality_violation'`), sets the chain to `halted` and opens a `reorg_beyond_finality` incident. What
   the service already reported as final is in doubt, and a person has to decide what happens next (7.7). The node
@@ -428,12 +436,15 @@ Nothing in the engine queues without bound, and every stage waits for the one af
 - All of them share the provider pool, whose token buckets and concurrency limits make a slow or rate-limited provider
   slow the readers down instead of failing them.
 - All of them share the database pool, whose size bounds concurrent transactions.
-- The range span adapts. It halves on `KindRangeTooLarge` or `KindResponseTooLarge`, and when a read returns more than
-  `MaxLogsPerBatch` logs. After each successful read it grows by one eighth, and by at least one block, up to `MaxSpan`
-  and to one block less than the smallest span that failed within the last ten minutes. The span belongs to the stream,
-  not to a provider: after a failover it finds its level again within a few reads. A single block that is refused as
-  too large is the provider's problem when it is a range limit (5.2) and counts against the range when it is a response
-  limit (7.3).
+- The range span adapts. When the provider refuses the span as such (`KindRangeTooLarge`), the span returns to the
+  last span that succeeded, or to half when none has. When the range holds too much (`KindResponseTooLarge`, more than
+  `MaxLogsPerBatch` logs, or a statement timeout in the write transaction) it is halved. After each successful read it
+  grows by one eighth, and by at least one block, up to `MaxSpan`; for `SpanMemory` after a failure it does not grow
+  past the last span that succeeded before that failure. Against a limit the provider does not state, the stream
+  therefore settles just under the limit at the cost of one refused request, and tries a larger span once per
+  `SpanMemory`. The span belongs to the stream, not to a provider: after a failover it finds its level again within a
+  few reads. A single block that is refused as too large is the provider's problem when it is a range limit (5.2) and
+  counts against the range when it is a response limit (7.3).
 
 ### 7.7 Status, halting and resuming
 
@@ -452,7 +463,12 @@ A stream halts for one of two reasons, and they end differently.
   `--rewind-to <block>` it first discards everything above that block, including blocks recorded as final: it runs the
   rollback of 7.4 with that block as the ancestor (taking the orphaned blocks from `raw_logs`, since the window no
   longer holds them), calls `BlockWindowWriter.Rewind`, and sets the cursor to the block after it. That is the recovery
-  when the finality policy was wrong and has been corrected in the configuration.
+  when the finality policy was wrong and has been corrected in the configuration. The block must be below the recorded
+  finalized block, which is the one in doubt. Naming it is the operator's statement that the chain up to and including
+  it is still final: what was derived at or below it stands, and the chain continues as one followed for the first
+  time from the next block. The recorded safe and finalized blocks are cleared until the next observation, so the first
+  `LogSink.Advanced` after a rewind carries no previous finalized block; the sink keeps what it already has
+  (`Advanced` is idempotent).
 
 `chain resume` runs as one transaction that locks the cursor, refuses a stream that is not halted, makes its changes,
 resolves the incident and calls `LeaseManager.Revoke` on the chain's lease. The revocation is what makes the command
@@ -607,8 +623,12 @@ All code that reads the time, waits or schedules does so through `core.Clock`. P
 `core.SystemClock`; tests are given the fake clock and advance it explicitly. Everything that decides when the service
 does something is covered: polling, backoff, rate limiting, circuit and cooldown timing, lease expiry, visibility
 periods, status thresholds, retention. Direct use of `time.Now`, `time.Since`, `time.Sleep`, `time.After`,
-`time.AfterFunc`, timers and tickers is forbidden by the linter in `internal/`, outside `internal/core/clock.go`.
+`time.AfterFunc`, timers and tickers is forbidden by the linter everywhere outside `cmd/` and `internal/core/clock.go`.
 Randomness (jitter) comes from an injected, seedable source.
+
+`core.Clock` offers `Now`, `Sleep` and `NewTimer`, and no `After`. A wait that can be abandoned is written with a timer
+that is stopped when it is no longer needed, so that a test can know exactly which goroutines are waiting on the clock.
+Timers behave like `time.Timer` since Go 1.23: after `Stop` or `Reset` returns, no earlier value is delivered.
 
 One use of the wall clock remains: a context deadline that bounds a single I/O call (an HTTP request, a database
 statement). It protects against a peer that never answers, and the outcome of a test must not depend on one expiring;
@@ -634,33 +654,42 @@ that requires. Signatures below are the contract; additions are welcome, removal
 ```go
 // Clock: a core.Clock that only moves when the test moves it.
 func NewClock(start time.Time) *Clock
-func (c *Clock) Advance(d time.Duration)                            // fires due sleepers and timers in time order
+func (c *Clock) Advance(d time.Duration)                            // one jump; fires what is due, in deadline order
 func (c *Clock) Set(t time.Time)
-func (c *Clock) AwaitWaiters(ctx context.Context, n int) error      // blocks until n goroutines wait on the clock
+func (c *Clock) AwaitWaiters(ctx context.Context, n int) error      // blocks until n waits are pending
+func (c *Clock) Run(ctx context.Context, d time.Duration, waiters int) error // advances by d, one deadline at a time
 
 // Database: a fresh, migrated, uniquely named database on the shared server, dropped when the test ends.
-// It is cloned from a template database keyed by migrate.Hash, created once under an advisory lock.
-// The server comes from SENTINEL_TEST_DATABASE_URL. If it is unreachable the test is skipped, unless
-// SENTINEL_TEST_REQUIRE_DB=1 (set by make), in which case it fails.
+// It is cloned from a template database keyed by migrate.Hash, built once under an advisory lock and given its
+// final name only when its migration has completed. The server comes from SENTINEL_TEST_DATABASE_URL. If it
+// refuses connections the test is skipped, unless SENTINEL_TEST_REQUIRE_DB=1 (set by make), in which case it fails.
 func NewDB(t testing.TB) *pgxpool.Pool
+func NewDBURL(t testing.TB) (*pgxpool.Pool, string)                        // and the URL of that same database
+func SeedChain(t testing.TB, pool *pgxpool.Pool, seed ChainSeed) ChainSeed // inserts a chains row, with defaults
 
 // Chain: a scripted in-memory EVM chain with deterministic block and transaction hashes.
+type LogSpec struct {            // one log; logs with the same non-empty Tx in a block share a transaction
+    Address core.Address; Topics []core.Hash; Data []byte
+    Tx string; From core.Address; To *core.Address; Input []byte
+}
 func NewChain(t testing.TB, id core.ChainID, opts ...ChainOption) *Chain   // WithGenesisTime, WithBlockTime, WithSeed
 func (c *Chain) Mine(n int) []core.Header                                  // n blocks without logs
 func (c *Chain) MineBlock(logs ...LogSpec) (core.Header, []core.Log)       // one block with these logs
 func (c *Chain) Reorg(depth int, blocks ...[]LogSpec) []core.Header        // replace the top `depth` blocks
+func (c *Chain) ReorgFinalized(depth int, blocks ...[]LogSpec) []core.Header // the same, through the finalized block
 func (c *Chain) SetFinalized(number uint64)
 func (c *Chain) SetSafe(number uint64)
 func (c *Chain) FinalizeBehind(depth uint64)                               // finalized follows the head at a distance
 func (c *Chain) Head() core.Header
 func (c *Chain) HeaderAt(number uint64) (core.Header, bool)                // canonical chain, for assertions
 func (c *Chain) CanonicalLogs(f core.LogFilter, from, to uint64) []core.Log
+func (c *Chain) HandleCall(address core.Address, h CallHandler)            // answers eth_call to that address
 func (c *Chain) Client() *Upstream                                         // a new upstream node
 
 // Upstream: one node's view of the chain. Implements core.ChainClient.
 func (u *Upstream) Freeze()                                  // keep serving the chain as it is now (stale, or an orphaned fork)
 func (u *Upstream) Thaw()
-func (u *Upstream) Lag(blocks uint64)                        // serve the canonical chain minus its newest blocks
+func (u *Upstream) Lag(blocks uint64)                        // a node that many blocks behind: head, safe and finalized
 func (u *Upstream) Fail(method Method, err error, times int) // the next calls of a method fail
 func (u *Upstream) MaxRange(blocks uint64)                   // larger spans fail with KindRangeTooLarge
 func (u *Upstream) MaxResults(logs int)                      // larger results fail with KindResponseTooLarge
@@ -670,11 +699,29 @@ func (u *Upstream) OnCall(fn func(Call))                     // runs before each
 func (u *Upstream) Calls() []Call
 
 // Pinner over several upstreams, with the choice under test control. Implements core.Pinner and core.ChainClient.
-// PinOther returns the first upstream that is neither the one behind `avoid` nor distrusted; Pin skips distrusted ones.
+// PinOther returns the first upstream that is neither behind one of `avoid` nor distrusted; Pin skips distrusted ones.
 func NewPinner(upstreams ...*Upstream) *Pinner
 func (p *Pinner) Use(index int)
 func (p *Pinner) Distrusted() []int                          // indices passed to Distrust, in order
+func (p *Pinner) PinsTaken() int                             // pins handed out so far
+func (p *Pinner) PinsActive() int                            // pins not yet released
 ```
+
+What the kit guarantees, because tests in every package lean on it:
+
+- **Clock.** `Advance` is a single jump: every wait that is due fires, in deadline order, and a goroutine woken by it
+  sees the time after the jump. A pending wait is a goroutine blocked in `Sleep` or a timer that is armed; nothing else
+  is counted. `Run` is for code that waits on the clock again each time it wakes (a renewal loop, a poller): it waits
+  until `waiters` waits are pending, jumps to the earliest deadline or to the end of `d`, whichever comes first, and
+  repeats, so such a loop runs as often as it would in real time. Timers follow `core.Timer` exactly.
+- **Chain.** A block's hash is a function of the script: chain id, seed, height, parent, timestamp and contents. A
+  transaction's hash is a function of its contents and not of its block, so specs mined again after a reorganisation
+  are the same transaction in a new block. The chain keeps `finalized <= safe <= head`. `Reorg` fails the test when it
+  would replace the finalized block; a test that means to violate finality says so with `ReorgFinalized`, which keeps
+  the finalized height, so the block at that height changes.
+- **Upstream.** Every answer of one call comes from one view of the chain. A call that arrives with a context that has
+  already ended fails with that context's error and consumes nothing that was scripted. Returned values are copies.
+  Reading a chain costs time in proportion to what is returned, not to the length of the chain.
 
 `internal/testkit/rpcserver` serves a `*testkit.Chain` as JSON-RPC over HTTP on `127.0.0.1:0`, including batches, and
 can be told to answer with HTTP errors, `Retry-After`, provider-style range errors, slow or truncated bodies, malformed
@@ -768,6 +815,7 @@ Defaults for the parameters named in this document. Each is a field of the ownin
 | `ingest.PollInterval` | per chain | Delay between live cycles at the head; jittered by ±10%. |
 | `ingest.InitialSpan`, `ingest.MaxSpan` | 2,000, 10,000 blocks | Range read size. |
 | `ingest.MaxLogsPerBatch` | 5,000 | Above this the span shrinks. |
+| `ingest.SpanMemory` | 10m | How long after a refused read the span stays at or below the last one that succeeded (7.6). |
 | `ingest.BackfillWorkers` | 2 | Concurrent backfill segments per chain. |
 | `ingest.BackfillSegment` | 100,000 blocks | Segment size. |
 | `ingest.StaleObservations` | 3 | Stale observations before the pin is released. |

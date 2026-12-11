@@ -51,8 +51,9 @@ type ChainAdvance struct {
 	Safe      *BlockRef
 	Finalized BlockRef
 	// PreviousFinalized is the finalized block recorded before this
-	// transaction, or the zero BlockRef when there was none. It equals
-	// Finalized when the finalized block did not move.
+	// transaction, or the zero BlockRef when there was none: on the first
+	// position of a chain, and on the first one after an operator rewound it.
+	// It equals Finalized when the finalized block did not move.
 	PreviousFinalized BlockRef
 }
 
@@ -93,6 +94,12 @@ type LogSink interface {
 	// that it has reached a given depth below the head. Because the head can
 	// be reorganised, anything derived from Head or Safe must be undone by
 	// Revert when the block it was derived for is orphaned.
+	//
+	// Advanced must be idempotent. The same position can be delivered more
+	// than once, and after an operator rewinds a chain PreviousFinalized is
+	// the zero BlockRef although finality was reported before. A fact that is
+	// already recorded is kept as it is, with its original time; it is not
+	// derived a second time.
 	Advanced(ctx context.Context, tx pgx.Tx, advance ChainAdvance) error
 }
 

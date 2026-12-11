@@ -88,6 +88,32 @@ func TestClassify(t *testing.T) {
 	}
 }
 
+func TestIsStatementTimeout(t *testing.T) {
+	t.Parallel()
+	timeout := &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "statement timeout", err: timeout, want: true},
+		{name: "wrapped", err: fmt.Errorf("apply batch: %w", timeout), want: true},
+		{name: "classified", err: Classify(timeout), want: true},
+		{name: "lock timeout", err: &pgconn.PgError{Code: "55P03"}, want: false},
+		{name: "caller deadline", err: context.DeadlineExceeded, want: false},
+		{name: "caller cancel", err: context.Canceled, want: false},
+		{name: "plain", err: errors.New("boom"), want: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := IsStatementTimeout(test.err); got != test.want {
+				t.Fatalf("IsStatementTimeout(%v) = %v, want %v", test.err, got, test.want)
+			}
+		})
+	}
+}
+
 func openTestDatabase(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	baseURL := os.Getenv("SENTINEL_TEST_DATABASE_URL")

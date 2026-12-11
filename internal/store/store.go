@@ -119,6 +119,18 @@ func Classify(err error) error {
 	return core.E(core.KindUnknown, "store", err)
 }
 
+// IsStatementTimeout reports whether err is, or wraps, the server cancelling a
+// statement that ran longer than the statement timeout in force (SQLSTATE
+// 57014, which an administrator's cancel request also produces). A statement
+// that ended because the caller's own context ended is not one: that surfaces
+// as the context's error. Classify calls this error transient, which is right
+// for a single query; a caller that set the timeout to bound its own
+// transaction uses this function to tell that the transaction is too large.
+func IsStatementTimeout(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "57014"
+}
+
 // transientSQLState reports whether a SQLSTATE describes a condition that
 // passes on its own.
 func transientSQLState(code string) bool {

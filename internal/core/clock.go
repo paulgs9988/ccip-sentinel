@@ -15,22 +15,27 @@ type Clock interface {
 	// Sleep blocks for d or until ctx ends, whichever comes first. It returns
 	// ctx.Err() when the context ended first and nil otherwise.
 	Sleep(ctx context.Context, d time.Duration) error
-	// After returns a channel that receives the clock's time once d has
-	// elapsed.
-	After(d time.Duration) <-chan time.Time
-	// NewTimer returns a timer that fires once after d.
+	// NewTimer returns a timer that fires once after d. A wait that may be
+	// abandoned (one arm of a select) uses a timer and stops it when it is no
+	// longer needed. There is deliberately no After: a channel that nobody
+	// reads any more cannot be told apart from one somebody is waiting on,
+	// and tests need to know exactly who is waiting on the clock.
 	NewTimer(d time.Duration) Timer
 }
 
-// Timer is the subset of time.Timer that Clock implementations provide.
+// Timer is the subset of time.Timer that Clock implementations provide, with
+// the semantics time.Timer has had since Go 1.23: once Stop or Reset has
+// returned, no value from before that call is delivered on C.
 type Timer interface {
 	// C returns the channel on which the firing time is delivered.
 	C() <-chan time.Time
-	// Stop prevents the timer from firing. It returns false if the timer has
-	// already fired or been stopped.
+	// Stop prevents the timer from firing. It returns true if the call
+	// stopped the timer, which includes a timer whose time has come but whose
+	// value has not been received, and false if the timer had already been
+	// stopped or its value had been received.
 	Stop() bool
-	// Reset re-arms the timer to fire after d. It returns true if the timer
-	// had been active.
+	// Reset re-arms the timer to fire after d. It returns what Stop would
+	// have returned.
 	Reset(d time.Duration) bool
 }
 
@@ -54,8 +59,6 @@ func (SystemClock) Sleep(ctx context.Context, d time.Duration) error {
 		return nil
 	}
 }
-
-func (SystemClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
 
 func (SystemClock) NewTimer(d time.Duration) Timer { return &systemTimer{t: time.NewTimer(d)} }
 
