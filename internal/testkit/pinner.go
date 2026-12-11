@@ -49,7 +49,7 @@ func (p *Pinner) Use(index int) {
 // Pin returns the selected usable upstream, or the next usable upstream.
 func (p *Pinner) Pin(ctx context.Context) (core.ChainClient, func(), error) {
 	if err := ctx.Err(); err != nil {
-		return nil, func() {}, err
+		return nil, func() {}, p.canceled("Pin", err)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -65,7 +65,7 @@ func (p *Pinner) Pin(ctx context.Context) (core.ChainClient, func(), error) {
 // PinOther returns the first usable upstream not represented by avoid.
 func (p *Pinner) PinOther(ctx context.Context, avoid ...core.ChainClient) (core.ChainClient, func(), error) {
 	if err := ctx.Err(); err != nil {
-		return nil, func() {}, err
+		return nil, func() {}, p.canceled("PinOther", err)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -83,6 +83,13 @@ func (p *Pinner) PinOther(ctx context.Context, avoid ...core.ChainClient) (core.
 		}
 	}
 	return nil, func() {}, core.ErrNoProvider
+}
+
+func (p *Pinner) canceled(op string, err error) *core.Error {
+	p.mu.Lock()
+	chainID := p.upstreams[p.selected].chain.id
+	p.mu.Unlock()
+	return &core.Error{Kind: core.KindCanceled, Op: op, ChainID: chainID, Err: err}
 }
 
 // Distrust removes the provider behind client from future pin selection.

@@ -24,7 +24,10 @@ import (
 // #nosec G101 -- this is the documented local test server, not a production credential.
 const defaultTestDatabaseURL = "postgres://sentinel:sentinel@127.0.0.1:55432/sentinel?sslmode=disable"
 
-const templateBuildingSuffix = "_building"
+const (
+	templateBuildingSuffix = "_building"
+	templateKitVersion     = "v2"
+)
 
 // ChainSeed describes a chains row. Zero values are replaced with useful test defaults.
 type ChainSeed struct {
@@ -209,6 +212,10 @@ func databaseURL(baseURL, name string) (string, error) {
 	if err == nil && (parsed.Scheme == "postgres" || parsed.Scheme == "postgresql") {
 		parsed.Path = "/" + name
 		parsed.RawPath = ""
+		query := parsed.Query()
+		query.Del("dbname")
+		query.Del("database")
+		parsed.RawQuery = query.Encode()
 		return parsed.String(), nil
 	}
 	config, err := pgx.ParseConfig(baseURL)
@@ -239,7 +246,7 @@ func templateDatabaseName(hash string) (string, error) {
 	if len(hash) < 16 {
 		return "", fmt.Errorf("digest %q is shorter than 16 characters", hash)
 	}
-	return "sentinel_tmpl_" + hash[:16], nil
+	return "sentinel_tmpl_" + templateKitVersion + "_" + hash[:16], nil
 }
 
 func randomDatabaseName() (string, error) {
@@ -261,7 +268,9 @@ func handleDatabaseConnectError(t testing.TB, action string, err error) {
 	t.Fatalf("%s: %v", action, err)
 }
 
-func databaseConnectRefused(err error) bool { return errors.Is(err, syscall.ECONNREFUSED) }
+func databaseConnectRefused(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED)
+}
 
 func defaultChainSeed(seed ChainSeed) ChainSeed {
 	if seed.ChainID == 0 {

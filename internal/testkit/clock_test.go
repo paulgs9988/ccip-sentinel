@@ -104,6 +104,29 @@ func TestClockCanceledSleepUnregisters(t *testing.T) {
 	}
 }
 
+func TestClockSleepCanceledBeforeRegistration(t *testing.T) {
+	clock := NewClock(time.Time{})
+	clock.mu.Lock()
+	changed := clock.changed
+	clock.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := clock.Sleep(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Sleep error = %v", err)
+	}
+	clock.mu.Lock()
+	count := clock.waiters.Len()
+	clock.mu.Unlock()
+	if count != 0 {
+		t.Fatalf("pre-canceled Sleep registered %d waiters", count)
+	}
+	select {
+	case <-changed:
+		t.Fatal("pre-canceled Sleep briefly registered a waiter")
+	default:
+	}
+}
+
 func TestTimerMatchesSystemClock(t *testing.T) {
 	type harness struct {
 		name    string
@@ -122,6 +145,12 @@ func TestTimerMatchesSystemClock(t *testing.T) {
 		name string
 		run  func(*testing.T, harness)
 	}{
+		{name: "new timer zero", run: func(t *testing.T, h harness) {
+			receiveTimerValue(t, h.clock.NewTimer(0))
+		}},
+		{name: "new timer negative", run: func(t *testing.T, h harness) {
+			receiveTimerValue(t, h.clock.NewTimer(-time.Second))
+		}},
 		{name: "stop armed", run: func(t *testing.T, h harness) {
 			timer := h.clock.NewTimer(20 * time.Millisecond)
 			if !timer.Stop() {
@@ -140,7 +169,7 @@ func TestTimerMatchesSystemClock(t *testing.T) {
 		{name: "stop received", run: func(t *testing.T, h harness) {
 			timer := h.clock.NewTimer(time.Millisecond)
 			h.advance(2 * time.Millisecond)
-			<-timer.C()
+			receiveTimerValue(t, timer)
 			if timer.Stop() {
 				t.Fatal("Stop returned true after receive")
 			}
@@ -151,7 +180,7 @@ func TestTimerMatchesSystemClock(t *testing.T) {
 				t.Fatal("Reset returned false")
 			}
 			h.advance(2 * time.Millisecond)
-			<-timer.C()
+			receiveTimerValue(t, timer)
 		}},
 		{name: "reset elapsed unread", run: func(t *testing.T, h harness) {
 			timer := h.clock.NewTimer(time.Millisecond)
@@ -161,23 +190,93 @@ func TestTimerMatchesSystemClock(t *testing.T) {
 			}
 			assertNoTimerValue(t, timer)
 			h.advance(2 * time.Millisecond)
-			<-timer.C()
+			receiveTimerValue(t, timer)
 		}},
 		{name: "reset received", run: func(t *testing.T, h harness) {
 			timer := h.clock.NewTimer(time.Millisecond)
 			h.advance(2 * time.Millisecond)
-			<-timer.C()
+			receiveTimerValue(t, timer)
 			if timer.Reset(time.Millisecond) {
 				t.Fatal("Reset returned true after receive")
 			}
 			h.advance(2 * time.Millisecond)
-			<-timer.C()
+			receiveTimerValue(t, timer)
 		}},
+	}
+	for _, duration := range []struct {
+		name  string
+		value time.Duration
+	}{{name: "zero", value: 0}, {name: "negative", value: -time.Second}} {
+		scenarios = append(scenarios,
+			struct {
+				name string
+				run  func(*testing.T, harness)
+			}{name: "reset " + duration.name + " armed", run: func(t *testing.T, h harness) {
+				timer := h.clock.NewTimer(time.Hour)
+				if !timer.Reset(duration.value) {
+					t.Fatal("Reset returned false")
+				}
+				receiveTimerValue(t, timer)
+			}},
+			struct {
+				name string
+				run  func(*testing.T, harness)
+			}{name: "reset " + duration.name + " fired unread", run: func(t *testing.T, h harness) {
+				timer := h.clock.NewTimer(0)
+				if !timer.Reset(duration.value) {
+					t.Fatal("Reset returned false")
+				}
+				receiveTimerValue(t, timer)
+			}},
+			struct {
+				name string
+				run  func(*testing.T, harness)
+			}{name: "reset " + duration.name + " received", run: func(t *testing.T, h harness) {
+				timer := h.clock.NewTimer(0)
+				receiveTimerValue(t, timer)
+				if timer.Reset(duration.value) {
+					t.Fatal("Reset returned true")
+				}
+				receiveTimerValue(t, timer)
+			}},
+		)
 	}
 	for _, scenario := range scenarios {
 		for _, h := range harnesses {
 			t.Run(scenario.name+"/"+h.name, func(t *testing.T) { scenario.run(t, h) })
 		}
+	}
+}
+
+func receiveTimerValue(t *testing.T, timer core.Timer) {
+	t.Helper()
+	watchdog := core.SystemClock{}.NewTimer(500 * time.Millisecond)
+	defer watchdog.Stop()
+	select {
+	case <-timer.C():
+		return
+	case <-watchdog.C():
+		t.Fatal("timer did not deliver")
+	}
+}
+
+func TestClockAdvanceNeverBlocksOnDelivery(t *testing.T) {
+	clock := NewClock(time.Time{})
+	timer := clock.NewTimer(time.Second).(*fakeTimer)
+	timer.ch <- time.Time{}
+	done := make(chan struct{})
+	go func() {
+		clock.Advance(time.Second)
+		close(done)
+	}()
+	watchdog := core.SystemClock{}.NewTimer(500 * time.Millisecond)
+	defer watchdog.Stop()
+	select {
+	case <-done:
+	case <-watchdog.C():
+		<-timer.ch
+		<-done
+		t.Fatal("Advance blocked on a full delivery channel")
 	}
 }
 
@@ -240,6 +339,25 @@ func TestClockRunContextEndsWithTooFewWaiters(t *testing.T) {
 	cancelRun()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run error = %v", err)
+	}
+}
+
+func TestClockRunWithoutWaiters(t *testing.T) {
+	start := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	clock := NewClock(start)
+	if err := clock.Run(context.Background(), 5*time.Second, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := clock.Now(); !got.Equal(start.Add(5 * time.Second)) {
+		t.Fatalf("Run time = %s", got)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := clock.Run(ctx, 0, 1); err != nil {
+		t.Fatalf("Run with zero duration = %v", err)
+	}
+	if err := clock.Run(ctx, -time.Second, 1); err != nil {
+		t.Fatalf("Run with negative duration = %v", err)
 	}
 }
 

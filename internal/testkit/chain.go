@@ -74,7 +74,7 @@ type Chain struct {
 	seed           []byte
 	fork           uint64
 	blocks         []chainBlock
-	transactions   map[core.Hash]core.Transaction
+	transactions   *transactionIndex
 	finalized      uint64
 	safe           uint64
 	finalizeBehind *uint64
@@ -85,6 +85,13 @@ type chainBlock struct {
 	header       core.Header
 	logs         []core.Log
 	transactions []core.Transaction
+}
+
+type transactionIndex struct {
+	mu            sync.RWMutex
+	byHash        map[core.Hash][]core.Transaction
+	appends       uint64
+	rebuildCopies uint64
 }
 
 // NewChain creates a chain containing block zero.
@@ -107,7 +114,7 @@ func NewChain(t testing.TB, id core.ChainID, opts ...ChainOption) *Chain {
 	c := &Chain{
 		t: t, id: id, genesis: config.genesis.UTC().Truncate(time.Second),
 		blockTime: config.blockTime, seed: slices.Clone(config.seed),
-		transactions: make(map[core.Hash]core.Transaction), handlers: make(map[core.Address]CallHandler),
+		transactions: newTransactionIndex(nil), handlers: make(map[core.Address]CallHandler),
 	}
 	c.blocks = append(c.blocks, c.makeBlock(0, core.Hash{}, nil))
 	return c
@@ -123,7 +130,7 @@ func (c *Chain) Mine(n int) []core.Header {
 	defer c.mu.Unlock()
 	result := make([]core.Header, 0, n)
 	for range n {
-		block := c.appendBlockLocked(nil)
+		block, _ := c.appendBlockLocked(nil)
 		result = append(result, block.header)
 	}
 	return result
@@ -133,7 +140,10 @@ func (c *Chain) Mine(n int) []core.Header {
 func (c *Chain) MineBlock(specs ...LogSpec) (core.Header, []core.Log) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	block := c.appendBlockLocked(specs)
+	block, ok := c.appendBlockLocked(specs)
+	if !ok {
+		return core.Header{}, nil
+	}
 	return block.header, cloneLogs(block.logs)
 }
 
@@ -164,7 +174,10 @@ func (c *Chain) reorg(depth int, allowFinalized bool, replacements ...[]LogSpec)
 	c.fork++
 	result := make([]core.Header, 0, len(replacements))
 	for _, specs := range replacements {
-		block := c.appendBlockWithoutFinalityLocked(specs)
+		block, ok := c.appendBlockWithoutFinalityLocked(specs)
+		if !ok {
+			break
+		}
 		result = append(result, block.header)
 	}
 	head := sliceHeight(c.blocks)
@@ -274,28 +287,41 @@ func (c *Chain) Client() *Upstream {
 	return &Upstream{chain: c, disabled: make(map[core.BlockTag]bool), failures: make(map[Method][]failure)}
 }
 
-func (c *Chain) appendBlockLocked(specs []LogSpec) chainBlock {
-	block := c.appendBlockWithoutFinalityLocked(specs)
+func (c *Chain) appendBlockLocked(specs []LogSpec) (chainBlock, bool) {
+	block, ok := c.appendBlockWithoutFinalityLocked(specs)
+	if !ok {
+		return chainBlock{}, false
+	}
 	c.followFinalizedLocked()
-	return block
+	return block, true
 }
 
-func (c *Chain) appendBlockWithoutFinalityLocked(specs []LogSpec) chainBlock {
+func (c *Chain) appendBlockWithoutFinalityLocked(specs []LogSpec) (chainBlock, bool) {
+	if !c.validateTransactionLabelsLocked(specs) {
+		return chainBlock{}, false
+	}
 	number := uint64(len(c.blocks))
 	parent := c.blocks[len(c.blocks)-1].header.Hash
 	block := c.makeBlock(number, parent, specs)
 	c.blocks = append(c.blocks, block)
-	if len(block.transactions) > 0 {
-		next := make(map[core.Hash]core.Transaction, len(c.transactions)+len(block.transactions))
-		for hash, tx := range c.transactions {
-			next[hash] = tx
+	c.transactions.add(block.transactions)
+	return block, true
+}
+
+func (c *Chain) validateTransactionLabelsLocked(specs []LogSpec) bool {
+	seen := make(map[string]bool)
+	for index, spec := range specs {
+		if spec.Tx == "" || seen[spec.Tx] {
+			continue
 		}
-		for _, tx := range block.transactions {
-			next[tx.Hash] = tx
+		seen[spec.Tx] = true
+		hash := c.transactionHash(uint64(len(c.blocks)), uint32(index), spec) // #nosec G115 -- an in-memory slice is bounded by max int.
+		if _, exists := c.transactions.find(hash, c.blocks); exists {
+			c.t.Errorf("testkit.Chain.MineBlock: transaction label %q is already on the canonical chain", spec.Tx)
+			return false
 		}
-		c.transactions = next
 	}
-	return block
+	return true
 }
 
 func (c *Chain) makeBlock(number uint64, parent core.Hash, specs []LogSpec) chainBlock {
@@ -430,19 +456,55 @@ func (c *Chain) requireHeightLocked(op string, number uint64) bool {
 }
 
 func (c *Chain) rebuildTransactionsLocked() {
-	next := make(map[core.Hash]core.Transaction)
-	for _, block := range c.blocks {
-		for _, tx := range block.transactions {
-			next[tx.Hash] = tx
-		}
-	}
-	c.transactions = next
+	c.transactions = newTransactionIndex(c.blocks)
 }
 
 func (c *Chain) snapshot() chainSnapshot {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return chainSnapshot{id: c.id, blocks: c.blocks, transactions: c.transactions, finalized: c.finalized, safe: c.safe}
+}
+
+func newTransactionIndex(blocks []chainBlock) *transactionIndex {
+	index := &transactionIndex{byHash: make(map[core.Hash][]core.Transaction)}
+	for _, block := range blocks {
+		for _, tx := range block.transactions {
+			index.byHash[tx.Hash] = append(index.byHash[tx.Hash], tx)
+			index.rebuildCopies++
+		}
+	}
+	return index
+}
+
+func (i *transactionIndex) add(transactions []core.Transaction) {
+	if len(transactions) == 0 {
+		return
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for _, tx := range transactions {
+		i.byHash[tx.Hash] = append(i.byHash[tx.Hash], tx)
+		i.appends++
+	}
+}
+
+func (i *transactionIndex) find(hash core.Hash, blocks []chainBlock) (core.Transaction, bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	inclusions := i.byHash[hash]
+	for position := len(inclusions) - 1; position >= 0; position-- {
+		tx := inclusions[position]
+		if tx.BlockNumber < uint64(len(blocks)) && blocks[tx.BlockNumber].header.Hash == tx.BlockHash {
+			return tx, true
+		}
+	}
+	return core.Transaction{}, false
+}
+
+func (i *transactionIndex) work() (appends, rebuildCopies uint64) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.appends, i.rebuildCopies
 }
 
 func cloneTransaction(tx core.Transaction) core.Transaction {

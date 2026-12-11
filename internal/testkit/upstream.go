@@ -14,13 +14,13 @@ import (
 type Method string
 
 const (
-	MethodChainID           Method = "eth_chainId"
-	MethodHeaderByNumber    Method = "eth_getBlockByNumber"
-	MethodHeaderByTag       Method = "eth_getBlockByTag"
-	MethodHeadersByNumbers  Method = "eth_getBlocksByNumber"
-	MethodLogs              Method = "eth_getLogs"
-	MethodTransactionByHash Method = "eth_getTransactionByHash"
-	MethodCall              Method = "eth_call"
+	MethodChainID           Method = "ChainID"
+	MethodHeaderByNumber    Method = "HeaderByNumber"
+	MethodHeaderByTag       Method = "HeaderByTag"
+	MethodHeadersByNumbers  Method = "HeadersByNumbers"
+	MethodLogs              Method = "Logs"
+	MethodTransactionByHash Method = "TransactionByHash"
+	MethodCall              Method = "Call"
 )
 
 // Call records one invocation and its arguments.
@@ -46,7 +46,7 @@ type failure struct {
 type chainSnapshot struct {
 	id           core.ChainID
 	blocks       []chainBlock
-	transactions map[core.Hash]core.Transaction
+	transactions *transactionIndex
 	finalized    uint64
 	safe         uint64
 }
@@ -93,11 +93,8 @@ func (u *Upstream) Lag(blocks uint64) {
 
 // Fail arranges for the next times calls of method to return err.
 func (u *Upstream) Fail(method Method, err error, times int) {
-	if validationErr := validateFailure(method, err); validationErr != nil {
+	if validationErr := validateFailure(method, err, times); validationErr != nil {
 		u.chain.t.Errorf("testkit.Upstream.Fail: %v", validationErr)
-		return
-	}
-	if times <= 0 {
 		return
 	}
 	u.mu.Lock()
@@ -105,25 +102,49 @@ func (u *Upstream) Fail(method Method, err error, times int) {
 	u.mu.Unlock()
 }
 
-func validateFailure(method Method, err error) error {
+func validateFailure(method Method, err error, times int) error {
 	if method == MethodChainID {
 		return fmt.Errorf("%s cannot fail", method)
+	}
+	if !validMethod(method) {
+		return fmt.Errorf("unknown method %q", method)
 	}
 	if err == nil {
 		return fmt.Errorf("nil error for %s", method)
 	}
+	if times <= 0 {
+		return fmt.Errorf("times must be positive for %s", method)
+	}
 	return nil
 }
 
-// MaxRange limits inclusive log range sizes. Zero removes the limit.
+func validMethod(method Method) bool {
+	switch method {
+	case MethodChainID, MethodHeaderByNumber, MethodHeaderByTag, MethodHeadersByNumbers,
+		MethodLogs, MethodTransactionByHash, MethodCall:
+		return true
+	default:
+		return false
+	}
+}
+
+// MaxRange limits inclusive log range sizes.
 func (u *Upstream) MaxRange(blocks uint64) {
+	if blocks == 0 {
+		u.chain.t.Errorf("testkit.Upstream.MaxRange: blocks must be positive")
+		return
+	}
 	u.mu.Lock()
 	u.maxRange = blocks
 	u.mu.Unlock()
 }
 
-// MaxResults limits logs per response. Zero removes the limit.
+// MaxResults limits logs per response.
 func (u *Upstream) MaxResults(logs int) {
+	if logs <= 0 {
+		u.chain.t.Errorf("testkit.Upstream.MaxResults: logs must be positive")
+		return
+	}
 	u.mu.Lock()
 	u.maxResults = logs
 	u.mu.Unlock()
@@ -131,6 +152,12 @@ func (u *Upstream) MaxResults(logs int) {
 
 // DisableTag makes tag unsupported.
 func (u *Upstream) DisableTag(tag core.BlockTag) {
+	switch tag {
+	case core.TagLatest, core.TagSafe, core.TagFinalized:
+	default:
+		u.chain.t.Errorf("testkit.Upstream.DisableTag: unknown tag %q", tag)
+		return
+	}
 	u.mu.Lock()
 	u.disabled[tag] = true
 	u.mu.Unlock()
@@ -138,6 +165,10 @@ func (u *Upstream) DisableTag(tag core.BlockTag) {
 
 // SplitReads takes log bodies from logsFrom while retaining this upstream's anchor.
 func (u *Upstream) SplitReads(logsFrom *Upstream) {
+	if logsFrom == nil {
+		u.chain.t.Errorf("testkit.Upstream.SplitReads: nil upstream")
+		return
+	}
 	u.mu.Lock()
 	u.split = logsFrom
 	u.mu.Unlock()
@@ -145,6 +176,10 @@ func (u *Upstream) SplitReads(logsFrom *Upstream) {
 
 // OnCall installs a callback run outside kit locks before each answer.
 func (u *Upstream) OnCall(fn func(Call)) {
+	if fn == nil {
+		u.chain.t.Errorf("testkit.Upstream.OnCall: nil callback")
+		return
+	}
 	u.mu.Lock()
 	u.hook = fn
 	u.mu.Unlock()
@@ -287,8 +322,8 @@ func (u *Upstream) TransactionByHash(ctx context.Context, hash core.Hash) (core.
 		return core.Transaction{}, u.classify(MethodTransactionByHash, err)
 	}
 	view := u.view()
-	tx, ok := view.transactions[hash]
-	if ok && tx.BlockNumber < uint64(len(view.blocks)) && view.blocks[tx.BlockNumber].header.Hash == tx.BlockHash {
+	tx, ok := view.transactions.find(hash, view.blocks)
+	if ok {
 		return cloneTransaction(tx), nil
 	}
 	return core.Transaction{}, u.kind(MethodTransactionByHash, core.KindNotFound, "transaction %s", hash)

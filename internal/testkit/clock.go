@@ -47,9 +47,13 @@ func (c *Clock) Set(t time.Time) {
 	c.mu.Unlock()
 }
 
-// Run advances d one pending deadline at a time. It supports loops which
-// register their next wait only after the previous one wakes.
+// Run advances d one pending deadline at a time. waiters must be the number
+// of loops which wait on this clock. A lower number can make Run reach the end
+// before every loop has registered its next wait.
 func (c *Clock) Run(ctx context.Context, d time.Duration, waiters int) error {
+	if d <= 0 {
+		return nil
+	}
 	end := c.Now().Add(d)
 	for {
 		c.mu.Lock()
@@ -70,6 +74,11 @@ func (c *Clock) Run(ctx context.Context, d time.Duration, waiters int) error {
 		if c.waiters.Len() < waiters {
 			c.mu.Unlock()
 			continue
+		}
+		if c.waiters.Len() == 0 {
+			c.advanceLocked(end)
+			c.mu.Unlock()
+			return nil
 		}
 		target := c.waiters[0].deadline
 		if target.After(end) {
@@ -112,7 +121,7 @@ func (c *Clock) Sleep(ctx context.Context, d time.Duration) error {
 func (c *Clock) NewTimer(d time.Duration) core.Timer {
 	t := &fakeTimer{clock: c, ch: make(chan time.Time, 1)}
 	c.mu.Lock()
-	t.waiter = c.registerLocked(d, nil, t)
+	t.armLocked(d)
 	c.mu.Unlock()
 	return t
 }
@@ -167,10 +176,17 @@ func (c *Clock) advanceLocked(t time.Time) {
 		if w.timer != nil {
 			w.timer.waiter = nil
 			w.timer.pending = true
-			w.timer.ch <- w.deadline
+			deliver(w.timer.ch, w.deadline)
 			continue
 		}
-		w.ch <- w.deadline
+		deliver(w.ch, w.deadline)
+	}
+}
+
+func deliver(ch chan time.Time, value time.Time) {
+	select {
+	case ch <- value:
+	default:
 	}
 }
 
@@ -192,9 +208,19 @@ func (t *fakeTimer) Stop() bool {
 func (t *fakeTimer) Reset(d time.Duration) bool {
 	t.clock.mu.Lock()
 	wasActive := t.stopLocked()
-	t.waiter = t.clock.registerLocked(d, nil, t)
+	t.armLocked(d)
 	t.clock.mu.Unlock()
 	return wasActive
+}
+
+func (t *fakeTimer) armLocked(d time.Duration) {
+	if d <= 0 {
+		t.waiter = nil
+		t.pending = true
+		deliver(t.ch, t.clock.now.Add(d))
+		return
+	}
+	t.waiter = t.clock.registerLocked(d, nil, t)
 }
 
 func (t *fakeTimer) stopLocked() bool {

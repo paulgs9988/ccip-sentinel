@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -66,7 +68,10 @@ func TestNewDBTemplateIsReused(t *testing.T) {
 	first := NewDB(t)
 	_ = first
 	admin := testAdminPool(t)
-	template := "sentinel_tmpl_" + migrate.Hash(db.Migrations)[:16]
+	template, err := templateDatabaseName(migrate.Hash(db.Migrations))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var before uint32
 	if err := admin.QueryRow(context.Background(), `SELECT oid FROM pg_database WHERE datname=$1`, template).Scan(&before); err != nil {
 		t.Fatal(err)
@@ -196,6 +201,51 @@ func TestTemplateNameRejectsMissingMigrationHash(t *testing.T) {
 	}
 }
 
+func TestTemplateNameIncludesKitVersion(t *testing.T) {
+	name, err := templateDatabaseName("0123456789abcdefextra")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name != "sentinel_tmpl_v2_0123456789abcdef" {
+		t.Fatalf("template name = %q", name)
+	}
+}
+
+func TestNewDBURLDropsDatabaseQueryParameters(t *testing.T) {
+	for _, parameter := range []string{"dbname", "database"} {
+		t.Run(parameter, func(t *testing.T) {
+			base, err := url.Parse(testDatabaseURL())
+			if err != nil {
+				t.Fatal(err)
+			}
+			query := base.Query()
+			query.Set(parameter, base.Path[1:])
+			base.RawQuery = query.Encode()
+			t.Setenv("SENTINEL_TEST_DATABASE_URL", base.String())
+			pool, cloneURL := NewDBURL(t)
+			parsedClone, err := url.Parse(cloneURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parsedClone.Query().Has("dbname") || parsedClone.Query().Has("database") {
+				t.Fatalf("clone URL retained database query parameter: %s", cloneURL)
+			}
+			byURL, err := pgx.Connect(context.Background(), cloneURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = byURL.Close(context.Background()) }()
+			var current string
+			if err := byURL.QueryRow(context.Background(), `SELECT current_database()`).Scan(&current); err != nil {
+				t.Fatal(err)
+			}
+			if current != pool.Config().ConnConfig.Database {
+				t.Fatalf("returned URL connected to %q, clone is %q", current, pool.Config().ConnConfig.Database)
+			}
+		})
+	}
+}
+
 func TestNewDBClosesAdministratorConnectionAfterClone(t *testing.T) {
 	baseURL := testDatabaseURL()
 	parsed, err := url.Parse(baseURL)
@@ -213,8 +263,14 @@ func TestNewDBClosesAdministratorConnectionAfterClone(t *testing.T) {
 	t.Setenv("SENTINEL_TEST_DATABASE_URL", parsed.String())
 	pool := NewDB(t)
 	admin := testAdminPoolAt(t, baseURL)
-	var count int
-	if err := admin.QueryRow(context.Background(), `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1`, applicationName).Scan(&count); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	count, err := awaitNoAdministratorConnections(ctx, 100, func(ctx context.Context) (int, error) {
+		var active int
+		err := admin.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1`, applicationName).Scan(&active)
+		return active, err
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if count != 0 {
@@ -225,6 +281,34 @@ func TestNewDBClosesAdministratorConnectionAfterClone(t *testing.T) {
 	}
 }
 
+func TestAdministratorConnectionCheckPolls(t *testing.T) {
+	counts := []int{2, 1, 0}
+	calls := 0
+	count, err := awaitNoAdministratorConnections(context.Background(), len(counts), func(context.Context) (int, error) {
+		value := counts[calls]
+		calls++
+		return value, nil
+	})
+	if err != nil || count != 0 || calls != len(counts) {
+		t.Fatalf("poll result: count=%d calls=%d err=%v", count, calls, err)
+	}
+}
+
+func awaitNoAdministratorConnections(ctx context.Context, attempts int, count func(context.Context) (int, error)) (int, error) {
+	active := 1
+	for range attempts {
+		if err := ctx.Err(); err != nil {
+			return active, err
+		}
+		var err error
+		active, err = count(ctx)
+		if err != nil || active == 0 {
+			return active, err
+		}
+	}
+	return active, nil
+}
+
 func TestDatabaseConnectionSkipClassification(t *testing.T) {
 	if !databaseConnectRefused(fmt.Errorf("dial: %w", syscall.ECONNREFUSED)) {
 		t.Fatal("connection refusal was not classified as skippable")
@@ -232,6 +316,74 @@ func TestDatabaseConnectionSkipClassification(t *testing.T) {
 	if databaseConnectRefused(errors.New("too many clients")) {
 		t.Fatal("non-refusal connection error was classified as skippable")
 	}
+}
+
+func TestNewDBConnectionOutcomes(t *testing.T) {
+	t.Run("refused skips", func(t *testing.T) {
+		var listenConfig net.ListenConfig
+		listener, err := listenConfig.Listen(context.Background(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		address := listener.Addr().String()
+		if err := listener.Close(); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SENTINEL_TEST_DATABASE_URL", "postgres://sentinel:sentinel@"+address+"/sentinel?sslmode=disable")
+		t.Setenv("SENTINEL_TEST_REQUIRE_DB", "")
+		recorder := newRecordingTB(t)
+		if got := captureTBTermination(func() { NewDB(recorder) }); got != terminalTB("skip") {
+			t.Fatalf("refused connection termination = %q", got)
+		}
+		_, fatals, skips := recorder.counts()
+		if fatals != 0 || skips != 1 {
+			t.Fatalf("refused connection fatals/skips = %d/%d", fatals, skips)
+		}
+	})
+
+	t.Run("refused fails when required", func(t *testing.T) {
+		var listenConfig net.ListenConfig
+		listener, err := listenConfig.Listen(context.Background(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		address := listener.Addr().String()
+		if err := listener.Close(); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SENTINEL_TEST_DATABASE_URL", "postgres://sentinel:sentinel@"+address+"/sentinel?sslmode=disable")
+		t.Setenv("SENTINEL_TEST_REQUIRE_DB", "1")
+		recorder := newRecordingTB(t)
+		if got := captureTBTermination(func() { NewDB(recorder) }); got != terminalTB("fatal") {
+			t.Fatalf("required refused connection termination = %q", got)
+		}
+		_, fatals, skips := recorder.counts()
+		if fatals != 1 || skips != 0 {
+			t.Fatalf("required refused connection fatals/skips = %d/%d", fatals, skips)
+		}
+	})
+
+	t.Run("authentication rejection fails", func(t *testing.T) {
+		base, err := url.Parse(testDatabaseURL())
+		if err != nil {
+			t.Fatal(err)
+		}
+		username := "sentinel"
+		if base.User != nil && base.User.Username() != "" {
+			username = base.User.Username()
+		}
+		base.User = url.UserPassword(username, "deliberately-wrong-password")
+		t.Setenv("SENTINEL_TEST_DATABASE_URL", base.String())
+		t.Setenv("SENTINEL_TEST_REQUIRE_DB", "")
+		recorder := newRecordingTB(t)
+		if got := captureTBTermination(func() { NewDB(recorder) }); got != terminalTB("fatal") {
+			t.Fatalf("authentication rejection termination = %q", got)
+		}
+		_, fatals, skips := recorder.counts()
+		if fatals != 1 || skips != 0 {
+			t.Fatalf("authentication rejection fatals/skips = %d/%d", fatals, skips)
+		}
+	})
 }
 
 func testAdminPool(t *testing.T) *pgxpool.Pool {

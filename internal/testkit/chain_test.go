@@ -96,11 +96,17 @@ func TestChainLogAndTransactionIndices(t *testing.T) {
 
 func TestChainFinalizeBehind(t *testing.T) {
 	chain := NewChain(t, 1)
+	chain.Mine(2)
+	chain.SetSafe(1)
 	chain.FinalizeBehind(2)
-	chain.Mine(5)
+	chain.Mine(3)
 	finalized, err := chain.Client().HeaderByTag(context.Background(), core.TagFinalized)
 	if err != nil || finalized.Number != 3 {
 		t.Fatalf("finalized = %+v, %v", finalized, err)
+	}
+	safe, err := chain.Client().HeaderByTag(context.Background(), core.TagSafe)
+	if err != nil || safe.Number != 3 {
+		t.Fatalf("safe did not rise when finalized passed it: %+v, %v", safe, err)
 	}
 	chain.Reorg(2)
 	chain.Mine(1)
@@ -172,7 +178,7 @@ func TestUpstreamLogsLimitsAndErrors(t *testing.T) {
 	u.MaxRange(2)
 	_, _, err = u.Logs(context.Background(), filter, 0, 2)
 	assertCoreError(t, err, core.KindRangeTooLarge, MethodLogs, 55)
-	u.MaxRange(0)
+	u.MaxRange(100)
 	u.MaxResults(1)
 	_, _, err = u.Logs(context.Background(), filter, 0, 2)
 	assertCoreError(t, err, core.KindResponseTooLarge, MethodLogs, 55)
@@ -286,45 +292,73 @@ func TestPinnerSelectionAndCounts(t *testing.T) {
 
 func TestChainGroupsLabelledTransactionsAcrossReorg(t *testing.T) {
 	chain := NewChain(t, 91, WithSeed("transactions"))
+	chain.Mine(1)
 	one := sampleLogSpec(1)
 	one.Tx = "shared"
 	two := one
 	two.Address = sampleAddress(2)
 	two.Data = []byte{2}
 	unlabelled := sampleLogSpec(3)
-	oldHeader, oldLogs := chain.MineBlock(one, two, unlabelled)
-	if oldLogs[0].TxHash != oldLogs[1].TxHash || oldLogs[0].TxIndex != 0 || oldLogs[1].TxIndex != 0 {
-		t.Fatalf("labelled log positions = %+v %+v", oldLogs[0], oldLogs[1])
+	oldHeader, oldLogs := chain.MineBlock(unlabelled, one, two)
+	if oldLogs[1].TxHash != oldLogs[2].TxHash || oldLogs[1].TxIndex != 1 || oldLogs[2].TxIndex != 1 {
+		t.Fatalf("labelled log positions = %+v %+v", oldLogs[1], oldLogs[2])
 	}
-	if oldLogs[2].TxIndex != 1 || oldLogs[2].TxHash == oldLogs[0].TxHash {
-		t.Fatalf("unlabelled log position = %+v", oldLogs[2])
+	if oldLogs[0].TxIndex != 0 || oldLogs[0].TxHash == oldLogs[1].TxHash {
+		t.Fatalf("unlabelled log position = %+v", oldLogs[0])
 	}
 	oldView := chain.Client()
 	oldView.Freeze()
-	chain.Reorg(1, []LogSpec{one, two})
+	chain.Reorg(1, nil, []LogSpec{one, two, unlabelled})
 	newHeader := chain.Head()
-	newLogs := chain.CanonicalLogs(core.LogFilter{Addresses: []core.Address{one.Address, two.Address}}, 1, 1)
-	if len(newLogs) != 2 || newLogs[0].TxHash != oldLogs[0].TxHash || newHeader.Hash == oldHeader.Hash {
+	newLogs := chain.CanonicalLogs(core.LogFilter{Addresses: []core.Address{one.Address, two.Address, unlabelled.Address}}, newHeader.Number, newHeader.Number)
+	if len(newLogs) != 3 || newLogs[0].TxHash != oldLogs[1].TxHash || newHeader.Number == oldHeader.Number || newHeader.Hash == oldHeader.Hash {
 		t.Fatalf("replacement transaction/logs = %+v", newLogs)
 	}
-	oldTx, err := oldView.TransactionByHash(context.Background(), oldLogs[0].TxHash)
+	oldTx, err := oldView.TransactionByHash(context.Background(), oldLogs[1].TxHash)
 	if err != nil || oldTx.BlockHash != oldHeader.Hash {
 		t.Fatalf("old inclusion = %+v, %v", oldTx, err)
 	}
-	newTx, err := chain.Client().TransactionByHash(context.Background(), oldLogs[0].TxHash)
-	if err != nil || newTx.BlockHash != newHeader.Hash {
+	newTx, err := chain.Client().TransactionByHash(context.Background(), oldLogs[1].TxHash)
+	if err != nil || newTx.BlockHash != newHeader.Hash || newTx.BlockNumber != newHeader.Number || newTx.Index != 0 {
 		t.Fatalf("new inclusion = %+v, %v", newTx, err)
+	}
+	if newLogs[2].TxHash == oldLogs[0].TxHash {
+		t.Fatal("unlabelled transaction kept its hash after moving")
+	}
+}
+
+func TestChainRejectsRepeatedCanonicalTransactionLabel(t *testing.T) {
+	recorder := newRecordingTB(t)
+	chain := NewChain(recorder, 99)
+	spec := sampleLogSpec(1)
+	spec.Tx = "only-once"
+	chain.MineBlock(spec)
+	head := chain.Head()
+	got, logs := chain.MineBlock(spec)
+	testErrors, _, _ := recorder.counts()
+	if testErrors != 1 || got != (core.Header{}) || logs != nil || chain.Head() != head {
+		t.Fatalf("duplicate label result: errors=%d header=%+v logs=%v head=%+v", testErrors, got, logs, chain.Head())
 	}
 }
 
 func TestChainFinalityInvariantsAndExplicitViolation(t *testing.T) {
+	recorder := newRecordingTB(t)
+	guarded := NewChain(recorder, 92)
+	guarded.Mine(5)
+	guarded.SetFinalized(3)
+	guardedHead := guarded.Head()
+	if replacements := guarded.Reorg(3, nil); replacements != nil {
+		t.Fatalf("guarded Reorg returned replacements: %+v", replacements)
+	}
+	testErrors, _, _ := recorder.counts()
+	if testErrors != 1 || guarded.Head() != guardedHead {
+		t.Fatalf("guarded Reorg errors=%d head=%+v", testErrors, guarded.Head())
+	}
+
 	chain := NewChain(t, 92)
 	chain.Mine(5)
 	chain.SetFinalized(3)
 	chain.SetSafe(4)
-	if err := validateReorg(3, 6, 3, false); err == nil {
-		t.Fatal("ordinary reorg accepted replacement of finalized block")
-	}
 	oldFinalized, _ := chain.HeaderAt(3)
 	chain.ReorgFinalized(3, nil, nil, nil)
 	newFinalized, err := chain.Client().HeaderByTag(context.Background(), core.TagFinalized)
@@ -446,11 +480,84 @@ func TestConfigurationValidation(t *testing.T) {
 	if _, err := encodeSeed([]byte("not supported")); err == nil {
 		t.Fatal("WithSeed accepted a non-string, non-integer seed")
 	}
-	if err := validateFailure(MethodChainID, errors.New("cannot return it")); err == nil {
-		t.Fatal("Fail accepted MethodChainID")
+	methods := []Method{MethodHeaderByNumber, MethodHeaderByTag, MethodHeadersByNumbers, MethodLogs, MethodTransactionByHash, MethodCall}
+	for _, method := range methods {
+		if !validMethod(method) {
+			t.Fatalf("method %q was not recognized", method)
+		}
 	}
-	if err := validateFailure(MethodLogs, nil); err == nil {
-		t.Fatal("Fail accepted a nil error")
+}
+
+func TestUpstreamScriptingRejectsBadArguments(t *testing.T) {
+	recorder := newRecordingTB(t)
+	u := NewChain(recorder, 100).Client()
+	u.Fail(MethodChainID, errors.New("cannot return it"), 1)
+	u.Fail(MethodLogs, nil, 1)
+	u.Fail(MethodLogs, errors.New("unused"), 0)
+	u.Fail(Method("Unknown"), errors.New("unused"), 1)
+	u.MaxRange(0)
+	u.MaxResults(0)
+	u.DisableTag(core.BlockTag("unknown"))
+	u.SplitReads(nil)
+	u.OnCall(nil)
+	testErrors, _, _ := recorder.counts()
+	if testErrors != 9 {
+		t.Fatalf("bad scripts reported %d test errors, want 9", testErrors)
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.maxRange != 0 || u.maxResults != 0 || len(u.disabled) != 0 || u.split != nil || u.hook != nil || len(u.failures) != 0 {
+		t.Fatal("a rejected script changed upstream state")
+	}
+}
+
+func TestMethodNamesMatchChainClient(t *testing.T) {
+	want := []Method{"ChainID", "HeaderByNumber", "HeaderByTag", "HeadersByNumbers", "Logs", "TransactionByHash", "Call"}
+	got := []Method{MethodChainID, MethodHeaderByNumber, MethodHeaderByTag, MethodHeadersByNumbers, MethodLogs, MethodTransactionByHash, MethodCall}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("method names = %v", got)
+	}
+}
+
+func TestPinnerCanceledContextsAreClassified(t *testing.T) {
+	pinner := NewPinner(NewChain(t, 101).Client())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, test := range []struct {
+		op  string
+		pin func() error
+	}{
+		{op: "Pin", pin: func() error { _, _, err := pinner.Pin(ctx); return err }},
+		{op: "PinOther", pin: func() error { _, _, err := pinner.PinOther(ctx); return err }},
+	} {
+		err := test.pin()
+		var got *core.Error
+		if !errors.As(err, &got) || got.Kind != core.KindCanceled || got.Op != test.op || got.ChainID != 101 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("%s error = %+v", test.op, err)
+		}
+	}
+}
+
+func TestChainMiningTransactionIndexWorkIsLinear(t *testing.T) {
+	const blocks = 20_000
+	chain := NewChain(t, 102)
+	spec := sampleLogSpec(1)
+	for range blocks {
+		chain.MineBlock(spec)
+	}
+	appends, rebuildCopies := chain.transactions.work()
+	if appends != blocks || rebuildCopies != 0 {
+		t.Fatalf("transaction index work: appends=%d rebuild-copies=%d", appends, rebuildCopies)
+	}
+}
+
+func BenchmarkChainMineBlocksWithLogs(b *testing.B) {
+	chain := NewChain(b, 103)
+	spec := sampleLogSpec(1)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		chain.MineBlock(spec)
 	}
 }
 
