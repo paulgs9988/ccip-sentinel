@@ -183,7 +183,6 @@ describe("Providers and Sync", () => {
     const table = await screen.findByRole("table", { name: "RPC providers" });
     await waitFor(() => expect(within(table).getAllByText("Circuit open").length).toBeGreaterThan(0), T);
     expect(within(table).getAllByText("Rate limited").length).toBeGreaterThan(0);
-    await waitFor(() => expect(table.querySelector('[data-source-badge="unknown"]')).toBeNull(), T);
   });
 
   it("lists sync streams with progress", async () => {
@@ -191,6 +190,46 @@ describe("Providers and Sync", () => {
     const table = await screen.findByRole("table", { name: "Sync streams" });
     await waitFor(() => expect(within(table).getAllByRole("progressbar").length).toBeGreaterThan(0), T);
     expect(within(table).getAllByText("Live tail").length).toBeGreaterThan(0);
+  });
+});
+
+describe("entities show their own data source, not their chain's", () => {
+  // Each case serves one entity labelled simulated whose chain is live, so a page
+  // that took the label from the chain would show Live.
+  const fx = testFixtures();
+  const liveChain = fx.chains.find((c) => c.dataSource === "live")!;
+  const onLiveChain = <T extends { chainSelector: string }>(items: T[]) => items.find((i) => i.chainSelector === liveChain.selector)!;
+
+  async function expectOnlySimulatedBadge(table: HTMLElement) {
+    await waitFor(() => expect(table.querySelectorAll("[data-source-badge]").length).toBe(1), T);
+    const badge = table.querySelector("[data-source-badge]")!;
+    expect(badge).toHaveAttribute("data-source-badge", "simulated");
+    expect(badge).toHaveTextContent("Simulated");
+  }
+
+  it("providers", async () => {
+    const body: SuccessBody<"listProviders"> = { items: [{ ...onLiveChain(fx.providers), dataSource: "simulated" }] };
+    server.use(http.get("*/api/v1/providers", () => HttpResponse.json(body)));
+    renderApp("/providers");
+    await expectOnlySimulatedBadge(await screen.findByRole("table", { name: "RPC providers" }));
+  });
+
+  it("sync streams", async () => {
+    const body: SuccessBody<"listSyncStreams"> = { items: [{ ...onLiveChain(fx.sync), dataSource: "simulated" }] };
+    server.use(http.get("*/api/v1/sync", () => HttpResponse.json(body)));
+    renderApp("/sync");
+    await expectOnlySimulatedBadge(await screen.findByRole("table", { name: "Sync streams" }));
+  });
+
+  it("reconciliation runs", async () => {
+    const body: SuccessBody<"listReconciliations"> = {
+      items: [{ ...onLiveChain(fx.reconciliations), dataSource: "simulated" }],
+      nextCursor: null,
+    };
+    server.use(http.get("*/api/v1/reconciliations", () => HttpResponse.json(body)));
+    renderApp("/reorgs");
+    await userEvent.click(await screen.findByRole("tab", { name: "Reconciliation runs" }));
+    await expectOnlySimulatedBadge(await screen.findByRole("table", { name: "Reconciliation runs" }));
   });
 });
 
