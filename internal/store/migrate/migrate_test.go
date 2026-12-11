@@ -152,28 +152,44 @@ func TestHashDeterministic(t *testing.T) {
 	}
 }
 
-func TestEmbeddedFoundationMigration(t *testing.T) {
+// TestEmbeddedMigrations applies the migrations compiled into the binary to an
+// empty database: every file is applied once, in order, and versions are
+// consecutive from 1.
+func TestEmbeddedMigrations(t *testing.T) {
 	pool := openTestDatabase(t)
+	files, err := fs.Glob(db.Migrations, "migrations/*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := len(files)
+	if want == 0 {
+		t.Fatal("no migrations are embedded")
+	}
 	result, err := Up(context.Background(), pool, db.Migrations)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Applied != 1 || result.Total != 1 {
-		t.Fatalf("foundation result = %+v", result)
+	if result.Applied != want || result.Total != want {
+		t.Fatalf("first run = %+v, want %d applied of %d", result, want, want)
 	}
 	second, err := Up(context.Background(), pool, db.Migrations)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.Applied != 0 {
-		t.Fatalf("second foundation run applied %d migrations", second.Applied)
+	if second.Applied != 0 || second.Total != want {
+		t.Fatalf("second run = %+v, want 0 applied of %d", second, want)
 	}
 	entries, err := Status(context.Background(), pool, db.Migrations)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Version != 1 || !entries[0].Applied {
-		t.Fatalf("foundation status = %+v", entries)
+	if len(entries) != want {
+		t.Fatalf("status lists %d migrations, want %d", len(entries), want)
+	}
+	for i, entry := range entries {
+		if entry.Version != i+1 || !entry.Applied {
+			t.Fatalf("status entry %d = %+v, want version %d applied", i, entry, i+1)
+		}
 	}
 }
 

@@ -41,23 +41,74 @@ const (
 )
 
 // IncidentKind names a class of operational problem. The values are part of
-// the API contract.
+// the API contract, and no kind exists that is not listed here.
 type IncidentKind string
 
+// Kinds the indexer opens itself, in the transaction that establishes the
+// fact.
 const (
-	IncidentProviderOutage         IncidentKind = "provider_outage"
-	IncidentAllProvidersDown       IncidentKind = "all_providers_down"
-	IncidentChainHalted            IncidentKind = "chain_halted"
-	IncidentHeadStalled            IncidentKind = "head_stalled"
-	IncidentIngestLag              IncidentKind = "ingest_lag"
-	IncidentDeepReorg              IncidentKind = "deep_reorg"
-	IncidentReorgBeyondFinality    IncidentKind = "reorg_beyond_finality"
+	// IncidentAllProvidersDown: no provider of a chain could be pinned.
+	IncidentAllProvidersDown IncidentKind = "all_providers_down"
+	// IncidentChainHalted: a range kept failing and the live stream halted.
+	IncidentChainHalted IncidentKind = "chain_halted"
+	// IncidentReorgBeyondFinality: a block recorded as final was replaced.
+	IncidentReorgBeyondFinality IncidentKind = "reorg_beyond_finality"
+	// IncidentReconciliationMismatch: a final range, read again, differed
+	// from what was stored.
 	IncidentReconciliationMismatch IncidentKind = "reconciliation_mismatch"
-	IncidentLaneStalled            IncidentKind = "lane_stalled"
-	IncidentMessageStalled         IncidentKind = "message_stalled"
-	IncidentMessageFailed          IncidentKind = "message_failed"
-	IncidentMessageDelayed         IncidentKind = "message_delayed"
+	// IncidentUnsupportedContract: contract discovery found a ramp of a
+	// version that is not indexed.
+	IncidentUnsupportedContract IncidentKind = "unsupported_contract"
+	// IncidentDecodeFailures: logs of indexed contracts are quarantined
+	// because they do not decode.
+	IncidentDecodeFailures IncidentKind = "decode_failures"
 )
+
+// Kinds owned by the alert evaluator: each is the result of a rule that is
+// evaluated periodically, and only the evaluator opens and resolves them.
+const (
+	// IncidentMessagesDelayed: messages of a lane are overdue.
+	IncidentMessagesDelayed IncidentKind = "messages_delayed"
+	// IncidentExecutionsFailed: messages of a lane failed to execute and have
+	// not been retried successfully.
+	IncidentExecutionsFailed IncidentKind = "executions_failed"
+	// IncidentCommitUnexecuted: committed sequence numbers have no execution
+	// attempt (CCIP 1.6).
+	IncidentCommitUnexecuted IncidentKind = "commit_unexecuted"
+	// IncidentFinalityStalled: a chain's finalized block has stopped
+	// following its head.
+	IncidentFinalityStalled IncidentKind = "finality_stalled"
+	// IncidentHeadStalled: a chain's head has stopped advancing.
+	IncidentHeadStalled IncidentKind = "head_stalled"
+	// IncidentLaneCursed: a lane, or a whole chain, is cursed.
+	IncidentLaneCursed IncidentKind = "lane_cursed"
+	// IncidentLaneDisabled: a lane is disabled in its contracts.
+	IncidentLaneDisabled IncidentKind = "lane_disabled"
+)
+
+// IncidentKinds lists every kind: the indexer's first, then the evaluator's.
+func IncidentKinds() []IncidentKind {
+	return []IncidentKind{
+		IncidentAllProvidersDown, IncidentChainHalted, IncidentReorgBeyondFinality,
+		IncidentReconciliationMismatch, IncidentUnsupportedContract, IncidentDecodeFailures,
+		IncidentMessagesDelayed, IncidentExecutionsFailed, IncidentCommitUnexecuted,
+		IncidentFinalityStalled, IncidentHeadStalled, IncidentLaneCursed, IncidentLaneDisabled,
+	}
+}
+
+// EvaluatorOwned reports whether incidents of the kind are opened and
+// resolved by the alert evaluator and by nothing else.
+func (k IncidentKind) EvaluatorOwned() bool {
+	switch k {
+	case IncidentMessagesDelayed, IncidentExecutionsFailed, IncidentCommitUnexecuted,
+		IncidentFinalityStalled, IncidentHeadStalled, IncidentLaneCursed, IncidentLaneDisabled:
+		return true
+	case IncidentAllProvidersDown, IncidentChainHalted, IncidentReorgBeyondFinality,
+		IncidentReconciliationMismatch, IncidentUnsupportedContract, IncidentDecodeFailures:
+		return false
+	}
+	return false
+}
 
 // OutboxTopicIncident is the outbox topic on which incident transitions are
 // announced. The key of a message is "<incident id>/opened",
@@ -96,8 +147,9 @@ type Evidence struct {
 // Incident describes a problem to open or refresh.
 type Incident struct {
 	Kind IncidentKind
-	// Key distinguishes incidents of the same kind, for example the chain id
-	// or the message id. At most one incident is open per (Kind, Key).
+	// Key distinguishes incidents of the same kind: a chain id, a lane id
+	// ("<source selector>-<destination selector>"), or "chain:<selector>".
+	// At most one incident is open per (Kind, Key).
 	Key        string
 	Severity   Severity
 	Title      string

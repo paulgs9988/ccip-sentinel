@@ -126,6 +126,9 @@ CREATE TABLE ingest_cursors (
     filter_hash   BYTEA       NOT NULL CHECK (octet_length(filter_hash) = 32),
     filter        JSONB       NOT NULL,
     from_block    BIGINT      NOT NULL CHECK (from_block >= 0),
+    -- The block time of from_block. A live stream always has it: it is where
+    -- the service's knowledge of the chain begins.
+    from_block_time TIMESTAMPTZ,
     to_block      BIGINT,
     next_block    BIGINT      NOT NULL,
     status        TEXT        NOT NULL CHECK (status IN ('active', 'complete', 'halted')),
@@ -141,6 +144,7 @@ CREATE TABLE ingest_cursors (
     CHECK (to_block IS NULL OR to_block >= from_block),
     CHECK (to_block IS NULL OR next_block <= to_block + 1),
     CHECK ((kind = 'live') = (to_block IS NULL)),
+    CHECK (kind <> 'live' OR from_block_time IS NOT NULL),
     CHECK ((status = 'halted') = (halt_kind IS NOT NULL))
 );
 
