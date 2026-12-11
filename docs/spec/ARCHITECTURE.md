@@ -178,9 +178,10 @@ reaches the ingestion loops.
 A provider that answers with a rate-limit error is **paused**: no request is sent to it until the pause is over. The
 pause lasts as long as the provider's `Retry-After` says, capped by `MaxRetryAfter`. Without that value it lasts
 `min(MaxBackoff, BaseBackoff * 2^k)`, where `k` counts the rate-limit errors the provider has returned since its last
-success. A call that finds every candidate paused, and none otherwise unusable, waits for the shortest pause and tries
-again, which uses up one attempt; when its attempts are spent it fails with `KindRateLimited` and the remaining pause
-as its retry delay, so the caller knows to wait and not to give up.
+success, so the first such pause is `2 * BaseBackoff`. A call that finds every candidate paused, and none otherwise
+unusable, waits for the shortest pause and tries again, which uses up one attempt; when its attempts are spent it
+fails with `KindRateLimited` and the remaining pause as its retry delay, so the caller knows to wait and not to give
+up.
 
 **Batches.** Calls that belong together (5.1) and multi-header reads travel as JSON-RPC batches of at most the
 provider's `MaxBatch` calls; a larger read is split. A provider that refuses batching as such is switched to single
@@ -202,8 +203,10 @@ it.
 
 **Retries.** A failed call is retried when its error kind is retryable (`core.ErrorKind.Retryable`), on the next
 provider in order when there is one. The delay before attempt *n* is drawn uniformly from
-`[0, min(MaxBackoff, BaseBackoff * 2^n)]` (full jitter); a `Retry-After` value from the provider raises the delay to at
-least that value, capped by `MaxRetryAfter`. Attempts are bounded by `MaxAttempts` and by the context.
+`[0, min(MaxBackoff, BaseBackoff * 2^n)]` (full jitter). A `Retry-After` value adds nothing to it: it is the pause of
+the provider that sent it (above), so the next attempt goes to another provider after the ordinary delay, and waits out
+the pause only when no other candidate is left. Waiting twenty seconds for a limited provider while a healthy one
+stands by would turn one provider's limit into the chain's. Attempts are bounded by `MaxAttempts` and by the context.
 `KindRangeTooLarge` and `KindResponseTooLarge` are never retried: the same request would fail again, and only the caller
 can ask for less. `KindUnsupported` is not retried on the same provider; a call that is not pinned moves on to the next
 provider without a delay. A pinned call has no next provider, so it is retried only where the same provider may answer
@@ -241,11 +244,16 @@ them, because the provider's other answers keep resetting its count. They are ha
   follow. When the refused request named a block (the end of a range, the block of a call, the number of a header),
   the pool remembers the highest refused block as that provider's **history floor** for that method for the cooldown
   period and sends requests at or below it elsewhere; a refusal that named no block, or a block within
-  `HistoryFloorSlack` of the provider's head, makes the method unavailable instead.
+  `HistoryFloorSlack` of the provider's head, makes the method unavailable instead. A floor is not a degradation and
+  does not keep the provider from being pinned: it serves the blocks above it, which is all that following the head
+  needs. A pinned request at or below the floor fails at once with `KindUnsupported`, and the caller pins another
+  provider.
 - A provider that refuses a block tag (`safe`, `finalized`) does not serve that tag. That is recorded per provider and
   tag for the cooldown period and reported in its status; it never counts against `eth_getBlockByNumber`, which the
-  provider serves. A pool whose chain needs the `finalized` tag (`RequireFinalizedTag`, set when the chain's finality
-  policy is `tag`) does not return such a provider from `Pin`.
+  provider serves. Only a refusal by the provider starts or lengthens that period: a request the pool itself turned
+  away because the tag is in its cooldown, or one that failed for another reason, does not. A pool whose chain needs
+  the `finalized` tag (`RequireFinalizedTag`, set when the chain's finality policy is `tag`) does not return such a
+  provider from `Pin`.
 - A provider on which `eth_getLogs` or `eth_getBlockByNumber` is unavailable is not returned by `Pin` and is reported as
   `degraded` with the reason. A limit that was configured (a batch size of one) is not a degradation.
 
@@ -284,8 +292,8 @@ the standard HTTP client embeds the full URL in its error strings.
 
 The pool exposes `ProviderStatuses()`. The process that holds a chain's lease writes a snapshot to table
 `provider_status` at a fixed interval, so that any API process can serve it; rows of providers that are no longer
-configured for the chain are deleted in the same transaction. A write that fails is counted and tried again at the next
-interval: the writer stops only when its context ends.
+configured for the chain are deleted in the same transaction; a snapshot that names no provider deletes nothing. A
+write that fails is counted and tried again at the next interval: the writer stops only when its context ends.
 
 ## 6. Following a chain
 
