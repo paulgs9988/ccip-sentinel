@@ -3,8 +3,10 @@ package chain
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
@@ -101,6 +103,97 @@ func TestStoreCollectorReportsQueryFailureAsInvalidMetric(t *testing.T) {
 	}
 }
 
+func TestNewStoreRejectsASecondCollectorOnTheSameRegistry(t *testing.T) {
+	firstPool := testkit.NewDB(t)
+	secondPool := testkit.NewDB(t)
+	registry := prometheus.NewRegistry()
+	if _, err := NewStore(firstPool, registry); err != nil {
+		t.Fatalf("first NewStore(): %v", err)
+	}
+	if _, err := NewStore(secondPool, registry); core.KindOf(err) != core.KindInvalidRequest {
+		t.Fatalf("second NewStore() error = %v, want KindInvalidRequest", err)
+	}
+}
+
+func TestStoreCollectorReportsEveryChain(t *testing.T) {
+	pool := testkit.NewDB(t)
+	first := testkit.SeedChain(t, pool, testkit.ChainSeed{ChainID: 714, Name: "metric-one"})
+	second := testkit.SeedChain(t, pool, testkit.ChainSeed{ChainID: 715, Name: "metric-two"})
+	registry := prometheus.NewRegistry()
+	store, err := NewStore(pool, registry)
+	if err != nil {
+		t.Fatalf("NewStore(): %v", err)
+	}
+	for i, seed := range []testkit.ChainSeed{first, second} {
+		headers := chainHeaders(t, seed.ChainID, 5+i)
+		requireTx(t, pool, func(tx pgx.Tx) error {
+			return store.SetPosition(context.Background(), tx, core.PositionUpdate{
+				ChainID: seed.ChainID, ObservedAt: storeTestTime,
+				Head: headers[5+i], Finalized: headers[2],
+			})
+		})
+	}
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather(): %v", err)
+	}
+	head := metricFamiliesByName(families)["sentinel_chain_head_block"]
+	assertGaugeValueForChain(t, head, "metric-one", "", 5)
+	assertGaugeValueForChain(t, head, "metric-two", "", 6)
+}
+
+func TestStoreCollectorBoundsAQueryBlockedByAHeldRowTransaction(t *testing.T) {
+	pool, databaseURL := testkit.NewDBURL(t)
+	seed := testkit.SeedChain(t, pool, testkit.ChainSeed{ChainID: 716, Name: "blocked-metric"})
+	store, err := NewStore(pool, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatalf("NewStore(): %v", err)
+	}
+	requireTx(t, pool, func(tx pgx.Tx) error {
+		return store.SetStatus(context.Background(), tx, seed.ChainID, core.ChainSyncing, "", storeTestTime)
+	})
+
+	config, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		t.Fatalf("ParseConfig(): %v", err)
+	}
+	config.MaxConns = 1
+	limitedPool, err := pgxpool.NewWithConfig(context.Background(), config)
+	if err != nil {
+		t.Fatalf("NewWithConfig(): %v", err)
+	}
+	t.Cleanup(limitedPool.Close)
+	registry := prometheus.NewRegistry()
+	if _, err := NewStore(limitedPool, registry); err != nil {
+		t.Fatalf("NewStore(limited): %v", err)
+	}
+	held, err := limitedPool.Begin(context.Background())
+	if err != nil {
+		t.Fatalf("Begin(): %v", err)
+	}
+	t.Cleanup(func() { _ = held.Rollback(context.Background()) })
+	if _, err := held.Exec(context.Background(),
+		`SELECT chain_id FROM chain_state WHERE chain_id = $1 FOR UPDATE`, seed.ChainID); err != nil {
+		t.Fatalf("hold chain_state row: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, gatherErr := registry.Gather()
+		done <- gatherErr
+	}()
+	bound, cancel := context.WithTimeout(context.Background(), stateCollectionTimeout+time.Second)
+	defer cancel()
+	select {
+	case gatherErr := <-done:
+		if gatherErr == nil {
+			t.Fatal("Gather() error = nil, want invalid metric after collection deadline")
+		}
+	case <-bound.Done():
+		t.Fatal("Collect did not return within its two-second query deadline")
+	}
+}
+
 func metricFamiliesByName(families []*dto.MetricFamily) map[string]*dto.MetricFamily {
 	result := make(map[string]*dto.MetricFamily, len(families))
 	for _, family := range families {
@@ -110,12 +203,22 @@ func metricFamiliesByName(families []*dto.MetricFamily) map[string]*dto.MetricFa
 }
 
 func assertGaugeValue(t *testing.T, family *dto.MetricFamily, status string, want float64) {
+	assertGaugeValueForChain(t, family, "metric-chain", status, want)
+}
+
+func assertGaugeValueForChain(
+	t *testing.T,
+	family *dto.MetricFamily,
+	chain string,
+	status string,
+	want float64,
+) {
 	t.Helper()
 	if family == nil {
 		t.Fatalf("metric family is missing")
 	}
 	for _, metric := range family.Metric {
-		if metricLabel(metric.Label, "chain") != "metric-chain" {
+		if metricLabel(metric.Label, "chain") != chain {
 			continue
 		}
 		if status != "" && metricLabel(metric.Label, "status") != status {
@@ -123,9 +226,9 @@ func assertGaugeValue(t *testing.T, family *dto.MetricFamily, status string, wan
 		}
 		if metric.GetGauge().GetValue() != want {
 			t.Fatalf("metric %s{%q,%q} = %v, want %v",
-				family.GetName(), "metric-chain", status, metric.GetGauge().GetValue(), want)
+				family.GetName(), chain, status, metric.GetGauge().GetValue(), want)
 		}
 		return
 	}
-	t.Fatalf("metric %s{%q,%q} not found", family.GetName(), "metric-chain", status)
+	t.Fatalf("metric %s{%q,%q} not found", family.GetName(), chain, status)
 }

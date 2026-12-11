@@ -70,6 +70,66 @@ func TestViewReadsRecordedFinalizedOnceAndAcceptsTheSameHash(t *testing.T) {
 	}
 }
 
+func TestViewBehindEveryStoredBlockKeepsRecordedFinalizedUntilTheForkCanBeCompared(t *testing.T) {
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+	headers := mineHeaders(f.chain, 10)
+	recordPosition(t, f, headers[10], headers[2], nil)
+	appendWindow(t, f, headers[9], headers[10])
+	f.chain.Reorg(8, emptyBlocks(5)...)
+	f.chain.SetFinalized(5)
+
+	behind := requireObservation(t, f.view, f.chain.Client())
+	if behind.Reorg != nil || behind.Finalized.Ref() != headers[2].Ref() || behind.Finalized.Time != headers[2].Time {
+		t.Fatalf("behind observation = %#v, want no reorg and recorded finalized header %#v", behind, headers[2])
+	}
+
+	f.chain.Mine(5)
+	caughtUp := requireObservation(t, f.view, f.chain.Client())
+	assertReorg(t, caughtUp.Reorg, headers[2].Ref(), []core.BlockRef{headers[9].Ref(), headers[10].Ref()}, 8)
+}
+
+func TestViewBehindWithMatchingStoredBlockKeepsRecordedFinalizedAboveTheMatch(t *testing.T) {
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+	headers := mineHeaders(f.chain, 10)
+	recordPosition(t, f, headers[10], headers[2], nil)
+	appendWindow(t, f, headers[4], headers[9], headers[10])
+	f.chain.Reorg(6, emptyBlocks(3)...)
+	f.chain.SetFinalized(6)
+
+	observation := requireObservation(t, f.view, f.chain.Client())
+	if observation.Reorg != nil || observation.Finalized.Ref() != headers[2].Ref() || observation.Finalized.Time != headers[2].Time {
+		t.Fatalf("observation = %#v, want no reorg and recorded finalized header %#v", observation, headers[2])
+	}
+}
+
+func TestViewBehindReturnsUpstreamFinalizedAtOrBelowTheMatchingStoredBlock(t *testing.T) {
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+	headers := mineHeaders(f.chain, 10)
+	recordPosition(t, f, headers[10], headers[2], nil)
+	appendWindow(t, f, headers[4], headers[9], headers[10])
+	// Lag subtracts from tag heights as well as latest, so finalized 6 is
+	// reported as block 3 alongside the visible head at 7.
+	f.chain.SetFinalized(6)
+	client := f.chain.Client()
+	client.Lag(3)
+
+	observation := requireObservation(t, f.view, client)
+	if observation.Reorg != nil || observation.Finalized != headers[3] {
+		t.Fatalf("observation = %#v, want finalized header %#v", observation, headers[3])
+	}
+}
+
+func TestViewChecksRecordedFinalizedWhenHeadIsExactlyAtItsHeight(t *testing.T) {
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+	headers := mineHeaders(f.chain, 5)
+	recordPosition(t, f, headers[5], headers[2], nil)
+	f.chain.ReorgFinalized(4, emptyBlocks(1)...)
+	f.chain.SetFinalized(0)
+
+	observation := requireObservation(t, f.view, f.chain.Client())
+	assertBeyondFinality(t, observation.Reorg, headers[2].Ref(), []core.BlockRef{headers[2].Ref()}, headers[2].Ref(), 1)
+}
+
 func TestViewRaisesHeadToFinalizedWithoutSafeTagHelp(t *testing.T) {
 	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
 	headers := mineHeaders(f.chain, 10)
@@ -224,6 +284,107 @@ func TestViewRejectsZeroHashesFromTagNumberAndBatchReads(t *testing.T) {
 	})
 }
 
+func TestViewRejectsZeroHashFromTheSafeTagRead(t *testing.T) {
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag, SafeTag: true})
+	f.chain.Mine(5)
+	f.chain.SetFinalized(2)
+	f.chain.SetSafe(4)
+	base := f.chain.Client()
+	client := &overriddenClient{ChainClient: base}
+	client.byTag = func(ctx context.Context, tag core.BlockTag) (core.Header, error) {
+		header, err := base.HeaderByTag(ctx, tag)
+		if tag == core.TagSafe {
+			header.Hash = core.Hash{}
+		}
+		return header, err
+	}
+	assertObserveKind(t, f.view, client, core.KindInconsistent)
+}
+
+func TestViewRejectsZeroHashFromTheFinalizedTagRead(t *testing.T) {
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+	f.chain.Mine(5)
+	f.chain.SetFinalized(2)
+	base := f.chain.Client()
+	client := &overriddenClient{ChainClient: base}
+	client.byTag = func(ctx context.Context, tag core.BlockTag) (core.Header, error) {
+		header, err := base.HeaderByTag(ctx, tag)
+		if tag == core.TagFinalized {
+			header.Hash = core.Hash{}
+		}
+		return header, err
+	}
+	assertObserveKind(t, f.view, client, core.KindInconsistent)
+}
+
+func TestViewValidatesTheRecordedFinalizedComparisonHeader(t *testing.T) {
+	for _, variant := range []string{"wrong number", "zero hash"} {
+		t.Run(variant, func(t *testing.T) {
+			f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+			headers := mineHeaders(f.chain, 6)
+			f.chain.SetFinalized(4)
+			recordPosition(t, f, headers[6], headers[2], nil)
+			base := f.chain.Client()
+			client := &overriddenClient{ChainClient: base}
+			client.byNumber = invalidHeaderAt(base, 2, variant)
+			assertObserveKind(t, f.view, client, core.KindInconsistent)
+		})
+	}
+}
+
+func TestViewValidatesTheStoredComparisonHeader(t *testing.T) {
+	for _, variant := range []string{"wrong number", "zero hash"} {
+		t.Run(variant, func(t *testing.T) {
+			f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+			headers := mineHeaders(f.chain, 6)
+			f.chain.SetFinalized(2)
+			recordPosition(t, f, headers[6], headers[2], nil)
+			appendWindow(t, f, headers[5])
+			base := f.chain.Client()
+			client := &overriddenClient{ChainClient: base}
+			client.byNumber = invalidHeaderAt(base, 5, variant)
+			assertObserveKind(t, f.view, client, core.KindInconsistent)
+		})
+	}
+}
+
+func TestViewValidatesTheFallbackRecordedFinalizedHeader(t *testing.T) {
+	for _, variant := range []string{"wrong number", "zero hash"} {
+		t.Run(variant, func(t *testing.T) {
+			f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+			headers := mineHeaders(f.chain, 8)
+			recordPosition(t, f, headers[8], headers[2], nil)
+			appendWindow(t, f, headers[6], headers[8])
+			f.chain.Reorg(6, emptyBlocks(6)...)
+			f.chain.SetFinalized(4)
+			base := f.chain.Client()
+			client := &overriddenClient{ChainClient: base}
+			client.byNumber = invalidHeaderAt(base, 2, variant)
+			assertObserveKind(t, f.view, client, core.KindInconsistent)
+		})
+	}
+}
+
+func invalidHeaderAt(
+	base core.ChainClient,
+	target uint64,
+	variant string,
+) func(context.Context, uint64) (core.Header, error) {
+	return func(ctx context.Context, number uint64) (core.Header, error) {
+		header, err := base.HeaderByNumber(ctx, number)
+		if err != nil || number != target {
+			return header, err
+		}
+		switch variant {
+		case "wrong number":
+			return base.HeaderByNumber(ctx, number+1)
+		case "zero hash":
+			header.Hash = core.Hash{}
+		}
+		return header, nil
+	}
+}
+
 func TestViewRejectsClientForAnotherChain(t *testing.T) {
 	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
 	f.chain.Mine(2)
@@ -278,7 +439,7 @@ func TestViewStopsWhenStoredWindowDoesNotDescendStrictly(t *testing.T) {
 	assertObserveKind(t, f.view, f.chain.Client(), core.KindInconsistent)
 }
 
-func TestViewStoredThroughReadsOnlyHeadersItReturns(t *testing.T) {
+func TestViewStoredThroughUsesOneWindowQuery(t *testing.T) {
 	headers := mineHeaders(testkit.NewChain(t, 919), 10)
 	window := &recordingDescendingWindow{headers: []core.Header{headers[8], headers[6], headers[4]}}
 	view := &View{chain: 919, window: window}
@@ -289,9 +450,9 @@ func TestViewStoredThroughReadsOnlyHeadersItReturns(t *testing.T) {
 	if want := []core.Header{headers[10], headers[8], headers[6]}; !slices.Equal(got, want) {
 		t.Fatalf("storedThrough() = %#v, want %#v", got, want)
 	}
-	wantCalls := []descendingCall{{below: 10, limit: 1}, {below: 8, limit: 1}}
+	wantCalls := []descendingCall{{below: 10, limit: 4}}
 	if !slices.Equal(window.calls, wantCalls) {
-		t.Fatalf("Descending calls = %#v, want only returned headers %#v", window.calls, wantCalls)
+		t.Fatalf("Descending calls = %#v, want one query %#v", window.calls, wantCalls)
 	}
 }
 
@@ -515,12 +676,16 @@ func (w *recordingDescendingWindow) Descending(
 	limit int,
 ) ([]core.Header, error) {
 	w.calls = append(w.calls, descendingCall{below: below, limit: limit})
+	result := make([]core.Header, 0, min(limit, len(w.headers)))
 	for _, header := range w.headers {
 		if header.Number < below {
-			return []core.Header{header}, nil
+			result = append(result, header)
+			if len(result) == limit {
+				break
+			}
 		}
 	}
-	return nil, nil
+	return result, nil
 }
 
 func (w *badDescendingWindow) Descending(

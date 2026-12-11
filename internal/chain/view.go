@@ -228,6 +228,7 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 		return observation, nil
 	}
 	if !comparisonKnown {
+		v.restrictBehindFinalized(&observation, behind, reportedFinalized, recordedFinalized, nil)
 		return observation, nil
 	}
 	upstreamComparison, err := client.HeaderByNumber(ctx, comparison.Number)
@@ -238,6 +239,8 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 		return core.Observation{}, err
 	}
 	if upstreamComparison.Hash == comparison.Hash {
+		matched := comparison.Ref()
+		v.restrictBehindFinalized(&observation, behind, reportedFinalized, recordedFinalized, &matched)
 		return observation, nil
 	}
 
@@ -263,7 +266,25 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 		return core.Observation{}, err
 	}
 	observation.Reorg = &reorg
+	if !reorg.BeyondFinality {
+		v.restrictBehindFinalized(&observation, behind, reportedFinalized, recordedFinalized, &reorg.Ancestor)
+	}
 	return observation, nil
+}
+
+func (v *View) restrictBehindFinalized(
+	observation *core.Observation,
+	behind bool,
+	reported core.Header,
+	recorded *core.Header,
+	matched *core.BlockRef,
+) {
+	if !behind || recorded == nil {
+		return
+	}
+	if matched == nil || reported.Number > matched.Number {
+		observation.Finalized = *recorded
+	}
 }
 
 func (v *View) readFinalized(
@@ -388,7 +409,7 @@ func (v *View) walkToAncestor(
 	for {
 		limit := v.config.WalkBatchSize
 		if batchIndex < len(batchSizes) {
-			limit = batchSizes[batchIndex]
+			limit = min(batchSizes[batchIndex], v.config.WalkBatchSize)
 		}
 		batchIndex++
 		stored, err := v.window.Descending(ctx, v.chain, below, limit)
@@ -499,25 +520,34 @@ func (v *View) storedThrough(ctx context.Context, tip core.Header, through uint6
 	if tip.Number == through {
 		return result, nil
 	}
-	below := tip.Number
-	for {
-		stored, err := v.window.Descending(ctx, v.chain, below, 1)
-		if err != nil {
-			return nil, err
+	if tip.Number < through {
+		return nil, core.Errorf(core.KindInconsistent, "chain.view.window",
+			"comparison block %d is above stored tip %d", through, tip.Number)
+	}
+	span := tip.Number - through
+	maxInt := uint64(^uint(0) >> 1)
+	if span > maxInt {
+		return nil, core.Errorf(core.KindInconsistent, "chain.view.window",
+			"stored span from %d through %d is too large", tip.Number, through)
+	}
+	stored, err := v.window.Descending(ctx, v.chain, tip.Number, int(span))
+	if err != nil {
+		return nil, err
+	}
+	if err := validateStoredDescending(stored, tip.Number); err != nil {
+		return nil, err
+	}
+	for _, header := range stored {
+		if header.Number < through {
+			break
 		}
-		if err := validateStoredDescending(stored, below); err != nil {
-			return nil, err
-		}
-		if len(stored) == 0 || stored[0].Number < through {
-			return nil, core.Errorf(core.KindInconsistent, "chain.view.window",
-				"comparison block %d disappeared from window", through)
-		}
-		result = append(result, stored[0])
-		if stored[0].Number == through {
+		result = append(result, header)
+		if header.Number == through {
 			return result, nil
 		}
-		below = stored[0].Number
 	}
+	return nil, core.Errorf(core.KindInconsistent, "chain.view.window",
+		"comparison block %d disappeared from window", through)
 }
 
 func ordinaryReorg(

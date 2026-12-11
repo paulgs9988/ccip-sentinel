@@ -334,7 +334,7 @@ func TestViewWalkLongerThanThreeBatchesUsesOneUpstreamCallPerBatch(t *testing.T)
 			got = append(got, len(call.Numbers))
 		}
 	}
-	want := []int{1, 4, 16, 8, 8, 8, 4}
+	want := []int{1, 4, 8, 8, 8, 8, 8, 4}
 	if !slices.Equal(got, want) {
 		t.Fatalf("batch sizes = %v, want %v; calls = %#v", got, want, client.Calls())
 	}

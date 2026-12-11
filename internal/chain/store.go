@@ -29,7 +29,9 @@ var (
 )
 
 // NewStore constructs a block-window store and registers its committed-state
-// collector.
+// collector. A registerer can contain only one Store collector; registering a
+// second Store returns an error instead of retaining a collector for the first
+// pool.
 func NewStore(pool *pgxpool.Pool, reg prometheus.Registerer) (*Store, error) {
 	if pool == nil {
 		return nil, core.Errorf(core.KindInvalidRequest, "chain.store.new", "nil database pool")
@@ -353,7 +355,7 @@ updated_at = CASE
     WHEN verified_number IS NULL OR verified_number < $2 THEN $3
     ELSE updated_at
 END
-WHERE chain_id = $1`, chain, through, at)
+WHERE chain_id = $1 AND head_number IS NOT NULL`, chain, through, at)
 	if err != nil {
 		return classifyStoreError(err)
 	}

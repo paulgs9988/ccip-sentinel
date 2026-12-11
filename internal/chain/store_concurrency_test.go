@@ -3,6 +3,7 @@ package chain
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -33,18 +34,23 @@ func TestStoreAppendSetPositionAndSetStatusCompleteWhileRawLogTransactionIsOpen(
 	}
 	for _, operation := range operations {
 		t.Run(operation.name, func(t *testing.T) {
-			release, held := holdTransaction(t, pool, func(tx pgx.Tx) error {
+			release, waitHeld := holdTransaction(t, pool, func(tx pgx.Tx) error {
 				return insertRawLog(tx, chainID, operation.marker)
 			})
 			completed := make(chan error, 1)
 			go func() {
-				completed <- dbstore.InTx(context.Background(), pool, operation.run)
+				completed <- dbstore.InTx(context.Background(), pool, func(tx pgx.Tx) error {
+					if err := setLocalLockTimeout(tx); err != nil {
+						return err
+					}
+					return operation.run(tx)
+				})
 			}()
 			if err := <-completed; err != nil {
 				t.Fatalf("operation while raw log transaction open: %v", err)
 			}
-			close(release)
-			if err := <-held; err != nil {
+			release()
+			if err := waitHeld(); err != nil {
 				t.Fatalf("commit raw log transaction: %v", err)
 			}
 		})
@@ -54,20 +60,23 @@ func TestStoreAppendSetPositionAndSetStatusCompleteWhileRawLogTransactionIsOpen(
 func TestStoreRawLogInsertCompletesWhileAppendTransactionIsOpen(t *testing.T) {
 	pool, store, chainID := newStoreTest(t)
 	header := chainHeaders(t, chainID, 1)[1]
-	release, held := holdTransaction(t, pool, func(tx pgx.Tx) error {
+	release, waitHeld := holdTransaction(t, pool, func(tx pgx.Tx) error {
 		return store.Append(context.Background(), tx, chainID, []core.Header{header}, storeTestTime)
 	})
 	completed := make(chan error, 1)
 	go func() {
 		completed <- dbstore.InTx(context.Background(), pool, func(tx pgx.Tx) error {
+			if err := setLocalLockTimeout(tx); err != nil {
+				return err
+			}
 			return insertRawLog(tx, chainID, 9)
 		})
 	}()
 	if err := <-completed; err != nil {
 		t.Fatalf("raw log insert while append transaction open: %v", err)
 	}
-	close(release)
-	if err := <-held; err != nil {
+	release()
+	if err := waitHeld(); err != nil {
 		t.Fatalf("commit append transaction: %v", err)
 	}
 }
@@ -86,6 +95,9 @@ func TestStoreSetVerifiedThenReconciliationAndAppendThenSetPositionCannotDeadloc
 		t.Fatalf("begin verified transaction: %v", err)
 	}
 	defer func() { _ = verifiedTx.Rollback(context.Background()) }()
+	if err := setLocalLockTimeout(verifiedTx); err != nil {
+		t.Fatalf("set verified transaction lock timeout: %v", err)
+	}
 	if err := store.SetVerified(context.Background(), verifiedTx, chainID, 2, storeTestTime); err != nil {
 		t.Fatalf("SetVerified(): %v", err)
 	}
@@ -95,6 +107,9 @@ func TestStoreSetVerifiedThenReconciliationAndAppendThenSetPositionCannotDeadloc
 		t.Fatalf("begin append transaction: %v", err)
 	}
 	defer func() { _ = appendTx.Rollback(context.Background()) }()
+	if err := setLocalLockTimeout(appendTx); err != nil {
+		t.Fatalf("set append transaction lock timeout: %v", err)
+	}
 	if err := store.Append(context.Background(), appendTx, chainID, []core.Header{headers[5]}, storeTestTime); err != nil {
 		t.Fatalf("Append(): %v", err)
 	}
@@ -134,7 +149,7 @@ func holdTransaction(
 		Begin(context.Context) (pgx.Tx, error)
 	},
 	setup func(pgx.Tx) error,
-) (chan struct{}, chan error) {
+) (func(), func() error) {
 	t.Helper()
 	release := make(chan struct{})
 	ready := make(chan error, 1)
@@ -159,7 +174,28 @@ func holdTransaction(
 	if err := <-ready; err != nil {
 		t.Fatalf("prepare held transaction: %v", err)
 	}
-	return release, done
+	var releaseOnce sync.Once
+	releaseHeld := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	var waitOnce sync.Once
+	var heldErr error
+	waitHeld := func() error {
+		releaseHeld()
+		waitOnce.Do(func() { heldErr = <-done })
+		return heldErr
+	}
+	t.Cleanup(func() {
+		if err := waitHeld(); err != nil {
+			t.Errorf("finish held transaction: %v", err)
+		}
+	})
+	return releaseHeld, waitHeld
+}
+
+func setLocalLockTimeout(tx pgx.Tx) error {
+	_, err := tx.Exec(context.Background(), `SET LOCAL lock_timeout = '2s'`)
+	return err
 }
 
 func insertRawLog(tx pgx.Tx, chainID core.ChainID, marker byte) error {

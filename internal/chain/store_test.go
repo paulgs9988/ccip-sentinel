@@ -311,6 +311,33 @@ func TestStoreSetPositionKeepsFirstObservedTimeForUnchangedFinalizedBlock(t *tes
 	}
 }
 
+func TestStoreSetPositionMovesFinalizedObservedTimeOnlyWhenFinalizedAdvances(t *testing.T) {
+	pool, store, chainID := newStoreTest(t)
+	headers := chainHeaders(t, chainID, 6)
+	second := storeTestTime.Add(time.Hour)
+	third := second.Add(time.Hour)
+	for _, update := range []core.PositionUpdate{
+		{ChainID: chainID, ObservedAt: storeTestTime, Head: headers[4], Finalized: headers[2]},
+		{ChainID: chainID, ObservedAt: second, Head: headers[5], Finalized: headers[3]},
+		{ChainID: chainID, ObservedAt: third, Head: headers[6], Finalized: headers[3]},
+	} {
+		requireTx(t, pool, func(tx pgx.Tx) error {
+			return store.SetPosition(context.Background(), tx, update)
+		})
+		position, _, err := store.Position(context.Background(), chainID)
+		if err != nil {
+			t.Fatalf("Position(): %v", err)
+		}
+		want := storeTestTime
+		if update.Finalized.Number == 3 {
+			want = second
+		}
+		if position.FinalizedObservedAt != want {
+			t.Fatalf("finalized %d observed at %v, want %v", update.Finalized.Number, position.FinalizedObservedAt, want)
+		}
+	}
+}
+
 func TestStoreSetPositionNilSafeKeepsItAndRaisesItWhenFinalizedPasses(t *testing.T) {
 	pool, store, chainID := newStoreTest(t)
 	headers := chainHeaders(t, chainID, 9)
@@ -404,6 +431,23 @@ func TestStoreSetVerifiedRejectsAChainWithoutARecordedPosition(t *testing.T) {
 	})
 	if core.KindOf(err) != core.KindInvalidRequest {
 		t.Fatalf("SetVerified() error = %v, want KindInvalidRequest", err)
+	}
+}
+
+func TestStoreSetVerifiedRejectsAStatusOnlyChainState(t *testing.T) {
+	pool, store, chainID := newStoreTest(t)
+	requireTx(t, pool, func(tx pgx.Tx) error {
+		return store.SetStatus(context.Background(), tx, chainID, core.ChainSyncing, "starting", storeTestTime)
+	})
+	err := dbstore.InTx(context.Background(), pool, func(tx pgx.Tx) error {
+		return store.SetVerified(context.Background(), tx, chainID, 3, storeTestTime)
+	})
+	if core.KindOf(err) != core.KindInvalidRequest {
+		t.Fatalf("SetVerified() error = %v, want KindInvalidRequest", err)
+	}
+	position, known, readErr := store.Position(context.Background(), chainID)
+	if readErr != nil || !known || position.VerifiedKnown {
+		t.Fatalf("status-only position after rejection = (%#v, %v, %v)", position, known, readErr)
 	}
 }
 

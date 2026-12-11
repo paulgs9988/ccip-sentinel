@@ -2,7 +2,6 @@ package chain
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -57,12 +56,6 @@ func newStateCollector(pool *pgxpool.Pool) *stateCollector {
 
 func registerStateCollector(reg prometheus.Registerer, collector *stateCollector) error {
 	if err := reg.Register(collector); err != nil {
-		var already prometheus.AlreadyRegisteredError
-		if errors.As(err, &already) {
-			if _, ok := already.ExistingCollector.(*stateCollector); ok {
-				return nil
-			}
-		}
 		return core.E(core.KindInvalidRequest, "chain.store.metrics", err)
 	}
 	return nil
