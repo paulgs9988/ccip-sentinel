@@ -34,8 +34,11 @@ const (
 	// KindNotFound means the provider does not know the block or transaction.
 	// It may simply be behind: retry on another provider.
 	KindNotFound
-	// KindUnsupported means the provider does not implement the method or
-	// block tag. Do not retry it on that provider.
+	// KindUnsupported means the provider works but will not serve this
+	// request however often it is repeated: it does not implement the method
+	// or block tag, it refuses history older than some depth, or it rejects
+	// the method outright. Do not retry it on that provider; another provider
+	// may serve it.
 	KindUnsupported
 	// KindInconsistent means the answer contradicts the canonical chain the
 	// indexer tracks (for example a log whose block hash is not canonical).
@@ -181,9 +184,17 @@ var (
 	// ErrLeaseLost is returned by LeaseManager.Renew and Release when the
 	// lease is no longer held with the given fencing token.
 	ErrLeaseLost = errors.New("lease lost")
-	// ErrFenced is returned by LeaseManager.CheckFence when the fencing token
-	// is stale. The surrounding transaction must be rolled back.
+	// ErrFenced is returned by LeaseManager.CheckFence when the lease is no
+	// longer held with the given token and holder. The surrounding
+	// transaction must be rolled back.
 	ErrFenced = errors.New("write rejected: stale fencing token")
+	// ErrClaimLost is returned by Outbox.Retry and Outbox.Bury when the
+	// message is no longer claimed by the caller: its visibility period ended
+	// and another consumer may have it now.
+	ErrClaimLost = errors.New("outbox claim lost")
+	// ErrNoProvider is returned by Pinner when no provider of the chain can
+	// be used right now (or, for PinOther, no other provider).
+	ErrNoProvider = errors.New("no usable provider")
 	// ErrReorgBeyondFinality is returned when the canonical chain diverges at
 	// or below a block the indexer already treated as final. Ingestion for
 	// that chain halts; it is never repaired silently.

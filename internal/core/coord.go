@@ -11,7 +11,10 @@ import (
 // Lease is a time-limited claim on a named piece of work, for example
 // "ingest/42161". At most one holder has an unexpired lease for a name.
 type Lease struct {
-	Name   string
+	Name string
+	// Holder identifies one run of one process. It must be unique per process
+	// start (a random value, not a host name), because the fence check
+	// compares it together with the token.
 	Holder string
 	// Token is the fencing token: it increases every time the lease changes
 	// hands. A write is only accepted while the writer's token is still the
@@ -40,12 +43,25 @@ type LeaseManager interface {
 	// Release gives the lease up early. ErrLeaseLost when it was already
 	// lost; callers may ignore that.
 	Release(ctx context.Context, lease Lease) error
-	// CheckFence verifies, inside the caller's transaction, that token is
-	// still the current fencing token for name, and holds a lock on the lease
-	// row until the transaction ends so that the token cannot change before
-	// the protected write commits. ErrFenced when the token is stale; the
-	// caller must roll the transaction back.
-	CheckFence(ctx context.Context, tx pgx.Tx, name string, token int64) error
+	// CheckFence verifies, inside the caller's transaction, that the lease
+	// row still carries this lease's token and holder, and holds a lock on
+	// the row until the transaction ends so that neither can change before
+	// the protected write commits. ErrFenced otherwise; the caller must roll
+	// the transaction back. Expiry is deliberately not part of the check: a
+	// holder whose lease has run out but has not been taken over is still the
+	// only writer.
+	//
+	// The holder is compared as well as the token because the token alone is
+	// only unique while the database keeps every commit. After a failover
+	// that loses recent commits a token can be issued a second time.
+	CheckFence(ctx context.Context, tx pgx.Tx, lease Lease) error
+	// Revoke takes the lease away from whoever holds it, inside the caller's
+	// transaction: the token is incremented and the lease expires. The
+	// holder's next CheckFence or Renew fails, so everything it has in memory
+	// is discarded before it can write. For operator commands that change
+	// protected state from outside the holder. A name that was never leased
+	// is not an error.
+	Revoke(ctx context.Context, tx pgx.Tx, name string, at time.Time) error
 }
 
 // OutboxMessage is a side effect waiting to be delivered.
@@ -66,6 +82,13 @@ type OutboxMessage struct {
 // change committed. Delivery is at least once: a consumer that crashes after
 // delivering and before Ack will see the message again, and must be
 // idempotent with respect to (Topic, Key).
+//
+// A consumer holds the claim on a message from Claim until another consumer
+// claims it, which can happen once the visibility period has ended. Until
+// then a late Ack, Retry or Bury from the last claimant is still accepted. A
+// consumer must give up on a delivery well before its claim can expire (a
+// delivery timeout of at most half the visibility period), or the same
+// message can be in flight twice.
 type Outbox interface {
 	// Enqueue stores a message inside the caller's transaction. A second
 	// Enqueue with the same topic and key is a no-op.
@@ -74,12 +97,16 @@ type Outbox interface {
 	// hides them from other consumers for the visibility period. Consumers
 	// compete without blocking each other.
 	Claim(ctx context.Context, consumer, topic string, limit int, visibility time.Duration) ([]OutboxMessage, error)
-	// Ack marks messages delivered.
-	Ack(ctx context.Context, consumer string, ids ...int64) error
+	// Ack marks messages delivered and returns how many it marked. A message
+	// the consumer no longer holds the claim on is left alone: the consumer
+	// that holds it now will deliver it again and acknowledge it.
+	Ack(ctx context.Context, consumer string, ids ...int64) (int, error)
 	// Retry makes a claimed message due again at retryAt and records why the
-	// delivery failed. The caller chooses the backoff.
+	// delivery failed. The caller chooses the backoff. ErrClaimLost when the
+	// consumer no longer holds the claim; nothing is changed.
 	Retry(ctx context.Context, consumer string, id int64, retryAt time.Time, reason string) error
 	// Bury marks a message as permanently undeliverable. It stays in the
-	// table for inspection and is never claimed again.
+	// table for inspection and is never claimed again. ErrClaimLost when the
+	// consumer no longer holds the claim; nothing is changed.
 	Bury(ctx context.Context, consumer string, id int64, reason string) error
 }

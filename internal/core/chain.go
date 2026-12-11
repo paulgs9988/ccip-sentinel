@@ -71,7 +71,20 @@ type Pinner interface {
 	// pinned client do not fail over. Selection is sticky: the same provider
 	// is returned for as long as it stays healthy and current, so that the
 	// service does not flip between the views of two providers.
+	// ErrNoProvider when no provider of the chain is usable.
 	Pin(ctx context.Context) (ChainClient, func(), error)
+	// PinOther is Pin for a second opinion. It returns a client bound to a
+	// usable provider other than the one behind avoid, which must be a client
+	// obtained from this Pinner and not yet released. It does not change
+	// which provider Pin returns. ErrNoProvider when there is no other usable
+	// provider.
+	PinOther(ctx context.Context, avoid ChainClient) (ChainClient, func(), error)
+	// Distrust reports that the provider behind client, which must have been
+	// obtained from this Pinner, served data that contradicts recorded final
+	// data while another provider confirmed the record. The provider is not
+	// selected again until it has passed its next health probes, as after a
+	// run of faults.
+	Distrust(client ChainClient, reason error)
 }
 
 // FinalityMode says how a chain's final block is determined.
@@ -277,6 +290,13 @@ type BlockWindowWriter interface {
 	// again after it became final and matches what is stored. It never moves
 	// backwards.
 	SetVerified(ctx context.Context, tx pgx.Tx, chain ChainID, through uint64, at time.Time) error
+	// Rewind forgets the recorded safe and finalized blocks and lowers the
+	// verified height to at most the given height. It is the one operation
+	// that moves these backwards, and it exists only for the operator command
+	// that re-reads a chain from below its recorded finalized block after a
+	// finality violation. The caller orphans the blocks above the height
+	// separately.
+	Rewind(ctx context.Context, tx pgx.Tx, chain ChainID, to uint64, at time.Time) error
 }
 
 // ProviderState summarises the health of one RPC provider.

@@ -127,6 +127,10 @@ CREATE TABLE ingest_cursors (
     to_block      BIGINT,
     next_block    BIGINT      NOT NULL,
     status        TEXT        NOT NULL CHECK (status IN ('active', 'complete', 'halted')),
+    -- Why a halted stream halted, which decides how it resumes: 'range_failed'
+    -- is retried by the engine at a slow interval and resumes on the first
+    -- success; 'finality_violation' waits for an operator.
+    halt_kind     TEXT        CHECK (halt_kind IN ('range_failed', 'finality_violation')),
     status_reason TEXT,
     created_at    TIMESTAMPTZ NOT NULL,
     updated_at    TIMESTAMPTZ NOT NULL,
@@ -134,7 +138,8 @@ CREATE TABLE ingest_cursors (
     CHECK (next_block >= from_block),
     CHECK (to_block IS NULL OR to_block >= from_block),
     CHECK (to_block IS NULL OR next_block <= to_block + 1),
-    CHECK ((kind = 'live') = (to_block IS NULL))
+    CHECK ((kind = 'live') = (to_block IS NULL)),
+    CHECK ((status = 'halted') = (halt_kind IS NOT NULL))
 );
 
 CREATE UNIQUE INDEX ingest_cursors_one_live ON ingest_cursors (chain_id) WHERE kind = 'live';

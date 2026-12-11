@@ -78,9 +78,10 @@ restarted without losing or duplicating state.
 | `internal/store/` | Connection pool, transaction helper, PostgreSQL error classification. `internal/store/migrate` is the migration runner. |
 | `internal/rpc/` | JSON-RPC client and the provider pool (section 5). Implements `core.ChainClient`, `core.Pinner`, `core.ProviderReporter`. |
 | `internal/chain/` | Finality policy, chain observation, the stored block window (section 6). Implements `core.ChainView`, `core.BlockWindow`, `core.BlockWindowWriter`. Owns tables `blocks`, `chain_state`. |
-| `internal/ingest/` | The ingestion engine and the finality reconciler (sections 7 and 8). Owns tables `raw_logs`, `ingest_cursors`, `reorgs`, `reconciliation_runs`. |
+| `internal/ingest/` | The ingestion engine, the finality reconciler and the resume operation (sections 7 and 8). Owns tables `raw_logs`, `ingest_cursors`, `reorgs`, `reconciliation_runs`. |
 | `internal/coord/` | Leases with fencing tokens and the transactional outbox (section 9). Implements `core.LeaseManager`, `core.Outbox`. Owns tables `leases`, `outbox`. |
 | `internal/incident/` | Incident store. Implements `core.IncidentStore`. Owns table `incidents`. |
+| `internal/maintenance/` | The retention job (9.4). Owns no table; calls the owning packages. |
 | `internal/testkit/` | Test support: fake clock, scripted fake chain, per-test database. `internal/testkit/rpcserver` serves the fake chain over JSON-RPC; `internal/testkit/faultproxy` is a TCP proxy that can cut connections. Never imported by non-test code. |
 | `internal/ccip/`, `internal/lifecycle/`, `internal/alert/`, `internal/api/` | Protocol decoding, the message lifecycle projector, detection and alert delivery, the HTTP API. Specified in the protocol part of this document. |
 | `db/migrations/` | Forward-only SQL migrations, embedded into the binary by `db/embed.go`. |
@@ -97,8 +98,10 @@ YAML configuration file onto those structs is the job of `cmd/sentinel` and `int
 
 ## 4. Process model
 
-There is one binary, `sentinel`, with subcommands: `version`, `migrate up|status`, and `run`. `run` starts the roles
-named by `--roles` (default: all): `indexer` (chain engines and reconcilers), `alerts` (detectors and delivery), `api`.
+There is one binary, `sentinel`, with subcommands: `version`, `migrate up|status`, `run`, and `chain resume`. `run`
+starts the roles named by `--roles` (default: all): `indexer` (chain engines, reconcilers and the retention job),
+`alerts` (detectors and delivery), `api`. `chain resume` is the operator command for a chain that halted on a finality
+violation (7.7).
 
 Any number of processes may run at once. The API role is stateless. For the indexer role, a lease per chain decides
 which process ingests that chain (section 9); the others stand by and take over when the lease expires. The alert
@@ -138,35 +141,72 @@ says what covers that case.
 ### 5.2 Provider pool
 
 A chain has one or more providers. Each provider has a name, a URL (a secret: it may carry a key in its path), a request
-rate and burst, a concurrency limit and a request timeout.
+rate and burst, a concurrency limit, a request timeout, a batch size and, optionally, a known `eth_getLogs` range limit.
 
-**Selection.** Providers are ordered by state (healthy first), then by observed head (a provider more than
-`MaxHeadLag` blocks behind the best head seen is skipped while another is available), then by latency. `Pin` is sticky:
-it returns the same provider for as long as it stays healthy and current, so that the service follows one view of the
-chain instead of alternating between two.
+**Selection.** Providers are ordered by state (usable first), then by observed head, then by latency. A provider whose
+head block is older, by block timestamp, than the newest head seen on the chain by more than `MaxHeadLag` is skipped
+while another is available. The lag is a duration because block times differ by a factor of sixty between chains, so no
+block count suits them all. `Pin` is sticky: it returns the same provider for as long as it stays usable and current, so
+that the service follows one view of the chain instead of alternating between two. `PinOther` returns a different
+provider for a second opinion (7.4, section 8) without changing what `Pin` returns. Both return `ErrNoProvider` when
+nothing qualifies.
+
+**Health probe.** With a sticky pin the standby providers would never be exercised, and a failover would go to a
+provider last heard from hours ago. Every `ProbeInterval` the pool therefore reads the head from each provider that has
+not served one in that interval. The probe keeps head, latency and availability current and is the trial request of an
+open circuit.
 
 **Rate limiting.** A token bucket per provider. A caller waits for a token, bounded by its context; it is not rejected.
-This is where back-pressure from a slow or limited provider reaches the ingestion loops.
+A batch takes one token per call it contains, because that is how providers count, and one slot of the concurrency
+limit. This is where back-pressure from a slow or limited provider reaches the ingestion loops.
+
+**Batches.** Calls that belong together (5.1) and multi-header reads travel as JSON-RPC batches of at most the
+provider's `MaxBatch` calls; a larger read is split. A provider that rejects a batch is switched to single calls until
+the process restarts, and its status says so.
 
 **Retries.** A failed call is retried when its error kind is retryable (`core.ErrorKind.Retryable`), on the next
 provider in order when there is one. The delay before attempt *n* is drawn uniformly from
 `[0, min(MaxBackoff, BaseBackoff * 2^n)]` (full jitter); a `Retry-After` value from the provider raises the delay to at
 least that value, capped by `MaxRetryAfter`. Attempts are bounded by `MaxAttempts` and by the context.
 `KindRangeTooLarge` and `KindResponseTooLarge` are never retried: the same request would fail again, and only the caller
-can ask for less.
+can ask for less. `KindUnsupported` is not retried on the same provider; a call that is not pinned moves on to the next
+provider without a delay.
 
 **Circuit breaker.** Per provider. Closed: requests flow. After `FailureThreshold` consecutive provider faults it opens:
-no requests for `OpenFor`, doubling on each consecutive trip up to `MaxOpenFor`. Then half-open: one probe request; success closes
-the circuit, failure opens it again. Only provider faults count (`KindTransient`, `KindUnknown`, `KindInconsistent`).
-Errors caused by the request (`KindInvalidRequest`, `KindRangeTooLarge`, `KindResponseTooLarge`, `KindNotFound`,
-`KindCanceled`) do not, and neither does `KindRateLimited`, which pauses the provider until the delay has passed without
-declaring it broken.
+no requests for `OpenFor`, doubling on each consecutive trip up to `MaxOpenFor`. Then half-open: the next health probe
+is let through, preceded by the chain-id check; success closes the circuit, failure opens it again. Only provider faults
+count (`KindTransient`, `KindUnknown`, `KindInconsistent`). Errors caused by the request (`KindInvalidRequest`,
+`KindRangeTooLarge`, `KindResponseTooLarge`, `KindNotFound`, `KindCanceled`) do not, and neither does `KindRateLimited`,
+which pauses the provider until the delay has passed without declaring it broken. `Pinner.Distrust` opens the circuit
+directly.
+
+**Providers that cannot serve a request.** Three behaviours seen on public endpoints
+(`docs/research/official-docs.md`, section 7) are neither a rate limit nor a range limit, and treating them as either
+stalls ingestion: an endpoint that rejects `eth_getLogs` whatever the range, one that answers every `eth_getLogs` with
+HTTP 429 while serving other methods normally, and one that refuses blocks older than some depth without a paid plan.
+In each the provider works but will not do this one thing, however often it is asked. The circuit breaker does not see
+them, because the provider's other answers keep resetting its count. They are handled per method:
+
+- The pool counts consecutive failures per provider and method. After `MethodFailureThreshold` in a row, of any kind
+  that is the provider's doing (including `KindRateLimited`), the method is **unavailable** on that provider for
+  `MethodCooldown`, doubling on each repeat up to `MaxMethodCooldown`, and calls to it there fail at once with
+  `KindUnsupported`.
+- A range limit reported for a read of a single block cannot be a range limit. It is reclassified as `KindUnsupported`
+  and makes `eth_getLogs` unavailable on that provider immediately.
+- HTTP 401 and 403, and messages that ask for a key, a token or a paid plan, are `KindUnsupported`. When the refused
+  request named a block range, the pool remembers the highest refused block as that provider's **history floor** for
+  the cooldown period and sends requests at or below it elsewhere; a refusal that named no block, or a block within
+  `HistoryFloorSlack` of the provider's head, makes the method unavailable instead.
+- A provider on which `eth_getLogs` or `eth_getBlockByNumber` is unavailable is not returned by `Pin` and is reported as
+  `degraded` with the reason.
 
 **Error classification.** A table maps (HTTP status, JSON-RPC error code, message pattern) to a `core.ErrorKind`. The
 distinction that matters most is between "you are sending too many requests" and "this one request asks for too much":
-providers report both with overlapping codes (`-32005`, `-32602`, HTTP 429 or 400), and reacting to a range limit by
-backing off, or to a rate limit by shrinking the range, stalls ingestion. The table is seeded from messages observed on
-public endpoints (`docs/research/official-docs.md`, section 7) and every entry has a test.
+providers report both with overlapping codes (`-32005`, `-32602`, HTTP 429, 413 or 400), and reacting to a range limit
+by backing off, or to a rate limit by shrinking the range, stalls ingestion. The table is seeded from the messages
+observed on public endpoints and every entry has a test. Where a range-limit message states the limit ("limited to a 200
+range", "maximum of 100 blocks"), the pool remembers it for that provider and rejects larger ranges itself, so the
+caller's search for a span that fits costs no further requests. An error the table does not recognise is `KindUnknown`.
 
 **Chain identity.** A provider whose `eth_chainId` differs from the configured chain is disabled until restart and
 reported with `KindFatal`. A mistyped URL must not be able to feed one chain's logs into another chain's tables.
@@ -229,8 +269,9 @@ Invariants:
 `core.Observation`. It reads the window and never writes it.
 
 1. Read the head (`latest`), the finalized block per policy, and the safe block when the policy says the chain has one.
-   If the finalized or safe block is above the head, the answers contradict each other: `KindInconsistent`. A safe block
-   below the finalized block is raised to it.
+   The three answers can come from different backends of one provider and need not agree. If the finalized or the safe
+   block is above the reported head, the head was the stale answer, and the highest of the three is used as the head. A
+   safe block below the finalized block is raised to it.
 2. Apply monotonicity: if a finalized block `R` is recorded and the upstream's is lower, use `R`.
 3. If the upstream reports a block at `R`'s height with a different hash, or (when the window is empty) the block at
    `R`'s height no longer has `R`'s hash, the finalized block was replaced: return a `Reorg` with `BeyondFinality`.
@@ -254,7 +295,9 @@ The residual risk is a range read whose logs and anchor came from different fork
 backends, during a reorganisation). The checks in 7.2 catch this whenever the affected blocks contain matching logs on
 the fork the logs came from. They cannot catch a log that exists only on the fork the anchor came from: the read simply
 lacks it. Such a log is found when its block becomes final and the range is read again (section 8). The exposure is
-therefore a rare race whose effect is a log observed late by at most the chain's finality delay, never a log lost.
+therefore a rare race whose effect is a log observed late, never a log lost. How late: the chain's finality delay plus
+the time the reconciler takes to reach that range, which depends on its interval and span and grows when a pass ends
+inconclusive and is repeated.
 
 ## 7. Ingestion
 
@@ -276,7 +319,8 @@ reorganisations.
 
 The engine for a chain runs this loop while it holds the chain's lease.
 
-1. `Pin` a provider.
+1. `Pin` a provider. On `ErrNoProvider`, back off and try again; once this has lasted `DegradedAfter` the chain is
+   `degraded` and an `all_providers_down` incident stays open until a pin succeeds.
 2. `Observe`. On error, back off (capped exponential with jitter) and retry. If the observation is stale (head below the
    stored tip, no reorganisation), record it, and after `StaleObservations` in a row release the pin so that the pool
    can choose again.
@@ -284,7 +328,7 @@ The engine for a chain runs this loop while it holds the chain's lease.
 4. Choose a range: `from = next_block`, `to = min(head, from + span - 1)`. If `from > head`, record the position (7.3)
    and wait for the next poll.
 5. `logs, anchor = Logs(filter, from, to)`. On `KindRangeTooLarge` or `KindResponseTooLarge` shrink the span (7.6) and
-   try again.
+   try again. On `KindUnsupported` release the pin and start the loop again: the pool has set that provider aside (5.2).
 6. Fetch the headers of the distinct blocks that contain logs (`HeadersByNumbers`; the anchor already covers its own
    height). Every log's block hash must equal the hash of the header at its height. A mismatch means the upstream
    changed its mind between the two reads: `KindInconsistent`, abandon the cycle, observe again. Set each log's
@@ -299,8 +343,8 @@ and 3 except for a periodic refresh, and appends nothing to the window.
 
 One transaction per range, `READ COMMITTED`, in this order (the order is the lock order; keep it):
 
-1. `LeaseManager.CheckFence(tx, "ingest/<chain id>", token)`. `ErrFenced` ends the engine: another process owns the
-   chain now.
+1. `LeaseManager.CheckFence(tx, lease)` with the engine's lease on `ingest/<chain id>`. `ErrFenced` ends the engine:
+   another process owns the chain now, or an operator revoked the lease (7.7).
 2. `SELECT ... FROM ingest_cursors WHERE chain_id = $1 AND stream = 'live' FOR UPDATE`. `next_block` must equal `from`
    and the stream must be `active`; otherwise roll back and start the cycle from fresh state.
 3. `BlockWindowWriter.Append` the log-block headers and the anchor that lie above the finalized block.
@@ -321,9 +365,14 @@ Either all of this happens or none of it. A crash before the commit leaves the c
 read again on restart; because inserts are keyed by the log's identity and the sink is idempotent, reading a range twice
 changes nothing. This is how at-least-once reading becomes exactly-once state.
 
-A failure classified as transient (`store.Classify`) is retried with backoff. A failure that is not transient and
-repeats `PoisonAttempts` times on the same range halts the stream (`status = 'halted'`, with the reason), sets the chain
-to `halted` and opens a `chain_halted` incident. The engine never skips a range to get past an error.
+A failed cycle is retried with capped exponential backoff and jitter, whatever the error. What differs is whether the
+failure counts against the range. A failure that says nothing about the range does not count: `KindTransient`,
+`KindRateLimited` and `KindCanceled` (the database or a provider is unavailable, or the process is shutting down); if it
+persists the chain becomes `degraded` (7.7). Any other failure of the write transaction or of the sink counts,
+including `KindUnknown`: it is not known to pass by itself. After `PoisonAttempts` consecutive counted failures on the
+same range the stream halts (`status = 'halted'`, `halt_kind = 'range_failed'`, with the reason), the chain is set to
+`halted` and a `chain_halted` incident opens. The engine never skips a range to get past an error; 7.7 says how a halted
+stream resumes.
 
 ### 7.4 Rollback
 
@@ -343,10 +392,17 @@ abandoned fork is kept. A block that was orphaned by this procedure but is in fa
 the ancestor is a lower bound on the fork point) is restored by step 4 of the write transaction and re-applied to the
 sink.
 
-For a `Reorg` beyond finality the engine changes no data. In one transaction it records the reorganisation with
-`beyond_finality = TRUE`, halts the live stream, sets the chain to `halted` and opens a `reorg_beyond_finality`
-incident. Either the finality policy is wrong for this chain or the provider served a bad chain; both need a person. The
-node software behaves the same way (`docs/research/chainlink-node.md`).
+A `Reorg` beyond finality means one of three things: the provider served a chain that is not the canonical one, the
+finality policy is too optimistic for this chain, or the chain really did replace a final block. The engine first rules
+out the provider. It asks for a second opinion (`PinOther`) and observes again through that provider:
+
+- The second provider agrees with the recorded finalized block: the first one was wrong. `Distrust` it, keep the
+  second provider's observation, and carry on. Nothing halts.
+- The second provider also contradicts the record, or there is no other usable provider: the engine changes no data.
+  In one transaction it records the reorganisation with `beyond_finality = TRUE`, halts the live stream
+  (`halt_kind = 'finality_violation'`), sets the chain to `halted` and opens a `reorg_beyond_finality` incident. What
+  the service already reported as final is in doubt, and a person has to decide what happens next (7.7). The node
+  software behaves the same way (`docs/research/chainlink-node.md`).
 
 ### 7.5 Filters
 
@@ -373,14 +429,35 @@ Nothing in the engine queues without bound, and every stage waits for the one af
   slow the readers down instead of failing them.
 - All of them share the database pool, whose size bounds concurrent transactions.
 - The range span adapts. It halves on `KindRangeTooLarge` or `KindResponseTooLarge`, and when a read returns more than
-  `MaxLogsPerBatch` logs; it grows by one eighth after each successful read up to `MaxSpan`, but not above a span that
-  failed within the last ten minutes. A read that fails at a span of one block halts the stream.
+  `MaxLogsPerBatch` logs. After each successful read it grows by one eighth, and by at least one block, up to `MaxSpan`
+  and to one block less than the smallest span that failed within the last ten minutes. The span belongs to the stream,
+  not to a provider: after a failover it finds its level again within a few reads. A single block that is refused as
+  too large is the provider's problem when it is a range limit (5.2) and counts against the range when it is a response
+  limit (7.3).
 
-### 7.7 Status
+### 7.7 Status, halting and resuming
 
 `chain_state.status` is `syncing` while the live stream is more than `LiveLagBlocks` behind the head, `live` otherwise,
 `degraded` when no observation has succeeded for `DegradedAfter` or the head has not advanced for `HeadStallAfter`, and
-`halted` after 7.3 or 7.4 halted it. A halted chain stays halted until an operator resumes it.
+`halted` while the live stream is halted.
+
+A stream halts for one of two reasons, and they end differently.
+
+- **A range that keeps failing** (`range_failed`, 7.3). The engine tries the range again every `HaltedRetryInterval`.
+  The first success makes the stream active again and resolves the incident. Deploying a fix, or the disappearance of
+  whatever made the range fail, is all the recovery needs.
+- **A finality violation** (`finality_violation`, 7.4). Nothing is retried. The stream stays halted until an operator
+  runs `sentinel chain resume --chain <name>`, which is the record that someone looked. On its own the command
+  re-activates the stream, which is enough when the cause was a provider that has since been removed or repaired. With
+  `--rewind-to <block>` it first discards everything above that block, including blocks recorded as final: it runs the
+  rollback of 7.4 with that block as the ancestor (taking the orphaned blocks from `raw_logs`, since the window no
+  longer holds them), calls `BlockWindowWriter.Rewind`, and sets the cursor to the block after it. That is the recovery
+  when the finality policy was wrong and has been corrected in the configuration.
+
+`chain resume` runs as one transaction that locks the cursor, refuses a stream that is not halted, makes its changes,
+resolves the incident and calls `LeaseManager.Revoke` on the chain's lease. The revocation is what makes the command
+safe to run while engines are up: whichever process holds the lease fails its next fence check or renewal, drops what it
+has in memory, and the next holder starts from the stored state.
 
 ## 8. Finality reconciliation
 
@@ -391,18 +468,20 @@ It runs inside the chain engine, under the same lease. For each pass:
 
 1. `from = verified + 1` (initially the live stream's `from_block`), `to = min(from + span - 1, finalized,
    live.next_block - 1)`. Nothing to do when `from > to`.
-2. Read `Logs(filter, from, to)` and the log-block headers, as in 7.2, preferring a provider other than the pinned one
-   when the chain has more than one healthy provider.
+2. Read `Logs(filter, from, to)` and the log-block headers, as in 7.2, through `PinOther` so that the second read comes
+   from a different provider than the first. With a single usable provider (`ErrNoProvider`) the pinned one is read
+   again; the pass is then a check against what the provider says now that the range is final, which still covers the
+   case in 6.4.
 3. Compare with the stored canonical logs of the range by identity (block hash, log index) and content.
 4. If they are equal: record a `match` and move `verified` to `to`.
 5. If they differ: read the range a second time, again from another provider where possible. Only a difference present
    in both reads is acted on. If the two reads disagree with each other, record `inconclusive`, change nothing, and
    try the range again later; one bad answer from a provider must not be able to destroy good data.
-6. To repair, in one transaction with `CheckFence`: every block hash that appears in a difference is **affected**. Mark
-   all stored logs of affected block hashes that the chain does not have as non-canonical and `LogSink.Revert` those
-   blocks; insert the chain's logs at the affected heights with source `reconcile` and `LogSink.Apply` them; record a
-   `repaired` run with the counts; open a `reconciliation_mismatch` incident with the range and the log identities as
-   evidence; move `verified` to `to`.
+6. To repair, in one transaction that begins with `CheckFence`: every block hash that appears in a difference is
+   **affected**. Mark all stored logs of affected block hashes that the chain does not have as non-canonical and
+   `LogSink.Revert` those blocks; insert the chain's logs at the affected heights with source `reconcile` and
+   `LogSink.Apply` them; record a `repaired` run with the counts; open a `reconciliation_mismatch` incident with the
+   range and the log identities as evidence; move `verified` to `to`.
 
 `chain_state.verified_number` is therefore a statement about data quality: every block at or below it was read at least
 twice, at least once after it became final, and the store matches.
@@ -411,15 +490,19 @@ twice, at least once after it became final, and the store matches.
 
 ### 9.1 Leases and fencing
 
-`core.LeaseManager`, table `leases`. A lease names a piece of work (`ingest/<chain id>`, `alerts/evaluator`) and has a
-holder, an expiry and a **fencing token** that increases every time the lease changes hands.
+`core.LeaseManager`, table `leases`. A lease names a piece of work (`ingest/<chain id>`, `alerts/evaluator`,
+`maintenance/retention`) and has a holder, an expiry and a **fencing token** that increases every time the lease changes
+hands. A holder name identifies one run of one process: it is random per process start.
 
 - `Acquire` inserts the row, or takes it over if it has expired, incrementing the token. Otherwise `ErrLeaseHeld`.
-- `Renew` extends the expiry if the caller's token is still current. Otherwise `ErrLeaseLost`.
+- `Renew` extends the expiry if the caller's token and holder are still current. Otherwise `ErrLeaseLost`.
 - `Release` expires the lease immediately. The row stays, so that the token never restarts.
-- `CheckFence(tx, name, token)` runs `SELECT fencing_token ... FOR SHARE` and compares. The row lock makes a concurrent
-  takeover wait until the checking transaction ends, so the check and the protected write are atomic with respect to a
-  change of holder.
+- `CheckFence(tx, lease)` runs `SELECT holder, fencing_token ... FOR SHARE` and compares both. The row lock makes a
+  concurrent takeover wait until the checking transaction ends, so the check and the protected write are atomic with
+  respect to a change of holder. Expiry is not part of the check: a holder whose lease has run out but has not been
+  taken over is still the only writer.
+- `Revoke(tx, name)` increments the token and expires the lease inside the caller's transaction. It is how an operator
+  command invalidates whatever the current holder has in memory (7.7).
 
 Expiry is judged by the application clock and exists for liveness: work moves when a holder dies. It cannot provide
 safety, because a holder can stall past its expiry without noticing (a long pause, a frozen virtual machine, a
@@ -430,8 +513,17 @@ at height 100 and stalls. Process B takes over, detects a reorganisation, rolls 
 100 again on the new fork. A resumes and finds the cursor at 100, exactly where it expects it, and commits logs from the
 abandoned fork as canonical. The cursor has the same value but not the same history; the token tells them apart.
 
+The holder is compared as well because the token is only unique while the database keeps every commit. After a failover
+to a replica that lacks the latest commits, a token can be issued a second time; the holder name differs.
+
 A holder renews at a third of the lease duration. If it cannot renew before its own clock says the lease expired, it
-stops working without waiting to be fenced.
+stops starting new work without waiting to be fenced.
+
+The share lock has a cost: `Renew` updates the lease row and waits behind every protected transaction that is open.
+Protected transactions are therefore kept short. Batch limits (7.6) keep them well under a second in normal operation,
+every statement in one runs under `TxStatementTimeout`, and `Renew` runs under a lock timeout so that it fails rather
+than wait past the holder's deadline. A transaction that outlives the lease can still commit safely, because a takeover
+has to update the same row and waits for it.
 
 ### 9.2 Outbox
 
@@ -445,6 +537,10 @@ opens) is written as a row in the same transaction as the change. A delivery wor
   idempotency key, and outgoing webhooks send it as a header.
 - A failed delivery is retried at a time the worker chooses (exponential backoff with jitter). After `MaxAttempts` the
   message is buried: kept for inspection, never claimed again, counted in a metric.
+- A worker owns a message from the moment it claims it until another worker claims it, which can happen once the
+  visibility period is over. `Retry` and `Bury` from a worker that no longer owns the message change nothing and return
+  `ErrClaimLost`; `Ack` skips such a message. So that one message is not in flight twice, a worker abandons a delivery
+  after `DeliveryTimeout`, which may be at most half of `OutboxVisibility`.
 
 ### 9.3 Incidents
 
@@ -452,6 +548,23 @@ opens) is written as a row in the same transaction as the change. A delivery wor
 `(kind, key)`; a partial unique index guarantees there is only one. `Resolve` closes it. Both run in the caller's
 transaction and enqueue an outbox message when the incident changes state, so an alert is sent if and only if the
 incident transition committed.
+
+### 9.4 Retention
+
+Some tables only ever grow: every reconciliation pass adds a row, every delivered alert leaves one, and orphaned logs are
+marked instead of deleted. A retention job in the indexer role, a singleton under the lease `maintenance/retention`,
+deletes what is past its period, at most `RetentionBatch` rows per transaction so that it never holds long locks:
+
+| Rows | Kept for |
+|---|---|
+| Delivered `outbox` messages | `OutboxRetention` |
+| `reconciliation_runs` with outcome `match` | `ReconcileRunRetention` |
+| `raw_logs` that are not canonical | `OrphanedLogRetention` |
+
+Everything else is kept: reorganisations, incidents, buried messages, and reconciliation runs that repaired something or
+were inconclusive are the record of what went wrong. Each owning package exposes the delete for its own table
+(`coord.PruneOutbox`, `ingest.PruneReconciliationRuns`, `ingest.PruneOrphanedLogs`); `internal/maintenance` schedules
+them.
 
 ## 10. Projection seam
 
@@ -478,19 +591,28 @@ stated on the interface.
 | Reorganisation above the finalized block | Detected at the next observation; orphaned logs are marked, derived state reverted, the range re-read. | 7.4. |
 | Reorganisation at or below the finalized block | The chain halts with an incident. No data is changed. | 7.4. |
 | Logs and anchor of one read from different forks | Usually caught by the block-hash checks; otherwise repaired when the range becomes final. | 6.4, section 8. |
-| Database unreachable or restarted | Transactions fail and are retried with backoff; leases cannot be renewed, so engines stop at their local expiry and re-acquire later. | No partial state; `CheckFence` covers the hand-over. |
+| Database unreachable or restarted | Transactions fail and are retried with backoff without counting against the range; leases cannot be renewed, so engines stop at their local expiry and re-acquire later. | No partial state; `CheckFence` covers the hand-over; `store.Classify` separates this from a statement that can never succeed. |
 | A process stalls while holding a lease | Another process takes over; the stalled process's next write fails `CheckFence`. | 9.1. |
 | Clocks of two processes disagree | A lease may change hands early or late. | Clocks affect liveness only (9.1). |
-| A log the sink cannot process | The stream halts with an incident after `PoisonAttempts`. | Never skipped (7.3). |
+| A log the sink cannot process | The stream halts with an incident after `PoisonAttempts`, and tries the range again at a slow interval. | Never skipped (7.3); resumes by itself once the cause is gone (7.7). |
+| A provider serves a chain that contradicts a final block | A second provider is asked. If it confirms the record, the first is set aside and nothing halts; otherwise the chain halts for an operator. | 7.4, 7.7. |
+| A provider cannot serve one method, or history below some depth | The method is marked unavailable on that provider for a cooldown and the provider is not pinned; requests go elsewhere. | 5.2. |
+| PostgreSQL loses acknowledged commits (failover to a replica that was behind) | All state moves back to the same earlier point together and ingestion repeats from there. A fencing token may be issued twice. Alerts already delivered may be delivered again. | Data, cursors and leases are in one database; the fence check compares the holder as well as the token (9.1); delivery is at-least-once (9.2). |
 | Delivery worker crashes after sending an alert | The alert is sent again after the visibility period. | At-least-once with an idempotency key (9.2). |
 | One provider returns a wrong answer for a final range | The second read disagrees; the pass is inconclusive and nothing changes. | Section 8, step 5. |
 
 ## 12. Time
 
 All code that reads the time, waits or schedules does so through `core.Clock`. Production code is given
-`core.SystemClock`; tests are given the fake clock and advance it explicitly. Direct use of `time.Now`, `time.Sleep`,
-`time.After`, timers and tickers is forbidden by the linter outside `internal/core/clock.go`. Randomness (jitter) comes
-from an injected, seedable source.
+`core.SystemClock`; tests are given the fake clock and advance it explicitly. Everything that decides when the service
+does something is covered: polling, backoff, rate limiting, circuit and cooldown timing, lease expiry, visibility
+periods, status thresholds, retention. Direct use of `time.Now`, `time.Since`, `time.Sleep`, `time.After`,
+`time.AfterFunc`, timers and tickers is forbidden by the linter in `internal/`, outside `internal/core/clock.go`.
+Randomness (jitter) comes from an injected, seedable source.
+
+One use of the wall clock remains: a context deadline that bounds a single I/O call (an HTTP request, a database
+statement). It protects against a peer that never answers, and the outcome of a test must not depend on one expiring;
+tests that need a timeout to happen make the fake upstream return the error.
 
 Every timestamp stored in the database is supplied by the application clock, never by `now()`, so that tests control it.
 
@@ -548,8 +670,10 @@ func (u *Upstream) OnCall(fn func(Call))                     // runs before each
 func (u *Upstream) Calls() []Call
 
 // Pinner over several upstreams, with the choice under test control. Implements core.Pinner and core.ChainClient.
+// PinOther returns the first upstream that is neither the one behind `avoid` nor distrusted; Pin skips distrusted ones.
 func NewPinner(upstreams ...*Upstream) *Pinner
 func (p *Pinner) Use(index int)
+func (p *Pinner) Distrusted() []int                          // indices passed to Distrust, in order
 ```
 
 `internal/testkit/rpcserver` serves a `*testkit.Chain` as JSON-RPC over HTTP on `127.0.0.1:0`, including batches, and
@@ -592,6 +716,7 @@ label is the configured chain name. No label ever holds a URL, a hash, an addres
 | `sentinel_rpc_circuit_transitions_total` | counter | `chain`, `provider`, `to` |
 | `sentinel_rpc_provider_head_block` | gauge | `chain`, `provider` |
 | `sentinel_rpc_provider_healthy` | gauge (0 or 1) | `chain`, `provider` |
+| `sentinel_rpc_method_unavailable` | gauge (0 or 1) | `chain`, `provider`, `method` |
 | `sentinel_chain_head_block`, `sentinel_chain_safe_block`, `sentinel_chain_finalized_block`, `sentinel_chain_verified_block` | gauge | `chain` |
 | `sentinel_chain_head_timestamp_seconds` | gauge | `chain` |
 | `sentinel_chain_status` | gauge (0 or 1) | `chain`, `status` |
@@ -614,6 +739,7 @@ label is the configured chain name. No label ever holds a URL, a hash, an addres
 | `sentinel_outbox_pending`, `sentinel_outbox_oldest_pending_age_seconds` | gauge | `topic` |
 | `sentinel_outbox_delivered_total`, `sentinel_outbox_retries_total`, `sentinel_outbox_buried_total` | counter | `topic` |
 | `sentinel_incidents_open` | gauge | `kind`, `severity` |
+| `sentinel_retention_deleted_rows_total` | counter | `table` |
 | `sentinel_db_pool_acquired_connections`, `sentinel_db_pool_idle_connections`, `sentinel_db_pool_max_connections` | gauge | |
 
 ## 17. Configuration
@@ -630,7 +756,13 @@ Defaults for the parameters named in this document. Each is a field of the ownin
 | `rpc.MaxConcurrency` | 4 | In-flight requests per provider. |
 | `rpc.FailureThreshold` | 5 | Consecutive provider faults that open the circuit. |
 | `rpc.OpenFor`, `rpc.MaxOpenFor` | 30s, 5m | Circuit open time, doubling per consecutive trip. |
-| `rpc.MaxHeadLag` | 16 blocks | A provider further behind the best head is skipped. |
+| `rpc.MaxHeadLag` | 30s | A provider whose head is older than the newest head seen by more than this is skipped. |
+| `rpc.ProbeInterval` | 30s | Head probe of providers that are not otherwise in use. |
+| `rpc.MaxBatch` | 10 | Calls per JSON-RPC batch; 1 disables batching for the provider. |
+| `rpc.MaxRange` | none | Known `eth_getLogs` range limit of a provider; larger reads are refused locally. |
+| `rpc.MethodFailureThreshold` | 5 | Consecutive failures of one method on one provider before it is marked unavailable. |
+| `rpc.MethodCooldown`, `rpc.MaxMethodCooldown` | 10m, 6h | How long a method stays unavailable, doubling per repeat. |
+| `rpc.HistoryFloorSlack` | 1,000 blocks | A refusal this close to the head is not a history limit. |
 | `rpc.MaxResponseBytes` | 64 MiB | Response body limit. |
 | `rpc.StatusWindow` | 5m | Window of the health statistics. |
 | `ingest.PollInterval` | per chain | Delay between live cycles at the head; jittered by ±10%. |
@@ -639,13 +771,20 @@ Defaults for the parameters named in this document. Each is a field of the ownin
 | `ingest.BackfillWorkers` | 2 | Concurrent backfill segments per chain. |
 | `ingest.BackfillSegment` | 100,000 blocks | Segment size. |
 | `ingest.StaleObservations` | 3 | Stale observations before the pin is released. |
-| `ingest.PoisonAttempts` | 5 | Non-transient failures on one range before the stream halts. |
+| `ingest.PoisonAttempts` | 5 | Counted failures on one range before the stream halts (7.3). |
+| `ingest.HaltedRetryInterval` | 5m | How often a stream halted by a failing range tries it again. |
 | `ingest.LiveLagBlocks` | per chain | Below this lag the chain is `live`. |
 | `ingest.DegradedAfter`, `ingest.HeadStallAfter` | 1m, per chain | Status thresholds. |
 | `ingest.ReconcileInterval` | 30s | Delay between reconciliation passes when there is nothing to do. |
 | `coord.LeaseTTL` | 30s | Renewed every third of it. |
+| `coord.TxStatementTimeout` | 10s | Statement timeout inside a protected transaction. |
 | `coord.OutboxVisibility` | 60s | How long a claimed message is hidden. |
+| `coord.DeliveryTimeout` | 20s | A delivery is abandoned after this; at most half the visibility period. |
 | `coord.OutboxMaxAttempts` | 10 | Before a message is buried. |
+| `maintenance.OutboxRetention` | 7 days | Delivered messages. |
+| `maintenance.ReconcileRunRetention` | 7 days | Reconciliation runs that matched. |
+| `maintenance.OrphanedLogRetention` | 30 days | Raw logs that are no longer canonical. |
+| `maintenance.RetentionBatch` | 5,000 rows | Deleted per transaction. |
 
 ## 18. Patterns and where they live
 
