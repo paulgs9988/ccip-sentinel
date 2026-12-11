@@ -934,6 +934,13 @@ func (u *Upstream) DisableTag(tag core.BlockTag)             // KindUnsupported
 func (u *Upstream) SplitReads(logsFrom *Upstream)            // Logs: logs from another view, anchor from this one; nil ends it
 func (u *Upstream) OnCall(fn func(Call))                     // runs before each call is answered; nil removes it
 func (u *Upstream) Calls() []Call
+// Lookups for adapters that put an Upstream on a wire. They read the upstream's current view, are not
+// ChainClient calls, consume no scripted failure, run no OnCall hook and are not recorded.
+func (u *Upstream) HeaderByHash(hash core.Hash) (core.Header, bool)
+func (u *Upstream) HeaderByNumberUnrecorded(number uint64) (core.Header, bool)
+func (u *Upstream) HeaderForLog(hash core.Hash) (core.Header, bool)       // in the view SplitReads takes logs from
+func (u *Upstream) LogsAvailable(f core.LogFilter, from, to uint64) ([]core.Log, error) // `to` need not exist yet
+func (u *Upstream) RangeLimit() uint64                                    // the limit MaxRange set; 0: none
 
 // Pinner over several upstreams, with the choice under test control. Implements core.Pinner and core.ChainClient.
 // PinOther returns the first upstream that is neither behind one of `avoid` nor distrusted; Pin skips distrusted ones.
@@ -979,11 +986,75 @@ What the kit guarantees, because tests in every package lean on it:
   client names the JSON-RPC method.
 
 `internal/testkit/rpcserver` serves a `*testkit.Upstream`, one node's view of a scripted chain, as JSON-RPC over HTTP
-on `127.0.0.1:0`, including batches, EIP-1898 block parameters and `eth_call`. It can be told to answer with HTTP
-errors, `Retry-After`, provider-style range and rate errors, held or truncated bodies, malformed JSON, a refusal of
-batches or of the EIP-1898 form, or another chain id, and it records the requests it received.
-`internal/testkit/faultproxy` is a TCP proxy for any backend (PostgreSQL in particular) that can cut established
-connections, refuse new ones, hold traffic without closing the connection, and restore service.
+on `127.0.0.1:0`, including batches, EIP-1898 block parameters and `eth_call`. It is what the client of section 5 and
+the real binary are tested against.
+
+```go
+func New(t testing.TB, upstream *testkit.Upstream, opts ...Option) *Server // listening; closed when the test ends
+func (s *Server) URL() string
+func (s *Server) Stop()                                    // refuse connections and wait for every handler
+func (s *Server) Start()                                   // serve again on the same address
+func (s *Server) Requests() []Request                      // every HTTP request received, in order
+func (s *Server) Reset()                                   // forget the recorded requests
+func (s *Server) Fault(method string, fault Fault, times int)        // the next `times` requests of a method
+func (s *Server) FaultUntilCleared(method string, fault Fault)
+func (s *Server) ClearFaults()
+func (s *Server) RefuseBatches(style BatchRefusal, times int)
+func (s *Server) RefuseBatchesUntilCleared(style BatchRefusal)
+func (s *Server) ClearBatchRefusals()
+
+// Faults: one wire-level failure each. `BatchMethod` as the method scripts a fault for batch requests.
+func HTTPStatus(status int, retryAfter string, body ...string) Fault
+func JSONRPCError(code int, message string, data any) Fault
+func InvalidJSON(body string) Fault
+func TruncatedBody(after int) Fault                        // the first `after` bytes, then the connection closes
+func OversizedBody(bytes int) Fault
+func HeldResponse(hold *Hold) Fault                        // answered when the test releases the hold
+func Disconnect() Fault                                    // the connection closes without a response
+func UntilCleared(fault Fault) Fault
+
+// Options: the same scripts, set before the first request, and the server's identity.
+func WithFault(method string, fault Fault, times int) Option
+func WithBatchRefusal(style BatchRefusal, times int) Option  // BatchErrorObject, BatchHTTP400, BatchInvalidRequest
+func WithBatchMutation(m BatchMutation, times int) Option    // BatchOmitResponse, BatchReverseResponses, BatchOmitID
+func WithEIP1898Refusal(times int) Option                    // refuse the block-hash form of a block parameter
+func WithChainID(id core.ChainID) Option                     // answer eth_chainId with another chain's id
+func WithBlockTimestamps() Option                            // add `blockTimestamp` to every log, as some nodes do
+```
+
+- Each request consumes exactly one operation of the upstream, so failures scripted on the upstream (`Fail`,
+  `MaxRange`, `MaxResults`, `DisableTag`) reach the wire. A classified error is sent in a form the client of section 5
+  classifies back to the same kind: `KindTransient` as HTTP 503, `KindRateLimited` as HTTP 429 with `Retry-After`,
+  `KindRangeTooLarge` and `KindResponseTooLarge` as provider-style JSON-RPC errors, `KindUnsupported` as -32601, a
+  block or transaction that does not exist as `null`. `KindInconsistent`, `KindFatal` and `KindCanceled` are the
+  client's own conclusions and cannot be scripted onto a wire; meeting one fails the test.
+- A scripted count is a count of HTTP requests: a batch consumes one, whatever it holds.
+- `Stop` returns only when no handler is running, so a test can read `Requests` and the upstream's `Calls`
+  afterwards without a race.
+
+`internal/testkit/faultproxy` is a TCP proxy for any backend (PostgreSQL in particular):
+
+```go
+func New(t testing.TB, backend string) *Proxy              // listening on 127.0.0.1:0; closed when the test ends
+func (p *Proxy) Addr() string
+func (p *Proxy) CutAll(opts ...CutOption)                  // close established connections; ResetConnections(): by RST
+func (p *Proxy) RefuseNew()                                // reset new connections; the address stays bound
+func (p *Proxy) Down(opts ...CutOption)                    // RefuseNew and CutAll, atomically
+func (p *Proxy) Up()                                       // end refusal and every hold
+func (p *Proxy) Hold()                                     // keep connections open and deliver nothing
+func (p *Proxy) HoldToBackend()
+func (p *Proxy) HoldToClient()
+func (p *Proxy) Restore()                                  // deliver what was held, in order
+func (p *Proxy) Active() int
+func (p *Proxy) AwaitActive(ctx context.Context, n int) error
+func (p *Proxy) Parked() ParkedBytes                       // bytes held in each direction
+func (p *Proxy) AwaitParked(ctx context.Context, n int) error
+func (p *Proxy) BackendDialFailures() int
+```
+
+Held bytes are buffered and delivered by `Restore`, in order, unless `CutAll` discarded the connection. A cut alone
+can miss a connection that is still being set up; `RefuseNew` followed by `CutAll`, or `Down` kept in effect, cannot.
+Every wait in both packages takes a context, so that a test can bound it.
 
 ## 15. Build and verification
 
