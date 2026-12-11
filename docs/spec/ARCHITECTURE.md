@@ -171,14 +171,18 @@ limit. This is where back-pressure from a slow or limited provider reaches the i
 
 **Batches.** Calls that belong together (5.1) and multi-header reads travel as JSON-RPC batches of at most the
 provider's `MaxBatch` calls; a larger read is split. A provider that refuses batching as such is switched to single
-calls until the process restarts, and its status says so; the calls of the refused batch are sent again singly, once.
-The refusal is recorded against the provider, not against the methods the batch carried: each of those calls counts
-once, with the outcome of its own request.
+calls until the process restarts, and its status says so; the calls of the refused batch are sent again singly, once,
+as any read in single-call mode is: in order, and the rest are not sent after one fails. The refusal is recorded
+against the provider, not against the methods the batch carried: each call that was sent again counts once, with the
+outcome of its own request.
 A refusal is a reply to a batch that is not an array of answers to the calls sent, has an HTTP status other than 429 or
 5xx, and either mentions batches in its error message or carries JSON-RPC error `-32600` or `-32700` with a message
 that matches none of the classification table's message patterns. Every other error for a whole batch (a rate limit, a
 server error, a range limit) is classified as usual and is the result of each call in the batch; it says nothing about
-batching.
+batching. An anchored read (5.1) is the exception to "each call": the provider objected to the read, not to the
+header that travelled with it, so the error is classified for the primary call (`eth_getLogs` or `eth_call`) and
+counted once, against that method. The anchor request shares the result and is not counted, or a single refused
+range would make `eth_getBlockByNumber` look unavailable on a provider that serves it.
 
 **Retries.** A failed call is retried when its error kind is retryable (`core.ErrorKind.Retryable`), on the next
 provider in order when there is one. The delay before attempt *n* is drawn uniformly from
