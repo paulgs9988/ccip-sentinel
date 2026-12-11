@@ -1,0 +1,7 @@
+.git
+.local
+.cache
+node_modules
+bin
+.env
+*.local
