@@ -8,14 +8,18 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
+	"github.com/paulgs9988/ccip-sentinel/internal/testkit/faultproxy"
 )
 
 func TestInTxRollsBackOnPanic(t *testing.T) {
@@ -41,6 +45,112 @@ func TestInTxRollsBackOnPanic(t *testing.T) {
 	if exists {
 		t.Fatal("table created by panicking transaction still exists")
 	}
+}
+
+// waitLimit bounds how long a test waits for something that must happen.
+const waitLimit = 30 * time.Second
+
+// A rollback over a connection that no longer answers ends after the bound
+// InTx gives it; InTx then returns the function's own error, of its own kind,
+// with a report of the rollback, and the pool goes on working.
+func TestInTxBoundsTheRollbackOfAConnectionThatStoppedAnswering(t *testing.T) {
+	proxy, pool := openThroughProxy(t, openTestDatabase(t))
+	ctx, cancel := context.WithTimeout(context.Background(), waitLimit)
+	defer cancel()
+
+	failure := errors.New("the function failed")
+	done := make(chan error, 1)
+	go func() {
+		done <- inTx(context.Background(), pool, 200*time.Millisecond, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SELECT 1`); err != nil {
+				return err
+			}
+			proxy.Hold()
+			return failure
+		})
+	}()
+
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		t.Fatal("InTx did not return: the rollback is not bounded")
+	}
+	if !errors.Is(err, failure) {
+		t.Fatalf("error %v does not wrap the function's error", err)
+	}
+	if !strings.Contains(err.Error(), "rollback transaction") {
+		t.Fatalf("error %q does not report the failed rollback", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || core.KindOf(err) != core.KindUnknown {
+		t.Fatalf("error %v has kind %q: the rollback's timeout decided the kind", err, core.KindOf(err))
+	}
+
+	proxy.Restore()
+	var one int
+	if err := pool.QueryRow(ctx, `SELECT 1`).Scan(&one); err != nil || one != 1 {
+		t.Fatalf("pool after the abandoned rollback: %d, %v", one, err)
+	}
+}
+
+// The same bound holds when the function panics: the panic comes back, with
+// the report of the rollback that could not finish.
+func TestInTxBoundsTheRollbackAfterAPanic(t *testing.T) {
+	proxy, pool := openThroughProxy(t, openTestDatabase(t))
+	ctx, cancel := context.WithTimeout(context.Background(), waitLimit)
+	defer cancel()
+
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		_ = inTx(context.Background(), pool, 200*time.Millisecond, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SELECT 1`); err != nil {
+				return err
+			}
+			proxy.Hold()
+			panic("boom")
+		})
+	}()
+
+	var recovered any
+	select {
+	case recovered = <-done:
+	case <-ctx.Done():
+		t.Fatal("InTx did not return: the rollback is not bounded")
+	}
+	proxy.Restore()
+	err, ok := recovered.(error)
+	if !ok {
+		t.Fatalf("recovered %v, want an error that reports the rollback", recovered)
+	}
+	if !strings.Contains(err.Error(), "boom") || !strings.Contains(err.Error(), "rollback transaction") {
+		t.Fatalf("recovered %q, want the panic and the failed rollback", err)
+	}
+}
+
+// openThroughProxy opens a second pool on the database of direct whose
+// connections pass through a fault proxy.
+func openThroughProxy(t *testing.T, direct *pgxpool.Pool) (*faultproxy.Proxy, *pgxpool.Pool) {
+	t.Helper()
+	conn := direct.Config().ConnConfig
+	proxy := faultproxy.New(t, net.JoinHostPort(conn.Host, fmt.Sprint(conn.Port)))
+	target := url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(conn.User, conn.Password),
+		Host:     proxy.Addr(),
+		Path:     "/" + conn.Database,
+		RawQuery: "sslmode=disable",
+	}
+	pool, err := pgxpool.New(context.Background(), target.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	// Registered last, so it runs first: a test that fails while the proxy
+	// holds bytes must let them through, or closing the pool would wait for
+	// a connection that never comes back.
+	t.Cleanup(proxy.Restore)
+	return proxy, pool
 }
 
 func TestClassify(t *testing.T) {

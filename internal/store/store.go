@@ -58,31 +58,64 @@ func Open(ctx context.Context, databaseURL string, opts Options) (*pgxpool.Pool,
 	return pool, nil
 }
 
+// RollbackTimeout bounds the rollback of a transaction that InTx is not going
+// to commit.
+const RollbackTimeout = 5 * time.Second
+
 // InTx executes fn in a transaction and commits only when fn succeeds.
-func InTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) (err error) {
+//
+// When fn fails or panics the transaction is rolled back although ctx may
+// have ended, so the rollback has a bound of its own, RollbackTimeout: a
+// connection that no longer answers must not hold the caller for ever. A
+// rollback that does not finish in time closes the connection, and the
+// server undoes the transaction when it notices. The error InTx returns is
+// then fn's error joined with a report of the failed rollback, and its kind
+// is the kind of fn's error alone.
+func InTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) error {
+	return inTx(ctx, pool, RollbackTimeout, fn)
+}
+
+func inTx(ctx context.Context, pool *pgxpool.Pool, rollbackWithin time.Duration, fn func(pgx.Tx) error) (err error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return Classify(err)
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			rollbackErr := tx.Rollback(context.WithoutCancel(ctx))
-			if rollbackErr != nil && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
-				panic(fmt.Errorf("transaction panic: %v; rollback failed: %w", recovered, rollbackErr))
+			if rollbackErr := rollback(ctx, tx, rollbackWithin); rollbackErr != nil {
+				panic(fmt.Errorf("transaction panic: %v; %w", recovered, rollbackErr))
 			}
 			panic(recovered)
 		}
 	}()
 
 	if err = fn(tx); err != nil {
-		rollbackErr := tx.Rollback(context.WithoutCancel(ctx))
-		if rollbackErr != nil && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
-			return errors.Join(err, fmt.Errorf("rollback transaction: %w", rollbackErr))
+		if rollbackErr := rollback(ctx, tx, rollbackWithin); rollbackErr != nil {
+			return errors.Join(err, rollbackErr)
 		}
 		return err
 	}
 	return Classify(tx.Commit(ctx))
 }
+
+// rollback undoes tx within the given time, whatever has become of ctx.
+func rollback(ctx context.Context, tx pgx.Tx, within time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), within)
+	defer cancel()
+	err := tx.Rollback(ctx)
+	if err == nil || errors.Is(err, pgx.ErrTxClosed) {
+		return nil
+	}
+	return rollbackError{cause: err}
+}
+
+// rollbackError reports a rollback that failed. It does not unwrap to its
+// cause: the kind of a failed transaction is decided by the error that failed
+// it, not by what happened while it was being undone, and a rollback that ran
+// out of time would otherwise make every such failure look like a timeout.
+type rollbackError struct{ cause error }
+
+func (e rollbackError) Error() string { return "rollback transaction: " + e.cause.Error() }
 
 // Classify maps PostgreSQL and network failures onto the shared taxonomy.
 //
