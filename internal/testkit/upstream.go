@@ -128,21 +128,17 @@ func validMethod(method Method) bool {
 	}
 }
 
-// MaxRange limits inclusive log range sizes.
+// MaxRange limits inclusive log range sizes. Zero removes the limit.
 func (u *Upstream) MaxRange(blocks uint64) {
-	if blocks == 0 {
-		u.chain.t.Errorf("testkit.Upstream.MaxRange: blocks must be positive")
-		return
-	}
 	u.mu.Lock()
 	u.maxRange = blocks
 	u.mu.Unlock()
 }
 
-// MaxResults limits logs per response.
+// MaxResults limits logs per response. Zero removes the limit.
 func (u *Upstream) MaxResults(logs int) {
-	if logs <= 0 {
-		u.chain.t.Errorf("testkit.Upstream.MaxResults: logs must be positive")
+	if logs < 0 {
+		u.chain.t.Errorf("testkit.Upstream.MaxResults: logs must not be negative")
 		return
 	}
 	u.mu.Lock()
@@ -163,23 +159,15 @@ func (u *Upstream) DisableTag(tag core.BlockTag) {
 	u.mu.Unlock()
 }
 
-// SplitReads takes log bodies from logsFrom while retaining this upstream's anchor.
+// SplitReads takes log bodies from logsFrom while retaining this upstream's anchor. Nil ends the split.
 func (u *Upstream) SplitReads(logsFrom *Upstream) {
-	if logsFrom == nil {
-		u.chain.t.Errorf("testkit.Upstream.SplitReads: nil upstream")
-		return
-	}
 	u.mu.Lock()
 	u.split = logsFrom
 	u.mu.Unlock()
 }
 
-// OnCall installs a callback run outside kit locks before each answer.
+// OnCall installs a callback run outside kit locks before each answer. Nil removes it.
 func (u *Upstream) OnCall(fn func(Call)) {
-	if fn == nil {
-		u.chain.t.Errorf("testkit.Upstream.OnCall: nil callback")
-		return
-	}
 	u.mu.Lock()
 	u.hook = fn
 	u.mu.Unlock()

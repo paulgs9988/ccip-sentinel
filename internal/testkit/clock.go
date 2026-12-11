@@ -217,7 +217,7 @@ func (t *fakeTimer) armLocked(d time.Duration) {
 	if d <= 0 {
 		t.waiter = nil
 		t.pending = true
-		deliver(t.ch, t.clock.now.Add(d))
+		deliver(t.ch, t.clock.now)
 		return
 	}
 	t.waiter = t.clock.registerLocked(d, nil, t)

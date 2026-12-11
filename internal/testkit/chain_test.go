@@ -186,6 +186,55 @@ func TestUpstreamLogsLimitsAndErrors(t *testing.T) {
 	assertCoreError(t, err, core.KindNotFound, MethodHeadersByNumbers, 55)
 }
 
+func TestUpstreamLimitsHookAndSplitCanBeRemoved(t *testing.T) {
+	chain := NewChain(t, 56)
+	address := sampleAddress(1)
+	filter := core.LogFilter{Addresses: []core.Address{address}}
+	chain.MineBlock(LogSpec{Address: address, Data: []byte("old")})
+	stale := chain.Client()
+	stale.Freeze()
+	chain.Reorg(1, []LogSpec{{Address: address, Data: []byte("new")}, {Address: address, Data: []byte("more")}})
+	chain.MineBlock(LogSpec{Address: address})
+	u := chain.Client()
+	ctx := context.Background()
+
+	u.MaxRange(1)
+	_, _, err := u.Logs(ctx, filter, 1, 2)
+	assertCoreError(t, err, core.KindRangeTooLarge, MethodLogs, 56)
+	u.MaxRange(0)
+	u.MaxResults(1)
+	_, _, err = u.Logs(ctx, filter, 1, 2)
+	assertCoreError(t, err, core.KindResponseTooLarge, MethodLogs, 56)
+	u.MaxResults(0)
+	if logs, _, err := u.Logs(ctx, filter, 1, 2); err != nil || len(logs) != 3 {
+		t.Fatalf("Logs after the limits were removed = %d logs, %v", len(logs), err)
+	}
+
+	hooks := 0
+	u.OnCall(func(Call) { hooks++ })
+	if _, err := u.HeaderByNumber(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	u.OnCall(nil)
+	if _, err := u.HeaderByNumber(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	if hooks != 1 {
+		t.Fatalf("callback ran %d times, want once: it was removed before the second call", hooks)
+	}
+
+	u.SplitReads(stale)
+	split, anchor, err := u.Logs(ctx, filter, 1, 1)
+	if err != nil || len(split) != 1 || split[0].BlockHash == anchor.Hash {
+		t.Fatalf("split Logs = %+v, anchor %+v, %v", split, anchor, err)
+	}
+	u.SplitReads(nil)
+	own, anchor, err := u.Logs(ctx, filter, 1, 1)
+	if err != nil || len(own) != 2 || own[0].BlockHash != anchor.Hash {
+		t.Fatalf("Logs after the split ended = %+v, anchor %+v, %v", own, anchor, err)
+	}
+}
+
 func TestUpstreamSplitReadsCombinesForks(t *testing.T) {
 	chain := NewChain(t, 66)
 	address := sampleAddress(1)
@@ -495,14 +544,11 @@ func TestUpstreamScriptingRejectsBadArguments(t *testing.T) {
 	u.Fail(MethodLogs, nil, 1)
 	u.Fail(MethodLogs, errors.New("unused"), 0)
 	u.Fail(Method("Unknown"), errors.New("unused"), 1)
-	u.MaxRange(0)
-	u.MaxResults(0)
+	u.MaxResults(-1)
 	u.DisableTag(core.BlockTag("unknown"))
-	u.SplitReads(nil)
-	u.OnCall(nil)
 	testErrors, _, _ := recorder.counts()
-	if testErrors != 9 {
-		t.Fatalf("bad scripts reported %d test errors, want 9", testErrors)
+	if testErrors != 6 {
+		t.Fatalf("bad scripts reported %d test errors, want 6", testErrors)
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()

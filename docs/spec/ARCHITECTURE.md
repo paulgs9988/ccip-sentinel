@@ -751,11 +751,11 @@ func (u *Upstream) Freeze()                                  // keep serving the
 func (u *Upstream) Thaw()
 func (u *Upstream) Lag(blocks uint64)                        // a node that many blocks behind: head, safe and finalized
 func (u *Upstream) Fail(method Method, err error, times int) // the next calls of a method fail
-func (u *Upstream) MaxRange(blocks uint64)                   // larger spans fail with KindRangeTooLarge
-func (u *Upstream) MaxResults(logs int)                      // larger results fail with KindResponseTooLarge
+func (u *Upstream) MaxRange(blocks uint64)                   // larger spans fail with KindRangeTooLarge; 0: no limit
+func (u *Upstream) MaxResults(logs int)                      // larger results fail with KindResponseTooLarge; 0: no limit
 func (u *Upstream) DisableTag(tag core.BlockTag)             // KindUnsupported
-func (u *Upstream) SplitReads(logsFrom *Upstream)            // Logs returns logs from another view and the anchor from this one
-func (u *Upstream) OnCall(fn func(Call))                     // runs before each call is answered: change the chain mid-sequence
+func (u *Upstream) SplitReads(logsFrom *Upstream)            // Logs: logs from another view, anchor from this one; nil ends it
+func (u *Upstream) OnCall(fn func(Call))                     // runs before each call is answered; nil removes it
 func (u *Upstream) Calls() []Call
 
 // Pinner over several upstreams, with the choice under test control. Implements core.Pinner and core.ChainClient.
@@ -794,7 +794,10 @@ What the kit guarantees, because tests in every package lean on it:
   the finalized height, so the block at that height changes.
 - **Upstream.** Every answer of one call comes from one view of the chain. A call that arrives with a context that has
   already ended fails with that context's error and consumes nothing that was scripted. Returned values are copies.
-  Reading a chain costs time in proportion to what is returned, not to the length of the chain.
+  Reading a chain costs time in proportion to what is returned, not to the length of the chain. A script that cannot
+  mean anything (an unknown method or tag, a failure count that is not positive, a negative limit) fails the test and
+  changes nothing. The errors an upstream returns name the `core.ChainClient` method in `Op`, where the production
+  client names the JSON-RPC method.
 
 `internal/testkit/rpcserver` serves a `*testkit.Upstream`, one node's view of a scripted chain, as JSON-RPC over HTTP
 on `127.0.0.1:0`, including batches, EIP-1898 block parameters and `eth_call`. It can be told to answer with HTTP

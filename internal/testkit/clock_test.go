@@ -414,3 +414,24 @@ func runNamedSleepLoop(ctx context.Context, clock *Clock, period time.Duration, 
 func fmtDurationEvent(name string, elapsed time.Duration) string {
 	return name + "@" + elapsed.String()
 }
+
+func TestDueTimerDeliversCurrentTime(t *testing.T) {
+	start := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	clock := NewClock(start)
+	expect := func(name string, timer core.Timer) {
+		t.Helper()
+		select {
+		case got := <-timer.C():
+			if !got.Equal(start) {
+				t.Fatalf("%s delivered %s, want the current time %s", name, got, start)
+			}
+		default:
+			t.Fatalf("%s did not fire at once", name)
+		}
+	}
+	expect("a timer created with no duration", clock.NewTimer(0))
+	expect("a timer created with a negative duration", clock.NewTimer(-time.Hour))
+	timer := clock.NewTimer(time.Minute)
+	timer.Reset(-time.Minute)
+	expect("a timer reset to a negative duration", timer)
+}
