@@ -1,0 +1,97 @@
+package core
+
+import (
+	"context"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// Provenance says how the service knows a fact. It is attached to every
+// lifecycle state, timeline entry and incident, and it is never upgraded:
+// a fact derived by a rule stays "inferred" however confident the rule is.
+type Provenance string
+
+const (
+	// Observed facts are backed by on-chain evidence that the service read
+	// itself (a log, a block header, the result of a contract call).
+	Observed Provenance = "observed"
+	// Inferred facts are derived from observed facts by a documented rule.
+	Inferred Provenance = "inferred"
+)
+
+// DataSource says where chain data came from. The API and the dashboard label
+// every chain-derived fact with it.
+type DataSource string
+
+const (
+	// DataLive is a public blockchain network.
+	DataLive DataSource = "live"
+	// DataSimulated is a local development chain or synthetic data.
+	DataSimulated DataSource = "simulated"
+)
+
+// Severity ranks incidents.
+type Severity string
+
+const (
+	SeverityInfo     Severity = "info"
+	SeverityWarning  Severity = "warning"
+	SeverityCritical Severity = "critical"
+)
+
+// IncidentKind names a class of operational problem. The values are part of
+// the API contract.
+type IncidentKind string
+
+const (
+	IncidentProviderOutage         IncidentKind = "provider_outage"
+	IncidentAllProvidersDown       IncidentKind = "all_providers_down"
+	IncidentChainHalted            IncidentKind = "chain_halted"
+	IncidentIngestLag              IncidentKind = "ingest_lag"
+	IncidentDeepReorg              IncidentKind = "deep_reorg"
+	IncidentReorgBeyondFinality    IncidentKind = "reorg_beyond_finality"
+	IncidentReconciliationMismatch IncidentKind = "reconciliation_mismatch"
+	IncidentLaneStalled            IncidentKind = "lane_stalled"
+	IncidentMessageStalled         IncidentKind = "message_stalled"
+	IncidentMessageFailed          IncidentKind = "message_failed"
+	IncidentMessageDelayed         IncidentKind = "message_delayed"
+)
+
+// Evidence is one labelled fact supporting an incident or an inference.
+type Evidence struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+	Href  string `json:"href,omitempty"`
+}
+
+// Incident describes a problem to open or refresh.
+type Incident struct {
+	Kind IncidentKind
+	// Key distinguishes incidents of the same kind, for example the chain id
+	// or the message id. At most one incident is open per (Kind, Key).
+	Key        string
+	Severity   Severity
+	Title      string
+	Summary    string
+	Provenance Provenance
+	DataSource DataSource
+	ChainID    ChainID // zero when not chain-specific
+	LaneID     string  // empty when not lane-specific
+	MessageID  *Hash   // nil when not message-specific
+	Evidence   []Evidence
+	At         time.Time
+}
+
+// IncidentStore opens and resolves incidents. Both methods run inside the
+// caller's transaction, so an incident opens if and only if the change that
+// caused it commits, and both enqueue an outbox message on a state change so
+// that alert delivery follows from the same transaction.
+type IncidentStore interface {
+	// Open opens an incident, or refreshes the incident already open for the
+	// same (Kind, Key). It reports whether a new incident was opened.
+	Open(ctx context.Context, tx pgx.Tx, incident Incident) (id int64, opened bool, err error)
+	// Resolve closes the open incident for (kind, key), if there is one, and
+	// reports whether it did.
+	Resolve(ctx context.Context, tx pgx.Tx, kind IncidentKind, key string, at time.Time) (bool, error)
+}
