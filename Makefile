@@ -2,6 +2,7 @@ unexport GOROOT
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 GO ?= go
+NPM ?= npm
 .DEFAULT_GOAL := help
 
 GOFMT := $(shell $(GO) env GOROOT)/bin/gofmt
@@ -30,7 +31,7 @@ SENTINEL_TEST_DATABASE_URL ?= postgres://sentinel:sentinel@127.0.0.1:55432/senti
 export SENTINEL_TEST_DATABASE_URL
 export SENTINEL_TEST_REQUIRE_DB := 1
 
-.PHONY: help build fmt fmt-check vet lint test verify security migrate test-db-up test-db-down docker-build up down clean
+.PHONY: help build fmt fmt-check vet lint test verify web-install web-verify verify-all security migrate test-db-up test-db-down docker-build up down clean
 
 help: ## List available targets.
 	@awk 'BEGIN {FS = ":.*## "; printf "Usage: make <target>\n\nTargets:\n"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -54,7 +55,15 @@ lint: $(GOLANGCI_LINT) ## Run the pinned golangci-lint v2 suite.
 test: ## Run all tests once with race detection and shuffled order.
 	$(GO) test -race -count=1 -shuffle=on ./...
 
-verify: fmt-check vet lint build test ## Run every local and CI acceptance gate.
+verify: fmt-check vet lint build test ## Run the Go acceptance gate.
+
+web-install: ## Install the dashboard's locked dependencies.
+	cd web && $(NPM) ci --no-audit --no-fund
+
+web-verify: web-install ## Run the dashboard gate: generated API types, lint, types, tests, build, bundle URLs.
+	cd web && $(NPM) run verify
+
+verify-all: verify web-verify ## Run both gates.
 
 security: $(GOVULNCHECK) $(GITLEAKS) ## Check Go vulnerabilities and secrets in the tree and history.
 	$(GOVULNCHECK) ./...
