@@ -10,10 +10,16 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/paulgs9988/ccip-sentinel/internal/testkit"
 )
+
+type dialResult struct {
+	connection net.Conn
+	err        error
+}
 
 func TestForwards(t *testing.T) {
 	backend := newTCPBackend(t)
@@ -55,10 +61,7 @@ func TestCutAllBreaksEstablishedConnection(t *testing.T) {
 	if err := proxy.AwaitActive(context.Background(), 0); err != nil {
 		t.Fatal(err)
 	}
-	one := []byte{0}
-	if _, err := client.Read(one); err == nil {
-		t.Fatal("cut connection remained readable")
-	}
+	assertEOF(t, client)
 	client2 := dial(t, proxy.Addr())
 	_ = backend.Next(t)
 	if err := proxy.AwaitActive(context.Background(), 1); err != nil {
@@ -76,18 +79,14 @@ func TestCutAllCanReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	proxy.CutAll(ResetConnections())
-	buffer := []byte{0}
-	if _, err := client.Read(buffer); err == nil {
-		t.Fatal("reset cut remained readable")
-	}
+	assertReset(t, client)
 }
 
 func TestRefuseNew(t *testing.T) {
 	backend := newTCPBackend(t)
 	proxy := New(t, backend.Addr())
 	proxy.RefuseNew()
-	client := dial(t, proxy.Addr())
-	assertReset(t, client)
+	assertRefused(t, proxy.Addr())
 	if proxy.Active() != 0 {
 		t.Fatalf("active = %d", proxy.Active())
 	}
@@ -104,7 +103,7 @@ func TestHoldStallsWithoutClosing(t *testing.T) {
 	proxy.Hold()
 	write(t, client, []byte("abc"))
 	write(t, server, []byte("xyz"))
-	if err := proxy.AwaitParked(context.Background(), 6); err != nil {
+	if err := awaitParkedBounded(proxy, 6); err != nil {
 		t.Fatal(err)
 	}
 	parked := proxy.Parked()
@@ -132,11 +131,15 @@ func TestDirectionalHolds(t *testing.T) {
 			}
 			test.hold(proxy)
 			if test.toBackend {
+				write(t, server, []byte("pass"))
+				assertReadBounded(t, client, "pass")
 				write(t, client, []byte("abc"))
 			} else {
+				write(t, client, []byte("pass"))
+				assertReadBounded(t, server, "pass")
 				write(t, server, []byte("abc"))
 			}
-			if err := proxy.AwaitParked(context.Background(), 3); err != nil {
+			if err := awaitParkedBounded(proxy, 3); err != nil {
 				t.Fatal(err)
 			}
 			parked := proxy.Parked()
@@ -148,9 +151,9 @@ func TestDirectionalHolds(t *testing.T) {
 			}
 			proxy.Restore()
 			if test.toBackend {
-				assertRead(t, server, "abc")
+				assertReadBounded(t, server, "abc")
 			} else {
-				assertRead(t, client, "abc")
+				assertReadBounded(t, client, "abc")
 			}
 		})
 	}
@@ -169,11 +172,11 @@ func TestBytesParkedDuringHoldArriveAtRestoreAfterHalfClose(t *testing.T) {
 	if err := client.CloseWrite(); err != nil {
 		t.Fatal(err)
 	}
-	if err := proxy.AwaitParked(context.Background(), 6); err != nil {
+	if err := awaitParkedBounded(proxy, 6); err != nil {
 		t.Fatal(err)
 	}
 	proxy.Restore()
-	assertRead(t, server, "commit")
+	assertReadBounded(t, server, "commit")
 	buffer := make([]byte, 1)
 	if _, err := server.Read(buffer); !errors.Is(err, io.EOF) {
 		t.Fatalf("half-close error = %v", err)
@@ -232,10 +235,7 @@ func TestDownAndUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = client.Close()
-	refused := dial(t, proxy.Addr())
-	if _, err := refused.Read(make([]byte, 1)); err == nil {
-		t.Fatal("Down accepted a usable connection")
-	}
+	assertRefused(t, proxy.Addr())
 	proxy.Up()
 	restored := dial(t, proxy.Addr())
 	_ = backend.Next(t)
@@ -248,48 +248,63 @@ func TestDownAndUp(t *testing.T) {
 func TestRefuseAndCutCatchesConnectionsBeingSetUp(t *testing.T) {
 	backend := newTCPBackend(t)
 	proxy := New(t, backend.Addr())
-	type dialResult struct {
-		connection net.Conn
-		err        error
-	}
-	const attempts = 32
-	results := make(chan dialResult, attempts)
-	for range attempts {
-		go func() {
-			connection, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", proxy.Addr())
-			results <- dialResult{connection: connection, err: err}
-		}()
-	}
+	pause := &registerPause{entered: make(chan struct{}), release: make(chan struct{})}
+	proxy.mu.Lock()
+	proxy.beforeRegister = pause
+	proxy.mu.Unlock()
+	results := make(chan dialResult, 1)
+	go func() {
+		connection, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", proxy.Addr())
+		results <- dialResult{connection: connection, err: err}
+	}()
+	awaitChannel(t, pause.entered, "connection setup pause")
 	proxy.RefuseNew()
 	proxy.CutAll()
-	for range attempts {
-		result := <-results
-		if result.err != nil {
-			continue
-		}
+	close(pause.release)
+	result := awaitDialResult(t, results)
+	if result.err == nil {
 		_, _ = result.connection.Write([]byte("probe"))
-		if _, err := result.connection.Read(make([]byte, 1)); err == nil {
+		if err := readFailsBounded(result.connection); err == nil {
 			t.Fatal("connection survived RefuseNew followed by CutAll")
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("connection survived RefuseNew followed by CutAll and remained open")
 		}
 		_ = result.connection.Close()
+	} else if !errors.Is(result.err, syscall.ECONNRESET) {
+		t.Fatalf("connect error = %v; want reset", result.err)
 	}
 	if err := proxy.AwaitActive(context.Background(), 0); err != nil {
 		t.Fatal(err)
 	}
 }
 
+func awaitChannel(t testing.TB, signal <-chan struct{}, name string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	select {
+	case <-signal:
+	case <-ctx.Done():
+		t.Fatalf("%s did not arrive: %v", name, ctx.Err())
+	}
+}
+
+func awaitDialResult(t testing.TB, result <-chan dialResult) dialResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	select {
+	case value := <-result:
+		return value
+	case <-ctx.Done():
+		t.Fatalf("dial did not finish: %v", ctx.Err())
+		return dialResult{err: ctx.Err()}
+	}
+}
+
 func TestBackendDialFailureResetsAndCounts(t *testing.T) {
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	proxy := New(t, address)
-	client := dial(t, proxy.Addr())
-	assertReset(t, client)
+	proxy := New(t, "127.0.0.1:0")
+	assertRefused(t, proxy.Addr())
 	if proxy.BackendDialFailures() != 1 {
 		t.Fatalf("failures = %d", proxy.BackendDialFailures())
 	}
@@ -432,10 +447,77 @@ func assertRead(t testing.TB, connection net.Conn, want string) {
 
 func assertReset(t testing.TB, connection net.Conn) {
 	t.Helper()
-	_, writeErr := connection.Write([]byte("probe"))
 	_, readErr := connection.Read(make([]byte, 1))
-	if !errors.Is(writeErr, syscall.ECONNRESET) && !errors.Is(readErr, syscall.ECONNRESET) {
-		t.Fatalf("connection errors = write %v, read %v; want connection reset", writeErr, readErr)
+	if !errors.Is(readErr, syscall.ECONNRESET) {
+		t.Fatalf("connection read error = %v; want connection reset", readErr)
+	}
+}
+
+func assertEOF(t testing.TB, connection net.Conn) {
+	t.Helper()
+	if _, err := connection.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("connection read error = %v; want EOF", err)
+	}
+}
+
+func assertRefused(t testing.TB, address string) {
+	t.Helper()
+	connection, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", address)
+	if err != nil {
+		if !errors.Is(err, syscall.ECONNRESET) {
+			t.Fatalf("connect error = %v; want connection reset", err)
+		}
+		return
+	}
+	t.Cleanup(func() { _ = connection.Close() })
+	assertReset(t, connection)
+}
+
+func awaitParkedBounded(proxy *Proxy, n int) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return proxy.AwaitParked(ctx, n)
+}
+
+func assertReadBounded(t testing.TB, connection net.Conn, want string) {
+	t.Helper()
+	type result struct {
+		value []byte
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		value := make([]byte, len(want))
+		_, err := io.ReadFull(connection, value)
+		done <- result{value: value, err: err}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("read: %v", got.err)
+		}
+		if string(got.value) != want {
+			t.Fatalf("read = %q, want %q", got.value, want)
+		}
+	case <-ctx.Done():
+		_ = connection.Close()
+		t.Fatalf("read %q did not complete: %v", want, ctx.Err())
+	}
+}
+
+func readFailsBounded(connection net.Conn) error {
+	done := make(chan error, 1)
+	go func() { _, err := connection.Read(make([]byte, 1)); done <- err }()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		_ = connection.Close()
+		return ctx.Err()
 	}
 }
 

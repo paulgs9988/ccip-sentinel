@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
+	clientrpc "github.com/paulgs9988/ccip-sentinel/internal/rpc"
 	"github.com/paulgs9988/ccip-sentinel/internal/testkit"
 )
 
@@ -94,6 +95,17 @@ func TestScriptedLogsNotFoundIsError(t *testing.T) {
 	assertRPCError(t, got, -32000, "header not found")
 }
 
+func TestScriptedLogsNotFoundMentioningAnchorIsNotSwallowed(t *testing.T) {
+	chain := testkit.NewChain(t, 1)
+	chain.Mine(1)
+	upstream := chain.Client()
+	upstream.Fail(testkit.MethodLogs, core.E(core.KindNotFound, "script", errors.New("scripted anchor block failure")), 1)
+	got := rpc(t, newClient(t), New(t, upstream).URL(), request(1, "eth_getLogs", []any{map[string]any{
+		"fromBlock": "0x0", "toBlock": "0x1", "address": testAddress(1).Hex(),
+	}}))
+	assertRPCError(t, got, -32000, "header not found")
+}
+
 func TestCallNotFoundWireForms(t *testing.T) {
 	chain := testkit.NewChain(t, 1)
 	address := testAddress(1)
@@ -161,7 +173,11 @@ func TestRangeLimitsStateLimit(t *testing.T) {
 				upstream.MaxRange(2)
 			}
 			got := rpc(t, newClient(t), New(t, upstream).URL(), request(1, "eth_getLogs", []any{map[string]any{"fromBlock": "0x1", "toBlock": "0x4", "address": address.Hex()}}))
-			if got.Error == nil || got.Error.Code != -32602 || !bytes.Contains([]byte(got.Error.Message), []byte("limited to a ")) {
+			wantLimit := "2"
+			if scripted {
+				wantLimit = "4"
+			}
+			if got.Error == nil || got.Error.Code != -32602 || !bytes.Contains([]byte(got.Error.Message), []byte("limited to a "+wantLimit+" range")) {
 				t.Fatalf("error = %+v", got.Error)
 			}
 		})
@@ -171,15 +187,15 @@ func TestRangeLimitsStateLimit(t *testing.T) {
 func TestUpstreamErrorsHaveWireForms(t *testing.T) {
 	t.Run("transient", func(t *testing.T) {
 		upstream := chainWithHeaderFailure(t, core.E(core.KindTransient, "script", errors.New("down")))
-		raw, _ := rawRPC(context.Background(), newClient(t), New(t, upstream).URL(), request(1, "eth_getBlockByNumber", []any{"0x1", false}))
+		raw, _ := mustRaw(context.Background(), t, newClient(t), New(t, upstream).URL(), request(1, "eth_getBlockByNumber", []any{"0x1", false}))
 		if raw.statusCode != 503 {
 			t.Fatalf("status = %d", raw.statusCode)
 		}
 	})
 	t.Run("rate", func(t *testing.T) {
-		err := &core.Error{Kind: core.KindRateLimited, RetryAfter: 2 * time.Second, Err: errors.New("slow")}
-		raw, _ := rawRPC(context.Background(), newClient(t), New(t, chainWithHeaderFailure(t, err)).URL(), request(1, "eth_getBlockByNumber", []any{"0x1", false}))
-		if raw.statusCode != 429 || raw.header.Get("Retry-After") != "2" {
+		err := &core.Error{Kind: core.KindRateLimited, RetryAfter: 500 * time.Millisecond, Err: errors.New("slow")}
+		raw, _ := mustRaw(context.Background(), t, newClient(t), New(t, chainWithHeaderFailure(t, err)).URL(), request(1, "eth_getBlockByNumber", []any{"0x1", false}))
+		if raw.statusCode != 429 || raw.header.Get("Retry-After") != "1" {
 			t.Fatalf("response = %d, %q", raw.statusCode, raw.header.Get("Retry-After"))
 		}
 	})
@@ -213,7 +229,7 @@ func TestInternalLookupsDoNotConsumeScriptsOrHooks(t *testing.T) {
 	if len(calls) != 2 || calls[0].Method != testkit.MethodLogs || calls[1].Method != testkit.MethodCall {
 		t.Fatalf("calls = %+v", calls)
 	}
-	raw, _ := rawRPC(context.Background(), client, server.URL(), request(3, "eth_getBlockByNumber", []any{quantity(header.Number), false}))
+	raw, _ := mustRaw(context.Background(), t, client, server.URL(), request(3, "eth_getBlockByNumber", []any{quantity(header.Number), false}))
 	if raw.statusCode != 503 {
 		t.Fatalf("reserved failure status = %d", raw.statusCode)
 	}
@@ -231,7 +247,7 @@ func TestJSONRPCFaultPrecedesUpstream(t *testing.T) {
 	if len(upstream.Calls()) != 0 {
 		t.Fatalf("fault reached upstream: %+v", upstream.Calls())
 	}
-	raw, _ := rawRPC(context.Background(), client, server.URL(), request(2, "eth_getBlockByNumber", []any{"0x1", false}))
+	raw, _ := mustRaw(context.Background(), t, client, server.URL(), request(2, "eth_getBlockByNumber", []any{"0x1", false}))
 	if raw.statusCode != 503 {
 		t.Fatalf("queued upstream failure status = %d", raw.statusCode)
 	}
@@ -251,21 +267,21 @@ func TestWireFaults(t *testing.T) {
 	t.Run("http-body", func(t *testing.T) {
 		body := `{"jsonrpc":"2.0","id":1,"error":{"code":-32011,"message":"busy"}}`
 		server := New(t, testkit.NewChain(t, 1).Client(), WithFault("eth_chainId", HTTPStatus(429, "4", body), 1))
-		raw, gotBody := rawRPC(context.Background(), newClient(t), server.URL(), request(1, "eth_chainId", []any{}))
+		raw, gotBody := mustRaw(context.Background(), t, newClient(t), server.URL(), request(1, "eth_chainId", []any{}))
 		if raw.statusCode != 429 || raw.header.Get("Retry-After") != "4" || string(gotBody) != body {
 			t.Fatalf("response = %d %q %q", raw.statusCode, raw.header.Get("Retry-After"), gotBody)
 		}
 	})
 	t.Run("invalid", func(t *testing.T) {
 		server := New(t, testkit.NewChain(t, 1).Client(), WithFault("eth_chainId", InvalidJSON("not json"), 1))
-		_, body := rawRPC(context.Background(), newClient(t), server.URL(), request(1, "eth_chainId", []any{}))
+		_, body := mustRaw(context.Background(), t, newClient(t), server.URL(), request(1, "eth_chainId", []any{}))
 		if json.Valid(body) {
 			t.Fatalf("body = %q", body)
 		}
 	})
 	t.Run("oversized", func(t *testing.T) {
 		server := New(t, testkit.NewChain(t, 1).Client(), WithFault("eth_chainId", OversizedBody(65536), 1))
-		_, body := rawRPC(context.Background(), newClient(t), server.URL(), request(1, "eth_chainId", []any{}))
+		_, body := mustRaw(context.Background(), t, newClient(t), server.URL(), request(1, "eth_chainId", []any{}))
 		if len(body) < 65536 {
 			t.Fatalf("body length = %d", len(body))
 		}
@@ -287,6 +303,15 @@ func TestTruncatedBodyDeclaresFullAnswerAndAborts(t *testing.T) {
 	}
 }
 
+func TestTruncatedBodyRejectsLengthAtOrAboveAnswer(t *testing.T) {
+	recorder := &recordingTB{TB: t}
+	server := New(recorder, testkit.NewChain(t, 1).Client(), WithFault("eth_chainId", TruncatedBody(1_000_000), 1))
+	_, _, _ = rawRPC(context.Background(), newClient(t), server.URL(), request(1, "eth_chainId", []any{}))
+	if errors := recorder.Errors(); len(errors) != 1 || !bytes.Contains([]byte(errors[0]), []byte("must be shorter")) {
+		t.Fatalf("recorded errors = %q", errors)
+	}
+}
+
 func TestHeldResponseEndsWhenClientLeaves(t *testing.T) {
 	hold := NewHold()
 	server := New(t, testkit.NewChain(t, 1).Client(), WithFault("eth_chainId", HeldResponse(hold), 1))
@@ -298,7 +323,7 @@ func TestHeldResponseEndsWhenClientLeaves(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
+	if err := awaitError(t, done); !errors.Is(err, context.Canceled) {
 		t.Fatalf("request error = %v", err)
 	}
 	if len(testkitCalls(server.upstream)) != 0 {
@@ -353,7 +378,7 @@ func TestRuntimeFaultsAndClear(t *testing.T) {
 		t.Fatalf("after clear = %+v", got)
 	}
 	server.RefuseBatchesUntilCleared(BatchHTTP400)
-	raw, body := rawRPC(context.Background(), client, server.URL(), []any{request(1, "eth_chainId", []any{})})
+	raw, body := mustRaw(context.Background(), t, client, server.URL(), []any{request(1, "eth_chainId", []any{})})
 	if raw.statusCode != 400 || !json.Valid(body) {
 		t.Fatalf("batch refusal = %d %q", raw.statusCode, body)
 	}
@@ -389,9 +414,83 @@ func TestFaultValidationRejectsInvalidScripts(t *testing.T) {
 
 func TestProviderRejectsUnrepresentableKinds(t *testing.T) {
 	for _, kind := range []core.ErrorKind{core.KindInconsistent, core.KindFatal, core.KindCanceled} {
-		if providerCanRepresent(kind) {
-			t.Fatalf("kind %s was marked representable", kind)
+		t.Run(kind.String(), func(t *testing.T) {
+			recorder := &recordingTB{TB: t}
+			upstream := chainWithHeaderFailure(t, core.E(kind, "script", errors.New("scripted")))
+			server := New(recorder, upstream)
+			_, _, err := rawRPC(context.Background(), newClient(t), server.URL(), request(1, "eth_getBlockByNumber", []any{"0x1", false}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := recorder.Errors(); len(got) != 1 || !bytes.Contains([]byte(got[0]), []byte("cannot be represented")) {
+				t.Fatalf("recorded errors = %q", got)
+			}
+		})
+	}
+}
+
+func TestCallerCancellationDoesNotReportServerError(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("batch-%t", batch), func(t *testing.T) {
+			recorder := &recordingTB{TB: t}
+			chain := testkit.NewChain(t, 1)
+			address := testAddress(1)
+			header := chain.Mine(1)[0]
+			entered := make(chan struct{}, 1)
+			chain.HandleCall(address, func(ctx context.Context, _ []byte, _ core.BlockRef) ([]byte, error) {
+				entered <- struct{}{}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+			server := New(recorder, chain.Client())
+			value := any(request(1, "eth_call", callParams(address, map[string]any{"blockHash": header.Hash.Hex()})))
+			if batch {
+				value = []any{value}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			client := newClient(t)
+			go func() { _, _, err := rawRPC(ctx, client, server.URL(), value); done <- err }()
+			awaitSignal(t, entered, "call handler")
+			cancel()
+			if err := awaitError(t, done); !errors.Is(err, context.Canceled) {
+				t.Fatalf("request error = %v", err)
+			}
+			if got := recorder.Errors(); len(got) != 0 {
+				t.Fatalf("server errors = %q", got)
+			}
+		})
+	}
+}
+
+func TestStopUnderSingleAndBatchTrafficDoesNotReportCancellation(t *testing.T) {
+	recorder := &recordingTB{TB: t}
+	chain := testkit.NewChain(t, 1)
+	address := testAddress(1)
+	header := chain.Mine(1)[0]
+	entered := make(chan struct{}, 2)
+	chain.HandleCall(address, func(ctx context.Context, _ []byte, _ core.BlockRef) ([]byte, error) {
+		entered <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	server := New(recorder, chain.Client())
+	client := newClient(t)
+	call := request(1, "eth_call", callParams(address, map[string]any{"blockHash": header.Hash.Hex()}))
+	for range 25 {
+		done := make(chan error, 2)
+		for _, value := range []any{call, []any{call}} {
+			go func(value any) { _, _, err := rawRPC(context.Background(), client, server.URL(), value); done <- err }(value)
 		}
+		awaitSignal(t, entered, "single call handler")
+		awaitSignal(t, entered, "batch call handler")
+		server.Stop()
+		_ = awaitError(t, done)
+		_ = awaitError(t, done)
+		server.Start()
+	}
+	if got := recorder.Errors(); len(got) != 0 {
+		t.Fatalf("server errors = %q", got)
 	}
 }
 
@@ -413,30 +512,75 @@ func TestStopAndStartSameAddress(t *testing.T) {
 }
 
 func TestStopWaitsForHeldHandler(t *testing.T) {
-	hold := NewHold()
-	server := New(t, testkit.NewChain(t, 1).Client(), WithFault("eth_chainId", HeldResponse(hold), 1))
+	chain := testkit.NewChain(t, 1)
+	address := testAddress(1)
+	header := chain.Mine(1)[0]
+	entered := make(chan struct{})
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	chain.HandleCall(address, func(ctx context.Context, _ []byte, _ core.BlockRef) ([]byte, error) {
+		close(entered)
+		<-ctx.Done()
+		close(canceled)
+		<-release
+		return nil, ctx.Err()
+	})
+	server := New(t, chain.Client())
 	client := newClient(t)
 	requestDone := make(chan error, 1)
 	go func() {
-		_, _, err := doRaw(context.Background(), client, server.URL(), request(1, "eth_chainId", []any{}))
+		_, _, err := doRaw(context.Background(), client, server.URL(), request(1, "eth_call", callParams(address, map[string]any{"blockHash": header.Hash.Hex()})))
 		requestDone <- err
 	}()
-	if err := hold.Await(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	awaitSignal(t, entered, "handler entry")
 	stopDone := make(chan struct{})
 	go func() { server.Stop(); close(stopDone) }()
-	if err := <-requestDone; err == nil {
-		t.Fatal("stopped held request returned no transport error")
+	awaitSignal(t, canceled, "handler cancellation")
+	select {
+	case <-stopDone:
+		t.Fatal("Stop returned while a handler was still running")
+	default:
 	}
-	<-stopDone
+	close(release)
+	awaitSignal(t, stopDone, "Stop completion")
+	if err := awaitError(t, requestDone); err == nil {
+		t.Fatal("stopped request returned no transport error")
+	}
+}
+
+func TestSplitReadsAreInconsistentThroughProductionClient(t *testing.T) {
+	for _, timestamps := range []bool{false, true} {
+		t.Run(fmt.Sprintf("timestamps-%t", timestamps), func(t *testing.T) {
+			chain := testkit.NewChain(t, 1)
+			address := testAddress(1)
+			chain.MineBlock(testkit.LogSpec{Address: address})
+			old := chain.Client()
+			old.Freeze()
+			chain.Reorg(1, []testkit.LogSpec{{Address: address}})
+			upstream := chain.Client()
+			upstream.SplitReads(old)
+			options := []Option{}
+			if timestamps {
+				options = append(options, WithBlockTimestamps())
+			}
+			server := New(t, upstream, options...)
+			endpoint, err := clientrpc.NewEndpoint(1, clientrpc.ProviderConfig{Name: "test", URL: server.URL()}, newClient(t), testkit.NewClock(time.Time{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = endpoint.Logs(context.Background(), core.LogFilter{Addresses: []core.Address{address}}, 1, 1)
+			if core.KindOf(err) != core.KindInconsistent {
+				t.Fatalf("Logs error = %v, kind %s", err, core.KindOf(err))
+			}
+		})
+	}
 }
 
 func TestRefusesBatches(t *testing.T) {
 	for _, style := range []BatchRefusal{BatchErrorObject, BatchHTTP400, BatchInvalidRequest} {
 		t.Run(fmt.Sprint(style), func(t *testing.T) {
 			server := New(t, testkit.NewChain(t, 1).Client(), WithBatchRefusal(style, 1))
-			raw, body := rawRPC(context.Background(), newClient(t), server.URL(), []any{request(1, "eth_chainId", []any{})})
+			raw, body := mustRaw(context.Background(), t, newClient(t), server.URL(), []any{request(1, "eth_chainId", []any{})})
 			if !json.Valid(body) {
 				t.Fatalf("body = %q", body)
 			}
@@ -458,7 +602,7 @@ func TestRejectsUnsupportedRequestShapes(t *testing.T) {
 	assertRPCError(t, missingAddress, -32602, "address")
 	leadingZero := rpc(t, client, server.URL(), request(2, "eth_getBlockByNumber", []any{"0x01", false}))
 	assertRPCError(t, leadingZero, -32602, "invalid")
-	_, body := rawRPC(context.Background(), client, server.URL(), []byte("not-json"))
+	_, body := mustRaw(context.Background(), t, client, server.URL(), []byte("not-json"))
 	var got response
 	if err := json.Unmarshal(body, &got); err != nil || string(got.ID) != "null" {
 		t.Fatalf("whole-request error = %q", body)
@@ -589,7 +733,7 @@ func newClient(t testing.TB) *http.Client {
 
 func rpc(t testing.TB, client *http.Client, endpoint string, value any) response {
 	t.Helper()
-	_, body := rawRPC(context.Background(), client, endpoint, value)
+	_, body := mustRaw(context.Background(), t, client, endpoint, value)
 	var got response
 	if err := json.Unmarshal(body, &got); err != nil {
 		t.Fatalf("decode response %q: %v", body, err)
@@ -598,7 +742,7 @@ func rpc(t testing.TB, client *http.Client, endpoint string, value any) response
 }
 func rpcBatch(t testing.TB, client *http.Client, endpoint string, value any) []response {
 	t.Helper()
-	_, body := rawRPC(context.Background(), client, endpoint, value)
+	_, body := mustRaw(context.Background(), t, client, endpoint, value)
 	var got []response
 	if err := json.Unmarshal(body, &got); err != nil {
 		t.Fatalf("decode batch %q: %v", body, err)
@@ -606,12 +750,17 @@ func rpcBatch(t testing.TB, client *http.Client, endpoint string, value any) []r
 	return got
 }
 
-func rawRPC(ctx context.Context, client *http.Client, endpoint string, value any) (rawResponse, []byte) {
-	raw, body, err := doRaw(ctx, client, endpoint, value)
+func mustRaw(ctx context.Context, t testing.TB, client *http.Client, endpoint string, value any) (rawResponse, []byte) {
+	t.Helper()
+	raw, body, err := rawRPC(ctx, client, endpoint, value)
 	if err != nil {
-		panic(fmt.Sprintf("rawRPC: %v", err))
+		t.Fatalf("rawRPC: %v", err)
 	}
 	return raw, body
+}
+
+func rawRPC(ctx context.Context, client *http.Client, endpoint string, value any) (rawResponse, []byte, error) {
+	return doRaw(ctx, client, endpoint, value)
 }
 
 func doRaw(ctx context.Context, client *http.Client, endpoint string, value any) (rawResponse, []byte, error) {
@@ -670,4 +819,52 @@ func testAddress(last byte) core.Address {
 	var value core.Address
 	value[len(value)-1] = last
 	return value
+}
+
+type recordingTB struct {
+	testing.TB
+	mu     sync.Mutex
+	errors []string
+}
+
+func (t *recordingTB) Error(args ...any) {
+	t.mu.Lock()
+	t.errors = append(t.errors, fmt.Sprint(args...))
+	t.mu.Unlock()
+}
+
+func (t *recordingTB) Errorf(format string, args ...any) {
+	t.mu.Lock()
+	t.errors = append(t.errors, fmt.Sprintf(format, args...))
+	t.mu.Unlock()
+}
+
+func (t *recordingTB) Errors() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]string(nil), t.errors...)
+}
+
+func awaitSignal(t testing.TB, signal <-chan struct{}, name string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	select {
+	case <-signal:
+	case <-ctx.Done():
+		t.Fatalf("%s did not arrive: %v", name, ctx.Err())
+	}
+}
+
+func awaitError(t testing.TB, result <-chan error) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		t.Fatalf("request did not finish: %v", ctx.Err())
+		return ctx.Err()
+	}
 }

@@ -1,12 +1,17 @@
 // Package faultproxy provides a controllable TCP proxy for integration tests.
 //
 // RefuseNew accepts and resets connections instead of closing the listener, so
-// Up can restore the same address. Backend dial failures also reset the client
-// and are counted. Held bytes are buffered by the proxy: Restore delivers them
-// even when the sender has half-closed, unless CutAll discarded the connection.
+// Up can restore the same address. Depending on the TCP handshake race, a
+// refused client sees that reset from connect or from its first read. Backend
+// dial failures also reset the client and are counted. Held bytes are buffered
+// by the proxy: Restore delivers them even when the sender has half-closed,
+// unless CutAll discarded the connection.
 // EOF is propagated with TCP half-close after any buffered bytes are delivered;
 // the opposite direction remains usable until it also ends or the connection
-// is cut.
+// is cut. AwaitParked can observe at most one 32 KiB read in each direction per
+// connection. CutAll alone can miss a connection still being established, as
+// can Down followed immediately by Up; RefuseNew plus CutAll, or Down kept in
+// effect until setup has finished, cannot.
 package faultproxy
 
 import (
@@ -53,6 +58,7 @@ type Proxy struct {
 	backendFailure int
 	conns          map[*connection]struct{}
 	changed        chan struct{}
+	beforeRegister *registerPause
 	wg             sync.WaitGroup
 	once           sync.Once
 }
@@ -61,6 +67,12 @@ type connection struct {
 	client  net.Conn
 	backend net.Conn
 	done    chan struct{}
+	once    sync.Once
+}
+
+type registerPause struct {
+	entered chan struct{}
+	release chan struct{}
 	once    sync.Once
 }
 
@@ -111,6 +123,8 @@ func (p *Proxy) AwaitActive(ctx context.Context, n int) error {
 
 func (p *Proxy) Parked() ParkedBytes { p.mu.Lock(); defer p.mu.Unlock(); return p.parked }
 
+// AwaitParked waits until at least n bytes are held. Each connection can park
+// at most one 32 KiB read per direction at a time.
 func (p *Proxy) AwaitParked(ctx context.Context, n int) error {
 	for {
 		p.mu.Lock()
@@ -130,6 +144,9 @@ func (p *Proxy) AwaitParked(ctx context.Context, n int) error {
 
 func (p *Proxy) BackendDialFailures() int { p.mu.Lock(); defer p.mu.Unlock(); return p.backendFailure }
 
+// CutAll closes connections already registered with the proxy. A connection
+// still being set up can escape; use RefuseNew before CutAll, or keep Down in
+// effect, when setup races must also be covered.
 func (p *Proxy) CutAll(opts ...CutOption) {
 	config := cutConfig{}
 	for _, opt := range opts {
@@ -145,7 +162,8 @@ func (p *Proxy) CutAll(opts ...CutOption) {
 
 func (p *Proxy) RefuseNew() { p.mu.Lock(); p.refuse = true; p.notifyLocked(); p.mu.Unlock() }
 
-// Down atomically refuses new connections and cuts all established ones.
+// Down atomically refuses new connections and cuts all established ones. Up
+// must not immediately follow it when in-progress setup must also be excluded.
 func (p *Proxy) Down(opts ...CutOption) {
 	config := cutConfig{}
 	for _, opt := range opts {
@@ -232,6 +250,19 @@ func (p *Proxy) accept(ctx context.Context) {
 			continue
 		}
 		connection := &connection{client: client, backend: backend, done: make(chan struct{})}
+		p.mu.Lock()
+		pause := p.beforeRegister
+		p.mu.Unlock()
+		if pause != nil {
+			pause.once.Do(func() { close(pause.entered) })
+			select {
+			case <-pause.release:
+			case <-ctx.Done():
+				_ = backend.Close()
+				reset(client)
+				return
+			}
+		}
 		p.mu.Lock()
 		if p.closed || p.refuse {
 			p.mu.Unlock()

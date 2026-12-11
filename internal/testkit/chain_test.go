@@ -153,6 +153,44 @@ func TestUpstreamViewsAndTags(t *testing.T) {
 	assertCoreError(t, err, core.KindUnsupported, MethodHeaderByTag, 44)
 }
 
+func TestLogsAvailableUsesSplitViewAndMaxResults(t *testing.T) {
+	chain := NewChain(t, 1)
+	address := sampleAddress(1)
+	chain.MineBlock(LogSpec{Address: address, Data: []byte("old")}, LogSpec{Address: address, Data: []byte("old-extra")})
+	old := chain.Client()
+	old.Freeze()
+	chain.Reorg(1, []LogSpec{{Address: address, Data: []byte("new")}})
+	live := chain.Client()
+	live.SplitReads(old)
+	filter := core.LogFilter{Addresses: []core.Address{address}}
+	logs, err := live.LogsAvailable(filter, 1, 9)
+	if err != nil || len(logs) != 2 || string(logs[0].Data) != "old" {
+		t.Fatalf("LogsAvailable split result = %+v, %v", logs, err)
+	}
+	live.MaxResults(1)
+	if _, err := live.LogsAvailable(filter, 1, 9); core.KindOf(err) != core.KindResponseTooLarge {
+		t.Fatalf("split LogsAvailable MaxResults error = %v", err)
+	}
+	live.SplitReads(nil)
+	if logs, err := live.LogsAvailable(filter, 1, 9); err != nil || len(logs) != 1 || string(logs[0].Data) != "new" {
+		t.Fatalf("live LogsAvailable result = %+v, %v", logs, err)
+	}
+}
+
+func BenchmarkUpstreamHeaderByHash100K(b *testing.B) {
+	chain := NewChain(b, 1)
+	chain.Mine(100_000)
+	upstream := chain.Client()
+	hash := chain.Head().Hash
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, ok := upstream.HeaderByHash(hash); !ok {
+			b.Fatal("head not found")
+		}
+	}
+}
+
 func TestUpstreamHeaderByHashUsesCurrentView(t *testing.T) {
 	chain := NewChain(t, 1)
 	header := chain.Mine(2)[1]
@@ -173,6 +211,11 @@ func TestUpstreamHeaderByHashUsesCurrentView(t *testing.T) {
 	upstream.Lag(1)
 	if _, ok := upstream.HeaderByHash(header.Hash); ok {
 		t.Fatal("lagged HeaderByHash() found a hidden header")
+	}
+	upstream.Lag(0)
+	upstream.Thaw()
+	if _, ok := upstream.HeaderByHash(header.Hash); ok {
+		t.Fatal("thawed HeaderByHash found a reorganised-away header")
 	}
 	if calls := upstream.Calls(); len(calls) != 0 {
 		t.Fatalf("HeaderByHash recorded %d calls, want none", len(calls))

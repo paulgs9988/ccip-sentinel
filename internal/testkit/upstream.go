@@ -44,37 +44,39 @@ type failure struct {
 }
 
 type chainSnapshot struct {
-	id           core.ChainID
-	blocks       []chainBlock
-	transactions *transactionIndex
-	finalized    uint64
-	safe         uint64
+	id            core.ChainID
+	blocks        []chainBlock
+	transactions  *transactionIndex
+	finalized     uint64
+	safe          uint64
+	headerNumbers map[core.Hash]uint64
 }
 
 // Upstream is an independently controlled view of a Chain.
 type Upstream struct {
 	chain *Chain
 
-	mu          sync.Mutex
-	frozen      *chainSnapshot
-	lag         uint64
-	maxRange    uint64
-	maxResults  int
-	disabled    map[core.BlockTag]bool
-	split       *Upstream
-	hook        func(Call)
-	calls       []Call
-	failures    map[Method][]failure
-	headerIndex map[core.Hash]core.Header
-	indexedHead core.Hash
-	indexedLen  int
+	mu         sync.Mutex
+	frozen     *chainSnapshot
+	lag        uint64
+	maxRange   uint64
+	maxResults int
+	disabled   map[core.BlockTag]bool
+	split      *Upstream
+	hook       func(Call)
+	calls      []Call
+	failures   map[Method][]failure
 }
+
+// ErrLogAnchorUnavailable identifies the natural case where a requested log
+// anchor is beyond an upstream's visible head.
+var ErrLogAnchorUnavailable = errors.New("log anchor unavailable")
 
 var _ core.ChainClient = (*Upstream)(nil)
 
 // Freeze preserves the current chain and tag view.
 func (u *Upstream) Freeze() {
-	snapshot := u.chain.snapshot()
+	snapshot := u.chain.frozenSnapshot()
 	u.mu.Lock()
 	u.frozen = &snapshot
 	u.mu.Unlock()
@@ -191,21 +193,38 @@ func (u *Upstream) Calls() []Call {
 // It does not count as a ChainClient call; wire adapters use it only to
 // resolve an EIP-1898 block hash before invoking Call.
 func (u *Upstream) HeaderByHash(hash core.Hash) (core.Header, bool) {
-	view := u.view()
-	head := view.blocks[len(view.blocks)-1].header.Hash
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.headerIndex == nil || u.indexedHead != head || u.indexedLen != len(view.blocks) {
-		u.headerIndex = make(map[core.Hash]core.Header, len(view.blocks))
-		for i := range view.blocks {
-			header := view.blocks[i].header
-			u.headerIndex[header.Hash] = header
-		}
-		u.indexedHead = head
-		u.indexedLen = len(view.blocks)
+	frozen, lag := u.frozen, u.lag
+	u.mu.Unlock()
+	if frozen == nil {
+		return u.chain.headerByHash(hash, lag)
 	}
-	header, ok := u.headerIndex[hash]
-	return header, ok
+	number, ok := frozen.headerNumbers[hash]
+	if !ok {
+		return core.Header{}, false
+	}
+	head := sliceHeight(frozen.blocks)
+	if lag > head {
+		head = 0
+	} else {
+		head -= lag
+	}
+	if number > head || frozen.blocks[number].header.Hash != hash {
+		return core.Header{}, false
+	}
+	return frozen.blocks[number].header, true
+}
+
+// HeaderForLog looks up a header in the view currently selected as the source
+// of log bodies. It is unrecorded like HeaderByHash.
+func (u *Upstream) HeaderForLog(hash core.Hash) (core.Header, bool) {
+	u.mu.Lock()
+	split := u.split
+	u.mu.Unlock()
+	if split != nil {
+		return split.HeaderByHash(hash)
+	}
+	return u.HeaderByHash(hash)
 }
 
 // HeaderByNumberUnrecorded looks up a canonical block without consuming a
@@ -221,13 +240,15 @@ func (u *Upstream) HeaderByNumberUnrecorded(number uint64) (core.Header, bool) {
 // LogsAvailable returns the matching logs that exist in the current view,
 // without requiring the requested upper bound to exist and without consuming
 // a scripted call.
-func (u *Upstream) LogsAvailable(filter core.LogFilter, from, to uint64) []core.Log {
+func (u *Upstream) LogsAvailable(filter core.LogFilter, from, to uint64) ([]core.Log, error) {
+	u.mu.Lock()
+	maxResults, split := u.maxResults, u.split
+	u.mu.Unlock()
 	view := u.view()
-	logs := logsInBlocks(view.blocks, filter, from, to)
-	for i := range logs {
-		logs[i].BlockTime = core.Header{}.Time
+	if split != nil {
+		view = split.view()
 	}
-	return logs
+	return u.selectLogs(view, filter, from, to, maxResults)
 }
 
 // RangeLimit returns the currently configured eth_getLogs block limit.
@@ -330,27 +351,28 @@ func (u *Upstream) Logs(ctx context.Context, filter core.LogFilter, from, to uin
 	}
 	anchorView := u.view()
 	if to >= uint64(len(anchorView.blocks)) {
-		return nil, core.Header{}, u.kind(MethodLogs, core.KindNotFound, "anchor block %d", to)
+		return nil, core.Header{}, u.kind(MethodLogs, core.KindNotFound, "%w: block %d", ErrLogAnchorUnavailable, to)
 	}
 	logsView := anchorView
 	if split != nil {
 		logsView = split.view()
 	}
-	logsTo := to
-	if logsTo >= uint64(len(logsView.blocks)) {
-		logsTo = sliceHeight(logsView.blocks)
+	logs, err := u.selectLogs(logsView, filter, from, to, maxResults)
+	if err != nil {
+		return nil, core.Header{}, err
 	}
-	var logs []core.Log
-	if from <= logsTo {
-		logs = logsInBlocks(logsView.blocks, filter, from, logsTo)
-	}
+	return logs, anchorView.blocks[to].header, nil
+}
+
+func (u *Upstream) selectLogs(view chainSnapshot, filter core.LogFilter, from, to uint64, maxResults int) ([]core.Log, error) {
+	logs := logsInBlocks(view.blocks, filter, from, to)
 	if maxResults > 0 && len(logs) > maxResults {
-		return nil, core.Header{}, u.kind(MethodLogs, core.KindResponseTooLarge, "response contains %d logs", len(logs))
+		return nil, u.kind(MethodLogs, core.KindResponseTooLarge, "response contains %d logs", len(logs))
 	}
 	for i := range logs {
 		logs[i].BlockTime = core.Header{}.Time
 	}
-	return logs, anchorView.blocks[to].header, nil
+	return logs, nil
 }
 
 // TransactionByHash returns a transaction only if it belongs to this view.

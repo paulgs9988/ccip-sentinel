@@ -79,6 +79,7 @@ type Chain struct {
 	safe           uint64
 	finalizeBehind *uint64
 	handlers       map[core.Address]CallHandler
+	headerNumbers  map[core.Hash]uint64
 }
 
 type chainBlock struct {
@@ -115,8 +116,10 @@ func NewChain(t testing.TB, id core.ChainID, opts ...ChainOption) *Chain {
 		t: t, id: id, genesis: config.genesis.UTC().Truncate(time.Second),
 		blockTime: config.blockTime, seed: slices.Clone(config.seed),
 		transactions: newTransactionIndex(nil), handlers: make(map[core.Address]CallHandler),
+		headerNumbers: make(map[core.Hash]uint64),
 	}
 	c.blocks = append(c.blocks, c.makeBlock(0, core.Hash{}, nil))
+	c.headerNumbers[c.blocks[0].header.Hash] = 0
 	return c
 }
 
@@ -165,6 +168,9 @@ func (c *Chain) reorg(depth int, allowFinalized bool, replacements ...[]LogSpec)
 		return nil
 	}
 	retained := len(c.blocks) - depth
+	for _, block := range c.blocks[retained:] {
+		delete(c.headerNumbers, block.header.Hash)
+	}
 	oldFinalized := c.finalized
 	oldSafe := c.safe
 	next := make([]chainBlock, retained)
@@ -304,6 +310,7 @@ func (c *Chain) appendBlockWithoutFinalityLocked(specs []LogSpec) (chainBlock, b
 	parent := c.blocks[len(c.blocks)-1].header.Hash
 	block := c.makeBlock(number, parent, specs)
 	c.blocks = append(c.blocks, block)
+	c.headerNumbers[block.header.Hash] = number
 	c.transactions.add(block.transactions)
 	return block, true
 }
@@ -463,6 +470,38 @@ func (c *Chain) snapshot() chainSnapshot {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return chainSnapshot{id: c.id, blocks: c.blocks, transactions: c.transactions, finalized: c.finalized, safe: c.safe}
+}
+
+func (c *Chain) frozenSnapshot() chainSnapshot {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	headerNumbers := make(map[core.Hash]uint64, len(c.headerNumbers))
+	for hash, number := range c.headerNumbers {
+		headerNumbers[hash] = number
+	}
+	return chainSnapshot{
+		id: c.id, blocks: c.blocks, transactions: c.transactions, finalized: c.finalized,
+		safe: c.safe, headerNumbers: headerNumbers,
+	}
+}
+
+func (c *Chain) headerByHash(hash core.Hash, lag uint64) (core.Header, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	number, ok := c.headerNumbers[hash]
+	if !ok {
+		return core.Header{}, false
+	}
+	head := sliceHeight(c.blocks)
+	if lag > head {
+		head = 0
+	} else {
+		head -= lag
+	}
+	if number > head || c.blocks[number].header.Hash != hash {
+		return core.Header{}, false
+	}
+	return c.blocks[number].header, true
 }
 
 func newTransactionIndex(blocks []chainBlock) *transactionIndex {

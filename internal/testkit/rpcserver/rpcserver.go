@@ -16,7 +16,10 @@
 // blocks and transactions are null, while missing log anchors and call blocks
 // are -32000 errors containing "header not found". KindInconsistent,
 // KindFatal, and KindCanceled are internal states that cannot be scripted onto
-// a provider wire; encountering one fails the test.
+// a provider wire; encountering one while the request is live fails the test.
+// Cancellation caused by the HTTP request's own context ending is silent.
+//
+// Fault counts are HTTP-request counts, not JSON-RPC entries in a batch.
 package rpcserver
 
 import (
@@ -44,6 +47,8 @@ const BatchMethod = "$batch"
 
 type Option func(*config)
 
+// Fault describes one wire-level failure. Its scripted count is measured in
+// HTTP requests; a batch consumes one count, regardless of its entry count.
 type Fault struct {
 	kind       faultKind
 	status     int
@@ -182,6 +187,9 @@ type Server struct {
 	closed   bool
 	serveWG  sync.WaitGroup
 	handlers sync.WaitGroup
+	connMu   sync.Mutex
+	connCond *sync.Cond
+	conns    int
 }
 
 type config struct {
@@ -222,6 +230,7 @@ func New(t testing.TB, upstream *testkit.Upstream, opts ...Option) *Server {
 		eip1898: c.eip1898, blockTimestamps: c.blockTimestamps, chainID: c.chainID,
 		knownHashes: make(map[core.Hash]struct{}),
 	}
+	s.connCond = sync.NewCond(&s.connMu)
 	s.validateScripts()
 	s.startWithListener(listener)
 	t.Cleanup(s.close)
@@ -300,6 +309,11 @@ func (s *Server) Stop() {
 	_ = server.Close()
 	_ = listener.Close()
 	s.serveWG.Wait()
+	s.connMu.Lock()
+	for s.conns != 0 {
+		s.connCond.Wait()
+	}
+	s.connMu.Unlock()
 	s.handlers.Wait()
 }
 
@@ -329,7 +343,7 @@ func (s *Server) startWithListener(listener net.Listener) {
 }
 
 func (s *Server) startWithListenerLocked(listener net.Listener) {
-	server := &http.Server{Handler: s, ReadHeaderTimeout: 24 * time.Hour}
+	server := &http.Server{Handler: s, ReadHeaderTimeout: 24 * time.Hour, ConnState: s.connectionState}
 	s.server, s.listener = server, listener
 	s.serveWG.Add(1)
 	go func() {
@@ -338,6 +352,19 @@ func (s *Server) startWithListenerLocked(listener net.Listener) {
 			s.t.Errorf("rpcserver: serve: %v", err)
 		}
 	}()
+}
+
+func (s *Server) connectionState(_ net.Conn, state http.ConnState) {
+	s.connMu.Lock()
+	switch state {
+	case http.StateNew:
+		s.conns++
+	case http.StateHijacked, http.StateClosed:
+		s.conns--
+		s.connCond.Broadcast()
+	case http.StateActive, http.StateIdle:
+	}
+	s.connMu.Unlock()
 }
 
 func (s *Server) close() {
@@ -512,6 +539,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	encoded, _ := json.Marshal(value)
 	encoded = append(encoded, '\n')
 	if postFault != nil {
+		if postFault.bytes >= len(encoded) {
+			s.t.Errorf("rpcserver: TruncatedBody(%d) must be shorter than the %d-byte response", postFault.bytes, len(encoded))
+			return
+		}
 		s.writeTruncated(w, encoded, postFault.bytes)
 		return
 	}
@@ -569,6 +600,9 @@ func (s *Server) answer(ctx context.Context, request rpcRequest) (rpcResponse, *
 		response.Result = result
 		return response, nil
 	}
+	if core.KindOf(err) == core.KindCanceled && ctx.Err() != nil {
+		return response, nil
+	}
 	if core.KindOf(err) == core.KindNotFound && (request.Method == "eth_getBlockByNumber" || request.Method == "eth_getTransactionByHash") {
 		response.Result = json.RawMessage("null")
 		return response, nil
@@ -599,7 +633,11 @@ func (s *Server) classifiedFailure(request rpcRequest, err error) *httpFailure {
 	case core.KindRateLimited:
 		retry := ""
 		if delay, ok := core.RetryAfter(err); ok {
-			retry = strconv.FormatInt(int64(delay.Seconds()), 10)
+			seconds := delay / time.Second
+			if delay%time.Second != 0 {
+				seconds++
+			}
+			retry = strconv.FormatInt(int64(seconds), 10)
 		}
 		return &httpFailure{status: http.StatusTooManyRequests, retryAfter: retry, response: rpcResponse{JSONRPC: "2.0", ID: nonemptyID(request.ID), Error: &rpcError{Code: -32005, Message: "rate limit exceeded"}}}
 	case core.KindUnknown, core.KindRangeTooLarge, core.KindResponseTooLarge, core.KindNotFound,
@@ -683,15 +721,15 @@ func (s *Server) logs(ctx context.Context, raw json.RawMessage) (any, error) {
 	logs, _, err := s.upstream.Logs(ctx, filter, from, to)
 	if err != nil {
 		switch {
-		case core.KindOf(err) == core.KindNotFound && strings.Contains(err.Error(), "anchor block"):
-			logs = s.upstream.LogsAvailable(filter, from, to)
+		case core.KindOf(err) == core.KindNotFound && errors.Is(err, testkit.ErrLogAnchorUnavailable):
+			logs, err = s.upstream.LogsAvailable(filter, from, to)
+			if err != nil {
+				return nil, err
+			}
 		case core.KindOf(err) == core.KindRangeTooLarge:
 			limit := s.upstream.RangeLimit()
 			if limit == 0 {
-				limit = 1
-				if to > from {
-					limit = to - from
-				}
+				limit = to - from + 1
 			}
 			return nil, &forcedRPCError{code: -32602, message: fmt.Sprintf("eth_getLogs is limited to a %d range", limit)}
 		default:
@@ -703,7 +741,7 @@ func (s *Server) logs(ctx context.Context, raw json.RawMessage) (any, error) {
 		result[i] = map[string]any{"address": log.Address.Hex(), "topics": hashes(log.Topics), "data": dataHex(log.Data), "blockNumber": quantity(log.BlockNumber), "blockHash": log.BlockHash.Hex(), "transactionHash": log.TxHash.Hex(), "transactionIndex": quantity(uint64(log.TxIndex)), "logIndex": quantity(uint64(log.LogIndex)), "removed": false}
 		s.remember(log.BlockHash)
 		if s.blockTimestamps {
-			header, ok := s.upstream.HeaderByHash(log.BlockHash)
+			header, ok := s.upstream.HeaderForLog(log.BlockHash)
 			if !ok {
 				return nil, &forcedRPCError{code: -32000, message: "header for hash not found"}
 			}
