@@ -1,0 +1,2647 @@
+openapi: "3.0.3"
+info:
+  title: CCIP Sentinel API
+  version: "0.1.0"
+  description: "Read-only JSON API of CCIP Sentinel, an observability platform for Chainlink CCIP cross-chain messages. It exposes chains, RPC provider health, sync progress, reorgs, reconciliation runs, incidents, lanes, messages, statistics and alert rules, plus a Server-Sent Events stream of change hints. CCIP Sentinel is an independent open-source project and is not affiliated with Chainlink Labs. Endpoints marked x-stability: provisional may change."
+servers:
+  - url: "/"
+security: []
+tags:
+  - name: Meta
+    description: Service build and runtime information.
+  - name: Chains
+    description: Indexed chains and their status.
+  - name: Providers
+    description: RPC provider health.
+  - name: Sync
+    description: Indexing and backfill progress.
+  - name: Reorgs
+    description: Reorgs and reconciliation runs.
+  - name: Lanes
+    description: Source-to-destination routes (provisional).
+  - name: Messages
+    description: Cross-chain messages (provisional).
+  - name: Stats
+    description: Aggregate statistics (provisional).
+  - name: Incidents
+    description: Detected incidents.
+  - name: Alerts
+    description: Alert rules (provisional).
+  - name: Stream
+    description: Server-Sent Events change hints.
+  - name: Health
+    description: Liveness, readiness and metrics.
+paths:
+  "/api/v1/meta":
+    get:
+      tags:
+        - Meta
+      operationId: getMeta
+      summary: Get service build and runtime information
+      responses:
+        '200':
+          description: Service metadata.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/Meta"
+              example:
+                name: ccip-sentinel
+                version: "0.1.0"
+                commit: abc1234
+                builtAt: "2026-01-15T12:00:00Z"
+                startedAt: "2026-01-15T12:00:30Z"
+                dataMode: live
+                notice: CCIP Sentinel is an independent open-source project and is not affiliated with Chainlink Labs.
+                apiVersion: v1
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/chains":
+    get:
+      tags:
+        - Chains
+      operationId: listChains
+      summary: List chains
+      responses:
+        '200':
+          description: All chains.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/ChainList"
+              example:
+                items:
+                  - chainId: 1
+                    selector: "5009297550715157269"
+                    name: ethereum-mainnet
+                    displayName: Ethereum Mainnet
+                    family: evm
+                    networkType: mainnet
+                    dataSource: live
+                    enabled: true
+                    finality:
+                      mode: tag
+                      safeTag: true
+                      source: "Ethereum proof-of-stake finality, as reported by the node's finalized block tag"
+                    status: live
+                    head:
+                      number: 21000000
+                      hash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                      timestamp: "2026-01-15T12:00:00Z"
+                      observedAt: "2026-01-15T12:00:00Z"
+                    finalized:
+                      number: 20999936
+                      hash: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                      timestamp: "2026-01-15T11:50:00Z"
+                      observedAt: "2026-01-15T11:50:05Z"
+                    verifiedThrough: 20999900
+                    ingest:
+                      nextBlock: 21000001
+                      lagBlocks: 0
+                      lagSeconds: 1.5
+                    providersHealthy: 2
+                    providersTotal: 3
+                    updatedAt: "2026-01-15T12:00:00Z"
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/chains/{chainSelector}":
+    get:
+      tags:
+        - Chains
+      operationId: getChain
+      summary: Get one chain
+      parameters:
+        - "$ref": "#/components/parameters/ChainSelectorPath"
+      responses:
+        '200':
+          description: The chain.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/Chain"
+              example:
+                chainId: 1
+                selector: "5009297550715157269"
+                name: ethereum-mainnet
+                displayName: Ethereum Mainnet
+                family: evm
+                networkType: mainnet
+                dataSource: live
+                enabled: true
+                finality:
+                  mode: tag
+                  safeTag: true
+                  source: "Ethereum proof-of-stake finality, as reported by the node's finalized block tag"
+                status: live
+                head:
+                  number: 21000000
+                  hash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                  timestamp: "2026-01-15T12:00:00Z"
+                  observedAt: "2026-01-15T12:00:00Z"
+                finalized:
+                  number: 20999936
+                  hash: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                  timestamp: "2026-01-15T11:50:00Z"
+                  observedAt: "2026-01-15T11:50:05Z"
+                verifiedThrough: 20999900
+                ingest:
+                  nextBlock: 21000001
+                  lagBlocks: 0
+                  lagSeconds: 1.5
+                providersHealthy: 2
+                providersTotal: 3
+                updatedAt: "2026-01-15T12:00:00Z"
+        '404':
+          "$ref": "#/components/responses/NotFound"
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/providers":
+    get:
+      tags:
+        - Providers
+      operationId: listProviders
+      summary: List RPC provider health
+      parameters:
+        - "$ref": "#/components/parameters/ChainSelectorQuery"
+      responses:
+        '200':
+          description: Providers.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/ProviderList"
+              example:
+                items:
+                  - chainSelector: "5009297550715157269"
+                    chainId: 1
+                    name: primary-rpc
+                    host: "https://rpc.example.com"
+                    state: healthy
+                    circuit: closed
+                    latencyMs:
+                      p50: 80
+                      p95: 240
+                    successRate: 0.998
+                    requestsPerMinute: 120
+                    rateLimitedCount: 0
+                    consecutiveFailures: 0
+                    headNumber: 21000000
+                    headLagBlocks: 0
+                    supportsFinalizedTag: true
+                    lastSuccessAt: "2026-01-15T12:00:00Z"
+                    lastError:
+                      kind: transient
+                      message: connection reset by peer
+                      at: "2026-01-15T11:55:00Z"
+                    windowSeconds: 300
+                    updatedAt: "2026-01-15T12:00:00Z"
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/sync":
+    get:
+      tags:
+        - Sync
+      operationId: listSyncStreams
+      summary: List sync streams
+      parameters:
+        - "$ref": "#/components/parameters/ChainSelectorQuery"
+      responses:
+        '200':
+          description: Sync streams.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SyncStreamList"
+              example:
+                items:
+                  - chainSelector: "5009297550715157269"
+                    chainId: 1
+                    stream: live
+                    kind: live
+                    fromBlock: 20990000
+                    toBlock: null
+                    nextBlock: 21000001
+                    status: active
+                    percent: null
+                    blocksPerSecond: 0.08
+                    etaSeconds: null
+                    updatedAt: "2026-01-15T12:00:00Z"
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/reorgs":
+    get:
+      tags:
+        - Reorgs
+      operationId: listReorgs
+      summary: List detected reorgs
+      parameters:
+        - "$ref": "#/components/parameters/ChainSelectorQuery"
+        - "$ref": "#/components/parameters/Limit"
+        - "$ref": "#/components/parameters/Cursor"
+      responses:
+        '200':
+          description: A page of reorgs.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/ReorgPage"
+              example:
+                items:
+                  - id: reorg-001
+                    chainSelector: "5009297550715157269"
+                    chainId: 1
+                    dataSource: live
+                    detectedAt: "2026-01-15T12:00:00Z"
+                    depth: 2
+                    ancestor:
+                      number: 20999990
+                      hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
+                    oldTip:
+                      number: 20999992
+                      hash: "0x2222222222222222222222222222222222222222222222222222222222222222"
+                    newHead:
+                      number: 20999993
+                      hash: "0x3333333333333333333333333333333333333333333333333333333333333333"
+                    blocksOrphaned: 2
+                    logsOrphaned: 4
+                    beyondFinality: false
+                nextCursor: null
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/reconciliations":
+    get:
+      tags:
+        - Reorgs
+      operationId: listReconciliations
+      summary: List reconciliation runs
+      parameters:
+        - "$ref": "#/components/parameters/ChainSelectorQuery"
+        - "$ref": "#/components/parameters/Limit"
+        - "$ref": "#/components/parameters/Cursor"
+      responses:
+        '200':
+          description: A page of reconciliation runs.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/ReconciliationPage"
+              example:
+                items:
+                  - id: recon-001
+                    chainSelector: "5009297550715157269"
+                    chainId: 1
+                    fromBlock: 20999000
+                    toBlock: 20999999
+                    checkedAt: "2026-01-15T12:00:00Z"
+                    logsStored: 120
+                    logsRefetched: 120
+                    missing: 0
+                    extra: 0
+                    repaired: false
+                nextCursor: eyJvIjoxfQ
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/incidents":
+    get:
+      tags:
+        - Incidents
+      operationId: listIncidents
+      summary: List incidents
+      parameters:
+        - name: status
+          in: query
+          description: Only incidents with this status.
+          schema:
+            type: string
+            enum:
+              - open
+              - resolved
+        - name: severity
+          in: query
+          description: Only incidents with this severity.
+          schema:
+            "$ref": "#/components/schemas/Severity"
+        - "$ref": "#/components/parameters/ChainSelectorQuery"
+        - name: kind
+          in: query
+          description: Only incidents of this kind.
+          schema:
+            "$ref": "#/components/schemas/IncidentKind"
+        - "$ref": "#/components/parameters/Limit"
+        - "$ref": "#/components/parameters/Cursor"
+      responses:
+        '200':
+          description: A page of incidents.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/IncidentPage"
+              example:
+                items:
+                  - id: inc-0001
+                    kind: ingest_lag
+                    severity: warning
+                    status: open
+                    title: Ethereum Mainnet ingest is lagging
+                    summary: Indexing is more than 100 blocks behind the chain head.
+                    provenance: observed
+                    dataSource: live
+                    chainSelector: "5009297550715157269"
+                    openedAt: "2026-01-15T12:00:00Z"
+                    updatedAt: "2026-01-15T12:00:30Z"
+                    evidence:
+                      - label: Last block seen
+                        value: "21000000"
+                        href: "/api/v1/chains/5009297550715157269"
+                      - label: Seconds since last block
+                        value: "412"
+                nextCursor: null
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/incidents/{incidentId}":
+    get:
+      tags:
+        - Incidents
+      operationId: getIncident
+      summary: Get one incident
+      parameters:
+        - "$ref": "#/components/parameters/IncidentId"
+      responses:
+        '200':
+          description: The incident.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/Incident"
+              example:
+                id: inc-0001
+                kind: ingest_lag
+                severity: warning
+                status: open
+                title: Ethereum Mainnet ingest is lagging
+                summary: Indexing is more than 100 blocks behind the chain head.
+                provenance: observed
+                dataSource: live
+                chainSelector: "5009297550715157269"
+                openedAt: "2026-01-15T12:00:00Z"
+                updatedAt: "2026-01-15T12:00:30Z"
+                evidence:
+                  - label: Last block seen
+                    value: "21000000"
+                    href: "/api/v1/chains/5009297550715157269"
+                  - label: Seconds since last block
+                    value: "412"
+        '404':
+          "$ref": "#/components/responses/NotFound"
+        default:
+          "$ref": "#/components/responses/Error"
+  "/healthz":
+    get:
+      tags:
+        - Health
+      operationId: getLiveness
+      summary: Liveness probe
+      responses:
+        '200':
+          description: The process is alive.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/Liveness"
+              example:
+                status: ok
+        default:
+          "$ref": "#/components/responses/Error"
+  "/readyz":
+    get:
+      tags:
+        - Health
+      operationId: getReadiness
+      summary: Readiness probe
+      responses:
+        '200':
+          description: The service is ready.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/Readiness"
+              example:
+                status: ready
+                checks:
+                  - name: database
+                    ok: true
+                  - name: chains
+                    ok: true
+                    detail: "3 of 3 chains syncing"
+        '503':
+          description: The service is not ready.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/Readiness"
+              example:
+                status: not_ready
+                checks:
+                  - name: database
+                    ok: false
+                    detail: connection refused
+        default:
+          "$ref": "#/components/responses/Error"
+  "/metrics":
+    get:
+      tags:
+        - Health
+      operationId: getMetrics
+      summary: Prometheus metrics
+      responses:
+        '200':
+          description: Metrics in the Prometheus text exposition format.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "text/plain":
+              schema:
+                type: string
+                description: Prometheus text exposition format.
+              example: "# HELP ccip_sentinel_up Whether the service is up.\n# TYPE ccip_sentinel_up gauge\nccip_sentinel_up 1\n"
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/lanes":
+    get:
+      tags:
+        - Lanes
+      operationId: listLanes
+      summary: List lanes
+      x-stability: provisional
+      responses:
+        '200':
+          description: All lanes.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/LaneList"
+              example:
+                items:
+                  - id: "5009297550715157269-4949039107694359620"
+                    source:
+                      selector: "5009297550715157269"
+                      name: ethereum-mainnet
+                      displayName: Ethereum Mainnet
+                      chainId: 1
+                      dataSource: live
+                      indexed: true
+                    dest:
+                      selector: "4949039107694359620"
+                      name: arbitrum-mainnet
+                      displayName: Arbitrum One
+                      chainId: 42161
+                      dataSource: live
+                      indexed: true
+                    dataSource: live
+                    enabled: true
+                    onRamp:
+                      address: "0x6666666666666666666666666666666666666666"
+                      typeAndVersion: OnRamp 1.6.0
+                    offRamp:
+                      address: "0x7777777777777777777777777777777777777777"
+                      typeAndVersion: OffRamp 1.6.0
+                    stats:
+                      windowSeconds: 86400
+                      messages: 420
+                      pending: 5
+                      failed: 1
+                      p50Seconds: 1200
+                      p95Seconds: 2400
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/messages":
+    get:
+      tags:
+        - Messages
+      operationId: listMessages
+      summary: List and search messages
+      x-stability: provisional
+      parameters:
+        - name: sourceSelector
+          in: query
+          description: Only messages from this source chain.
+          schema:
+            "$ref": "#/components/schemas/ChainSelector"
+        - name: destSelector
+          in: query
+          description: Only messages to this destination chain.
+          schema:
+            "$ref": "#/components/schemas/ChainSelector"
+        - name: state
+          in: query
+          description: Only messages in these states (repeatable).
+          schema:
+            type: array
+            items:
+              "$ref": "#/components/schemas/MessageState"
+          style: form
+          explode: true
+        - name: flag
+          in: query
+          description: Only messages with these flags (repeatable).
+          schema:
+            type: array
+            items:
+              "$ref": "#/components/schemas/MessageFlag"
+          style: form
+          explode: true
+        - name: sender
+          in: query
+          description: Only messages from this sender.
+          schema:
+            "$ref": "#/components/schemas/HexBytes"
+        - name: receiver
+          in: query
+          description: Only messages to this receiver.
+          schema:
+            "$ref": "#/components/schemas/HexBytes"
+        - name: txHash
+          in: query
+          description: Only messages sent in this source transaction.
+          schema:
+            "$ref": "#/components/schemas/Hash32"
+        - name: sentAfter
+          in: query
+          description: Only messages sent at or after this time.
+          schema:
+            "$ref": "#/components/schemas/Timestamp"
+        - name: sentBefore
+          in: query
+          description: Only messages sent before this time.
+          schema:
+            "$ref": "#/components/schemas/Timestamp"
+        - name: q
+          in: query
+          description: "Free text: message id, transaction hash or address."
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - name: sort
+          in: query
+          description: Sort order.
+          schema:
+            type: string
+            enum:
+              - sentAt_desc
+              - sentAt_asc
+              - updatedAt_desc
+            default: sentAt_desc
+        - "$ref": "#/components/parameters/Limit"
+        - "$ref": "#/components/parameters/Cursor"
+      responses:
+        '200':
+          description: A page of messages.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/MessagePage"
+              example:
+                items:
+                  - messageId: "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                    source:
+                      selector: "5009297550715157269"
+                      name: ethereum-mainnet
+                      displayName: Ethereum Mainnet
+                      chainId: 1
+                      dataSource: live
+                      indexed: true
+                    dest:
+                      selector: "4949039107694359620"
+                      name: arbitrum-mainnet
+                      displayName: Arbitrum One
+                      chainId: 42161
+                      dataSource: live
+                      indexed: true
+                    laneId: "5009297550715157269-4949039107694359620"
+                    dataSource: live
+                    sequenceNumber: 1234
+                    state: committed
+                    stateProvenance: observed
+                    flags:
+                      - delayed
+                    sender: "0x1111111111111111111111111111111111111111"
+                    receiver: "0x2222222222222222222222222222222222222222"
+                    sentAt: "2026-01-15T12:00:00Z"
+                    sourceTxHash: "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                    tokenTransferCount: 1
+                    ageSeconds: 900
+                    updatedAt: "2026-01-15T12:00:30Z"
+                nextCursor: eyJvIjoxfQ
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/messages/{messageId}":
+    get:
+      tags:
+        - Messages
+      operationId: getMessage
+      summary: Get one message with timeline and events
+      x-stability: provisional
+      parameters:
+        - "$ref": "#/components/parameters/MessageId"
+      responses:
+        '200':
+          description: The message.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/MessageDetail"
+              example:
+                messageId: "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                source:
+                  selector: "5009297550715157269"
+                  name: ethereum-mainnet
+                  displayName: Ethereum Mainnet
+                  chainId: 1
+                  dataSource: live
+                  indexed: true
+                dest:
+                  selector: "4949039107694359620"
+                  name: arbitrum-mainnet
+                  displayName: Arbitrum One
+                  chainId: 42161
+                  dataSource: live
+                  indexed: true
+                laneId: "5009297550715157269-4949039107694359620"
+                dataSource: live
+                sequenceNumber: 1234
+                state: committed
+                stateProvenance: observed
+                flags:
+                  - delayed
+                sender: "0x1111111111111111111111111111111111111111"
+                receiver: "0x2222222222222222222222222222222222222222"
+                sentAt: "2026-01-15T12:00:00Z"
+                sourceTxHash: "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                tokenTransferCount: 1
+                ageSeconds: 900
+                updatedAt: "2026-01-15T12:00:30Z"
+                feeToken: "0x3333333333333333333333333333333333333333"
+                feeAmount: "1250000000000000"
+                dataLength: 64
+                tokenTransfers:
+                  - token: "0x4444444444444444444444444444444444444444"
+                    amount: "1000000"
+                timeline:
+                  - stage: sent
+                    status: done
+                    provenance: observed
+                    at: "2026-01-15T12:00:00Z"
+                    chainSelector: "5009297550715157269"
+                    txHash: "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                    blockNumber: 21000000
+                    logIndex: 7
+                    detail: Message sent on the source chain.
+                  - stage: source_finalized
+                    status: done
+                    provenance: inferred
+                    at: "2026-01-15T12:00:30Z"
+                    chainSelector: "5009297550715157269"
+                    detail: Source block is at or below the finalized block.
+                    rule:
+                      id: source-finality-v1
+                      description: A message is source-finalized once its block is at or below the finalized block.
+                      inputs:
+                        - label: Last block seen
+                          value: "21000000"
+                          href: "/api/v1/chains/5009297550715157269"
+                        - label: Seconds since last block
+                          value: "412"
+                  - stage: committed
+                    status: done
+                    provenance: observed
+                    at: "2026-01-15T12:00:30Z"
+                    chainSelector: "4949039107694359620"
+                    txHash: "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                    blockNumber: 300000000
+                    logIndex: 2
+                    detail: Commit report accepted on the destination chain.
+                  - stage: executed
+                    status: expected
+                    provenance: inferred
+                    detail: Execution is expected soon after commit.
+                events:
+                  - chainSelector: "5009297550715157269"
+                    blockNumber: 21000000
+                    blockHash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    txHash: "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                    logIndex: 7
+                    contract: "0x5555555555555555555555555555555555555555"
+                    eventName: CCIPSendRequested
+                    canonical: true
+                expectations:
+                  sourceFinalityBy: "2026-01-15T12:00:30Z"
+                  commitBy: "2026-01-15T12:30:00Z"
+                  executionBy: "2026-01-15T13:00:00Z"
+                  ruleIds:
+                    - source-finality-v1
+        '404':
+          "$ref": "#/components/responses/NotFound"
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/stats/overview":
+    get:
+      tags:
+        - Stats
+      operationId: getStatsOverview
+      summary: Get headline statistics
+      x-stability: provisional
+      parameters:
+        - name: windowSeconds
+          in: query
+          description: Window in seconds.
+          schema:
+            type: number
+            minimum: 1
+            maximum: 2592000
+            default: 86400
+      responses:
+        '200':
+          description: Overview.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/Overview"
+              example:
+                windowSeconds: 86400
+                dataMode: live
+                messagesTotal: 420
+                byState:
+                  - state: executed
+                    count: 400
+                  - state: committed
+                    count: 15
+                  - state: failed
+                    count: 5
+                pending: 15
+                failed: 5
+                stalled: 2
+                openIncidents: 3
+                chainsLive: 3
+                chainsTotal: 3
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/stats/latency":
+    get:
+      tags:
+        - Stats
+      operationId: getStatsLatency
+      summary: Get latency distribution
+      x-stability: provisional
+      parameters:
+        - name: sourceSelector
+          in: query
+          description: Only messages from this source chain.
+          schema:
+            "$ref": "#/components/schemas/ChainSelector"
+        - name: destSelector
+          in: query
+          description: Only messages to this destination chain.
+          schema:
+            "$ref": "#/components/schemas/ChainSelector"
+        - name: stage
+          in: query
+          description: Stage to measure.
+          schema:
+            allOf:
+              - "$ref": "#/components/schemas/LatencyStage"
+            default: end_to_end
+        - name: windowSeconds
+          in: query
+          description: Window in seconds.
+          schema:
+            type: number
+            minimum: 1
+            maximum: 2592000
+            default: 86400
+      responses:
+        '200':
+          description: Latency statistics.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/LatencyStats"
+              example:
+                windowSeconds: 86400
+                stage: end_to_end
+                sourceSelector: "5009297550715157269"
+                destSelector: "4949039107694359620"
+                count: 400
+                percentiles:
+                  p50: 1200.0
+                  p90: 1900.0
+                  p95: 2400.0
+                  p99: 3600.0
+                histogram:
+                  - leSeconds: 600
+                    count: 20
+                  - leSeconds: 1800
+                    count: 350
+                  - leSeconds: 3600
+                    count: 400
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/alerts/rules":
+    get:
+      tags:
+        - Alerts
+      operationId: listAlertRules
+      summary: List alert rules
+      x-stability: provisional
+      responses:
+        '200':
+          description: All alert rules.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/AlertRuleList"
+              example:
+                items:
+                  - id: rule-message-delayed
+                    kind: message_delayed
+                    description: Alert when a message takes longer than the threshold to execute.
+                    severity: warning
+                    enabled: true
+                    thresholdSeconds: 3600
+                    channels:
+                      - ops-slack
+        default:
+          "$ref": "#/components/responses/Error"
+  "/api/v1/stream":
+    get:
+      tags:
+        - Stream
+      operationId: streamEvents
+      summary: Subscribe to change hints (Server-Sent Events)
+      description: "Server-Sent Events stream of change hints. Each event has an SSE event: name and a JSON data: payload (see x-sse-events for the payload schema of each event name). Delivery is best-effort: events may be dropped or repeated, so clients must treat them as hints to refetch through the REST endpoints rather than as a source of truth. A heartbeat comment line is sent every 15 seconds to keep the connection open."
+      x-sse-events:
+        chain.updated:
+          "$ref": "#/components/schemas/ChainUpdatedEvent"
+        provider.updated:
+          "$ref": "#/components/schemas/ProviderUpdatedEvent"
+        sync.updated:
+          "$ref": "#/components/schemas/SyncUpdatedEvent"
+        reorg.detected:
+          "$ref": "#/components/schemas/ReorgDetectedEvent"
+        incident.updated:
+          "$ref": "#/components/schemas/IncidentUpdatedEvent"
+        message.updated:
+          "$ref": "#/components/schemas/MessageUpdatedEvent"
+      parameters:
+        - name: topics
+          in: query
+          description: "Comma-separated topics to receive; defaults to all."
+          schema:
+            type: array
+            items:
+              type: string
+              enum:
+                - chains
+                - providers
+                - sync
+                - reorgs
+                - incidents
+                - messages
+          style: form
+          explode: false
+      responses:
+        '200':
+          description: An open text/event-stream response.
+          headers:
+            X-Request-Id:
+              "$ref": "#/components/headers/XRequestId"
+          content:
+            "text/event-stream":
+              schema:
+                type: string
+                description: "Server-Sent Events stream; the body cannot be typed in OpenAPI 3.0. See x-sse-events."
+              example: "event: chain.updated\ndata: {\"chainSelector\":\"5009297550715157269\",\"at\":\"2026-01-15T12:00:00Z\"}\n\n"
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        default:
+          "$ref": "#/components/responses/Error"
+components:
+  headers:
+    XRequestId:
+      description: Unique id of this request, for support and log correlation.
+      schema:
+        type: string
+        example: req-0123456789
+  parameters:
+    ChainSelectorPath:
+      name: chainSelector
+      in: path
+      required: true
+      description: Chain selector.
+      schema:
+        "$ref": "#/components/schemas/ChainSelector"
+    ChainSelectorQuery:
+      name: chainSelector
+      in: query
+      description: Only items for this chain.
+      schema:
+        "$ref": "#/components/schemas/ChainSelector"
+    Limit:
+      name: limit
+      in: query
+      description: Maximum items per page.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        maximum: 200
+        default: 50
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque cursor from a previous response nextCursor.
+      schema:
+        type: string
+    IncidentId:
+      name: incidentId
+      in: path
+      required: true
+      description: Incident id.
+      schema:
+        type: string
+    MessageId:
+      name: messageId
+      in: path
+      required: true
+      description: Message id.
+      schema:
+        "$ref": "#/components/schemas/Hash32"
+  responses:
+    BadRequest:
+      description: Invalid query parameter.
+      headers:
+        X-Request-Id:
+          "$ref": "#/components/headers/XRequestId"
+      content:
+        "application/problem+json":
+          schema:
+            "$ref": "#/components/schemas/Problem"
+          example:
+            type: "about:blank"
+            title: Bad Request
+            status: 400
+            detail: limit must be between 1 and 200.
+            instance: "/api/v1/chains"
+            requestId: req-0123456789
+    NotFound:
+      description: Resource not found.
+      headers:
+        X-Request-Id:
+          "$ref": "#/components/headers/XRequestId"
+      content:
+        "application/problem+json":
+          schema:
+            "$ref": "#/components/schemas/Problem"
+          example:
+            type: "about:blank"
+            title: Not Found
+            status: 404
+            detail: No such resource.
+            instance: "/api/v1/chains"
+            requestId: req-0123456789
+    Error:
+      description: Unexpected error.
+      headers:
+        X-Request-Id:
+          "$ref": "#/components/headers/XRequestId"
+      content:
+        "application/problem+json":
+          schema:
+            "$ref": "#/components/schemas/Problem"
+          example:
+            type: "about:blank"
+            title: Internal Server Error
+            status: 500
+            detail: An unexpected error occurred.
+            instance: "/api/v1/chains"
+            requestId: req-0123456789
+  schemas:
+    DataSource:
+      type: string
+      description: "Where the data comes from. live: read from a public blockchain network. simulated: a local development chain or synthetic data."
+      enum:
+        - live
+        - simulated
+    DataMode:
+      type: string
+      description: "Mix of data sources currently served: only live, only simulated, both, or no data yet."
+      enum:
+        - live
+        - simulated
+        - mixed
+        - empty
+    Provenance:
+      type: string
+      description: "observed: backed by on-chain evidence the service read itself. inferred: derived by a documented rule from observed facts."
+      enum:
+        - observed
+        - inferred
+    Severity:
+      type: string
+      description: Severity of an incident or alert rule.
+      enum:
+        - info
+        - warning
+        - critical
+    Timestamp:
+      type: string
+      description: RFC 3339 timestamp in UTC.
+      format: date-time
+      example: "2026-01-15T12:00:00Z"
+    ChainSelector:
+      type: string
+      description: "Chainlink CCIP chain selector: a 64-bit unsigned integer encoded as a decimal string because it exceeds the JavaScript safe integer range."
+      pattern: "^[0-9]{1,20}$"
+      example: "5009297550715157269"
+    DecimalString:
+      type: string
+      description: Non-negative integer amount in base units, encoded as a decimal string to avoid precision loss.
+      pattern: "^[0-9]+$"
+      example: "1000000"
+    Hash32:
+      type: string
+      description: "32-byte hash as a lowercase 0x-prefixed hex string."
+      pattern: "^0x[0-9a-f]{64}$"
+      example: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    EvmAddress:
+      type: string
+      description: EVM address as a lowercase 0x-prefixed hex string (20 bytes).
+      pattern: "^0x[0-9a-f]{40}$"
+      example: "0x1111111111111111111111111111111111111111"
+    HexBytes:
+      type: string
+      description: Lowercase 0x-prefixed hex bytes. Used for addresses that may belong to a non-EVM chain.
+      pattern: "^0x([0-9a-f]{2})*$"
+      example: "0x1111111111111111111111111111111111111111"
+    LaneId:
+      type: string
+      description: "Lane identifier of the form {sourceSelector}-{destSelector}."
+      pattern: "^[0-9]{1,20}-[0-9]{1,20}$"
+      example: "5009297550715157269-4949039107694359620"
+    Problem:
+      type: object
+      description: Error response following RFC 9457 (problem details for HTTP APIs).
+      required:
+        - type
+        - title
+        - status
+        - requestId
+      additionalProperties: false
+      properties:
+        type:
+          type: string
+          description: "URI reference identifying the problem type; about:blank when there is no more specific type."
+          format: uri-reference
+        title:
+          type: string
+          description: Short human-readable summary of the problem type.
+        status:
+          type: integer
+          description: HTTP status code.
+          minimum: 100
+          maximum: 599
+        detail:
+          type: string
+          description: Human-readable explanation specific to this occurrence.
+        instance:
+          type: string
+          description: URI reference identifying this occurrence of the problem.
+          format: uri-reference
+        requestId:
+          type: string
+          description: "Request id; matches the X-Request-Id response header."
+    BlockPointer:
+      type: object
+      description: A block as seen by the service.
+      required:
+        - number
+        - hash
+        - timestamp
+        - observedAt
+      additionalProperties: false
+      properties:
+        number:
+          type: integer
+          format: int64
+          description: Block number.
+        hash:
+          "$ref": "#/components/schemas/Hash32"
+        timestamp:
+          "$ref": "#/components/schemas/Timestamp"
+        observedAt:
+          "$ref": "#/components/schemas/Timestamp"
+    BlockRef:
+      type: object
+      description: A block identified by number and hash.
+      required:
+        - number
+        - hash
+      additionalProperties: false
+      properties:
+        number:
+          type: integer
+          format: int64
+          description: Block number.
+        hash:
+          "$ref": "#/components/schemas/Hash32"
+    ChainRef:
+      type: object
+      description: Reference to a chain, possibly one this service does not index.
+      required:
+        - selector
+        - name
+        - displayName
+        - dataSource
+        - indexed
+      additionalProperties: false
+      properties:
+        selector:
+          "$ref": "#/components/schemas/ChainSelector"
+        name:
+          type: string
+          description: Chain slug, for example ethereum-mainnet.
+        displayName:
+          type: string
+          description: Human-readable chain name.
+        chainId:
+          type: integer
+          format: int64
+          description: EVM chain id, when known.
+        dataSource:
+          "$ref": "#/components/schemas/DataSource"
+        indexed:
+          type: boolean
+          description: "Whether this service indexes the chain; false for a counterparty chain known only by selector."
+    Evidence:
+      type: object
+      description: A labelled fact supporting a conclusion.
+      required:
+        - label
+        - value
+      additionalProperties: false
+      properties:
+        label:
+          type: string
+          description: What the value is.
+        value:
+          type: string
+          description: The value, rendered as text.
+        href:
+          type: string
+          description: Optional link to the related API resource or explorer page.
+          format: uri-reference
+    Meta:
+      type: object
+      description: Build and runtime information about the service.
+      required:
+        - name
+        - version
+        - commit
+        - builtAt
+        - startedAt
+        - dataMode
+        - notice
+        - apiVersion
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          description: Service name.
+        version:
+          type: string
+          description: Service version.
+        commit:
+          type: string
+          description: Source commit the binary was built from.
+        builtAt:
+          "$ref": "#/components/schemas/Timestamp"
+        startedAt:
+          "$ref": "#/components/schemas/Timestamp"
+        dataMode:
+          "$ref": "#/components/schemas/DataMode"
+        notice:
+          type: string
+          description: Non-affiliation notice.
+        apiVersion:
+          type: string
+          description: Major version of this API, for example v1.
+    FinalityPolicy:
+      type: object
+      description: How finality is determined for a chain.
+      required:
+        - mode
+        - safeTag
+      additionalProperties: false
+      properties:
+        mode:
+          type: string
+          description: "tag: use a finality block tag. depth: use a fixed number of confirmations."
+          enum:
+            - tag
+            - depth
+        depth:
+          type: integer
+          format: int64
+          description: "Confirmation depth in blocks; present when mode is depth. The final block is the head minus this many blocks."
+          minimum: 1
+        tagOffset:
+          type: integer
+          format: int64
+          description: "Blocks subtracted from the height of the finalized tag as a safety margin; present when mode is tag and the offset is not zero."
+          minimum: 0
+        safeTag:
+          type: boolean
+          description: Whether the chain serves a meaningful safe block tag.
+        source:
+          type: string
+          description: Where this policy comes from, for example a documentation page or a node configuration file.
+    IngestProgress:
+      type: object
+      description: How far indexing has progressed on a chain.
+      required:
+        - nextBlock
+        - lagBlocks
+        - lagSeconds
+      additionalProperties: false
+      properties:
+        nextBlock:
+          type: integer
+          format: int64
+          description: Next block number to be indexed.
+        lagBlocks:
+          type: integer
+          format: int64
+          description: Blocks between the head and the indexed position.
+          minimum: 0
+        lagSeconds:
+          type: number
+          description: Seconds between head block time and indexed position.
+          minimum: 0
+    Chain:
+      type: object
+      description: An EVM chain known to the service.
+      required:
+        - chainId
+        - selector
+        - name
+        - displayName
+        - family
+        - networkType
+        - dataSource
+        - enabled
+        - finality
+        - status
+        - ingest
+        - providersHealthy
+        - providersTotal
+        - updatedAt
+      additionalProperties: false
+      properties:
+        chainId:
+          type: integer
+          format: int64
+          description: EVM chain id.
+        selector:
+          "$ref": "#/components/schemas/ChainSelector"
+        name:
+          type: string
+          description: Chain slug.
+        displayName:
+          type: string
+          description: Human-readable chain name.
+        family:
+          type: string
+          description: Chain family.
+          enum:
+            - evm
+        networkType:
+          type: string
+          description: Kind of network.
+          enum:
+            - mainnet
+            - testnet
+            - local
+        dataSource:
+          "$ref": "#/components/schemas/DataSource"
+        enabled:
+          type: boolean
+          description: Whether indexing is enabled for this chain.
+        finality:
+          "$ref": "#/components/schemas/FinalityPolicy"
+        status:
+          type: string
+          description: Indexing status.
+          enum:
+            - syncing
+            - live
+            - degraded
+            - halted
+            - unknown
+        statusReason:
+          type: string
+          description: Why the status is not live, when applicable.
+        head:
+          "$ref": "#/components/schemas/BlockPointer"
+        safe:
+          allOf:
+            - "$ref": "#/components/schemas/BlockRef"
+          description: "Block the safe tag points at; present when the chain serves one."
+        finalized:
+          "$ref": "#/components/schemas/BlockPointer"
+        verifiedThrough:
+          type: integer
+          format: int64
+          description: "Highest block that was read again after it became final and found to match what is stored. Absent until the first reconciliation pass."
+          minimum: 0
+        ingest:
+          "$ref": "#/components/schemas/IngestProgress"
+        providersHealthy:
+          type: integer
+          format: int64
+          description: Providers currently healthy.
+          minimum: 0
+        providersTotal:
+          type: integer
+          format: int64
+          description: Providers configured.
+          minimum: 0
+        lastReorgAt:
+          "$ref": "#/components/schemas/Timestamp"
+        updatedAt:
+          "$ref": "#/components/schemas/Timestamp"
+    ChainList:
+      type: object
+      description: All chains known to the service.
+      required:
+        - items
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            "$ref": "#/components/schemas/Chain"
+    LatencyMs:
+      type: object
+      description: Request latency percentiles in milliseconds.
+      required:
+        - p50
+        - p95
+      additionalProperties: false
+      properties:
+        p50:
+          type: number
+          description: Median latency in milliseconds.
+        p95:
+          type: number
+          description: "95th percentile latency in milliseconds."
+    ProviderError:
+      type: object
+      description: The most recent provider error.
+      required:
+        - kind
+        - message
+        - at
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          description: Error classification.
+          enum:
+            - unknown
+            - transient
+            - rate_limited
+            - range_too_large
+            - response_too_large
+            - not_found
+            - unsupported
+            - inconsistent
+            - invalid_request
+            - fatal
+        message:
+          type: string
+          description: "Sanitized error message; never contains keys or URLs with secrets."
+        at:
+          "$ref": "#/components/schemas/Timestamp"
+    Provider:
+      type: object
+      description: Health of one RPC provider for one chain.
+      required:
+        - chainSelector
+        - chainId
+        - name
+        - host
+        - state
+        - circuit
+        - latencyMs
+        - successRate
+        - requestsPerMinute
+        - rateLimitedCount
+        - consecutiveFailures
+        - supportsFinalizedTag
+        - windowSeconds
+        - updatedAt
+      additionalProperties: false
+      properties:
+        chainSelector:
+          "$ref": "#/components/schemas/ChainSelector"
+        chainId:
+          type: integer
+          format: int64
+          description: EVM chain id.
+        name:
+          type: string
+          description: Provider name from configuration.
+        host:
+          type: string
+          description: "Scheme and host only; never a path or key."
+        state:
+          type: string
+          description: Overall provider state.
+          enum:
+            - healthy
+            - degraded
+            - rate_limited
+            - circuit_open
+            - unknown
+        circuit:
+          type: string
+          description: Circuit breaker state.
+          enum:
+            - closed
+            - half_open
+            - open
+        latencyMs:
+          "$ref": "#/components/schemas/LatencyMs"
+        successRate:
+          type: number
+          description: Fraction of successful requests in the window, 0 to 1.
+          minimum: 0
+          maximum: 1
+        requestsPerMinute:
+          type: number
+          description: Request rate over the window.
+          minimum: 0
+        rateLimitedCount:
+          type: integer
+          format: int64
+          description: Rate-limit responses in the window.
+          minimum: 0
+        consecutiveFailures:
+          type: integer
+          format: int64
+          description: Failures since the last success.
+          minimum: 0
+        headNumber:
+          type: integer
+          format: int64
+          description: Latest block number reported by the provider.
+        headLagBlocks:
+          type: integer
+          format: int64
+          description: Blocks behind the best known head.
+          minimum: 0
+        supportsFinalizedTag:
+          type: boolean
+          description: Whether the provider supports the finalized block tag.
+        lastSuccessAt:
+          "$ref": "#/components/schemas/Timestamp"
+        lastError:
+          "$ref": "#/components/schemas/ProviderError"
+        windowSeconds:
+          type: number
+          description: Window in seconds that the rates cover.
+          minimum: 0
+        updatedAt:
+          "$ref": "#/components/schemas/Timestamp"
+    ProviderList:
+      type: object
+      description: Providers, optionally filtered by chain.
+      required:
+        - items
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            "$ref": "#/components/schemas/Provider"
+    SyncStream:
+      type: object
+      description: One indexing stream (live tail or historical backfill) for a chain.
+      required:
+        - chainSelector
+        - chainId
+        - stream
+        - kind
+        - fromBlock
+        - toBlock
+        - nextBlock
+        - status
+        - percent
+        - blocksPerSecond
+        - etaSeconds
+        - updatedAt
+      additionalProperties: false
+      properties:
+        chainSelector:
+          "$ref": "#/components/schemas/ChainSelector"
+        chainId:
+          type: integer
+          format: int64
+          description: EVM chain id.
+        stream:
+          type: string
+          description: Stream name.
+        kind:
+          type: string
+          description: Stream kind.
+          enum:
+            - live
+            - backfill
+        fromBlock:
+          type: integer
+          format: int64
+          description: First block of the range.
+        toBlock:
+          type: integer
+          format: int64
+          description: "Last block of the range; null for a live stream."
+          nullable: true
+        nextBlock:
+          type: integer
+          format: int64
+          description: Next block to process.
+        status:
+          type: string
+          description: Stream status.
+          enum:
+            - active
+            - complete
+            - halted
+        percent:
+          type: number
+          description: "Progress from 0 to 100; null for a live stream."
+          minimum: 0
+          maximum: 100
+          nullable: true
+        blocksPerSecond:
+          type: number
+          description: "Current throughput; null when unknown."
+          nullable: true
+        etaSeconds:
+          type: number
+          description: "Estimated seconds to completion; null when unknown."
+          nullable: true
+        updatedAt:
+          "$ref": "#/components/schemas/Timestamp"
+    SyncStreamList:
+      type: object
+      description: Sync streams, optionally filtered by chain.
+      required:
+        - items
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            "$ref": "#/components/schemas/SyncStream"
+    Reorg:
+      type: object
+      description: "A detected chain reorganisation: a block the indexer had stored is no longer on the canonical chain."
+      required:
+        - id
+        - chainSelector
+        - chainId
+        - dataSource
+        - detectedAt
+        - depth
+        - oldTip
+        - newHead
+        - blocksOrphaned
+        - logsOrphaned
+        - beyondFinality
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          description: Reorg id.
+        chainSelector:
+          "$ref": "#/components/schemas/ChainSelector"
+        chainId:
+          type: integer
+          format: int64
+          description: EVM chain id.
+        dataSource:
+          "$ref": "#/components/schemas/DataSource"
+        detectedAt:
+          "$ref": "#/components/schemas/Timestamp"
+        depth:
+          type: integer
+          format: int64
+          description: "Upper bound on the number of blocks replaced: the height of the old tip minus the height of the surviving ancestor. The indexer does not store every block header, so the exact fork point between the two is not known."
+          minimum: 1
+        ancestor:
+          allOf:
+            - "$ref": "#/components/schemas/BlockRef"
+          description: "Newest block the indexer had stored that is still canonical. Absent only when beyondFinality is true and no stored block survived."
+        oldTip:
+          allOf:
+            - "$ref": "#/components/schemas/BlockRef"
+          description: Newest block the indexer had stored before the reorganisation.
+        newHead:
+          allOf:
+            - "$ref": "#/components/schemas/BlockRef"
+          description: Head of the chain when the reorganisation was detected.
+        blocksOrphaned:
+          type: integer
+          format: int64
+          description: Stored blocks that were marked non-canonical.
+          minimum: 0
+        logsOrphaned:
+          type: integer
+          format: int64
+          description: Stored logs that were marked non-canonical.
+          minimum: 0
+        beyondFinality:
+          type: boolean
+          description: "Whether a block the indexer had recorded as final was replaced. Ingestion of the chain halts when this happens."
+    ReorgPage:
+      type: object
+      description: A page of reorgs, newest first.
+      required:
+        - items
+        - nextCursor
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            "$ref": "#/components/schemas/Reorg"
+        nextCursor:
+          type: string
+          description: "Opaque cursor for the next page; null when there are no more items."
+          nullable: true
+    ReconciliationRun:
+      type: object
+      description: A run that re-fetched a block range and compared it with stored logs.
+      required:
+        - id
+        - chainSelector
+        - chainId
+        - fromBlock
+        - toBlock
+        - checkedAt
+        - logsStored
+        - logsRefetched
+        - missing
+        - extra
+        - repaired
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          description: Run id.
+        chainSelector:
+          "$ref": "#/components/schemas/ChainSelector"
+        chainId:
+          type: integer
+          format: int64
+          description: EVM chain id.
+        fromBlock:
+          type: integer
+          format: int64
+          description: First block checked.
+        toBlock:
+          type: integer
+          format: int64
+          description: Last block checked.
+        checkedAt:
+          "$ref": "#/components/schemas/Timestamp"
+        logsStored:
+          type: integer
+          format: int64
+          description: Logs held in the database for the range.
+          minimum: 0
+        logsRefetched:
+          type: integer
+          format: int64
+          description: Logs returned by the chain for the range.
+          minimum: 0
+        missing:
+          type: integer
+          format: int64
+          description: Logs on chain but not stored.
+          minimum: 0
+        extra:
+          type: integer
+          format: int64
+          description: Logs stored but not on chain.
+          minimum: 0
+        repaired:
+          type: boolean
+          description: Whether differences were repaired.
+    ReconciliationPage:
+      type: object
+      description: A page of reconciliation runs, newest first.
+      required:
+        - items
+        - nextCursor
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            "$ref": "#/components/schemas/ReconciliationRun"
+        nextCursor:
+          type: string
+          description: "Opaque cursor for the next page; null when there are no more items."
+          nullable: true
+    IncidentKind:
+      type: string
+      description: Kind of incident or alert rule.
+      enum:
+        - provider_outage
+        - all_providers_down
+        - chain_halted
+        - ingest_lag
+        - deep_reorg
+        - reorg_beyond_finality
+        - reconciliation_mismatch
+        - lane_stalled
+        - message_stalled
+        - message_failed
+        - message_delayed
+    Incident:
+      type: object
+      description: A detected problem, open or resolved.
+      required:
+        - id
+        - kind
+        - severity
+        - status
+        - title
+        - summary
+        - provenance
+        - dataSource
+        - openedAt
+        - updatedAt
+        - evidence
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          description: Incident id.
+        kind:
+          "$ref": "#/components/schemas/IncidentKind"
+        severity:
+          "$ref": "#/components/schemas/Severity"
+        status:
+          type: string
+          description: Incident status.
+          enum:
+            - open
+            - resolved
+        title:
+          type: string
+          description: Short title.
+        summary:
+          type: string
+          description: One or two sentences describing the problem.
+        provenance:
+          "$ref": "#/components/schemas/Provenance"
+        dataSource:
+          "$ref": "#/components/schemas/DataSource"
+        chainSelector:
+          "$ref": "#/components/schemas/ChainSelector"
+        laneId:
+          "$ref": "#/components/schemas/LaneId"
+        messageId:
+          "$ref": "#/components/schemas/Hash32"
+        openedAt:
+          "$ref": "#/components/schemas/Timestamp"
+        updatedAt:
+          "$ref": "#/components/schemas/Timestamp"
+        resolvedAt:
+          "$ref": "#/components/schemas/Timestamp"
+        evidence:
+          type: array
+          description: Facts supporting the incident.
+          items:
+            "$ref": "#/components/schemas/Evidence"
+    IncidentPage:
+      type: object
+      description: A page of incidents, newest first.
+      required:
+        - items
+        - nextCursor
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            "$ref": "#/components/schemas/Incident"
+        nextCursor:
+          type: string
+          description: "Opaque cursor for the next page; null when there are no more items."
+          nullable: true
+    Liveness:
+      type: object
+      description: Liveness probe result.
+      required:
+        - status
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          description: Always ok when the process is serving.
+          enum:
+            - ok
+    ReadinessCheck:
+      type: object
+      description: One readiness check.
+      required:
+        - name
+        - ok
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          description: Check name.
+        ok:
+          type: boolean
+          description: Whether the check passed.
+        detail:
+          type: string
+          description: Optional detail.
+    Readiness:
+      type: object
+      description: Readiness probe result.
+      required:
+        - status
+        - checks
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          description: Overall readiness.
+          enum:
+            - ready
+            - not_ready
+        checks:
+          type: array
+          description: Individual checks.
+          items:
+            "$ref": "#/components/schemas/ReadinessCheck"
+    ContractRef:
+      type: object
+      description: A deployed contract.
+      required:
+        - address
+        - typeAndVersion
+      additionalProperties: false
+      properties:
+        address:
+          "$ref": "#/components/schemas/HexBytes"
+        typeAndVersion:
+          type: string
+          description: Value reported by the contract typeAndVersion function.
+    LaneStats:
+      type: object
+      description: Message statistics for a lane over a window.
+      required:
+        - windowSeconds
+        - messages
+        - pending
+        - failed
+      additionalProperties: false
+      properties:
+        windowSeconds:
+          type: number
+          description: Window the statistics cover.
+          minimum: 0
+        messages:
+          type: integer
+          format: int64
+          description: Messages sent in the window.
+          minimum: 0
+        pending:
+          type: integer
+          format: int64
+          description: Messages not yet executed.
+          minimum: 0
+        failed:
+          type: integer
+          format: int64
+          description: Messages whose execution failed.
+          minimum: 0
+        p50Seconds:
+          type: number
+          description: Median end-to-end seconds.
+        p95Seconds:
+          type: number
+          description: "95th percentile end-to-end seconds."
+    Lane:
+      type: object
+      description: A one-way route between two chains. Provisional.
+      required:
+        - id
+        - source
+        - dest
+        - dataSource
+        - enabled
+        - stats
+      additionalProperties: false
+      properties:
+        id:
+          "$ref": "#/components/schemas/LaneId"
+        source:
+          "$ref": "#/components/schemas/ChainRef"
+        dest:
+          "$ref": "#/components/schemas/ChainRef"
+        dataSource:
+          "$ref": "#/components/schemas/DataSource"
+        enabled:
+          type: boolean
+          description: Whether the lane is indexed.
+        onRamp:
+          "$ref": "#/components/schemas/ContractRef"
+        offRamp:
+          "$ref": "#/components/schemas/ContractRef"
+        stats:
+          "$ref": "#/components/schemas/LaneStats"
+    LaneList:
+      type: object
+      description: All lanes.
+      required:
+        - items
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            "$ref": "#/components/schemas/Lane"
+    MessageState:
+      type: string
+      description: Lifecycle state of a message. Provisional.
+      enum:
+        - sent
+        - source_finalized
+        - committed
+        - executed
+        - failed
+    MessageFlag:
+      type: string
+      description: Condition flag on a message.
+      enum:
+        - delayed
+        - stalled
+        - manual_execution_eligible
+        - reorged
+    MessageSummary:
+      type: object
+      description: "Summary of a cross-chain message. Provisional. Deliberately without additionalProperties:false so that MessageDetail can extend it with allOf."
+      required:
+        - messageId
+        - source
+        - dest
+        - laneId
+        - dataSource
+        - sequenceNumber
+        - state
+        - stateProvenance
+        - flags
+        - sender
+        - receiver
+        - sentAt
+        - sourceTxHash
+        - tokenTransferCount
+        - ageSeconds
+        - updatedAt
+      properties:
+        messageId:
+          "$ref": "#/components/schemas/Hash32"
+        source:
+          "$ref": "#/components/schemas/ChainRef"
+        dest:
+          "$ref": "#/components/schemas/ChainRef"
+        laneId:
+          "$ref": "#/components/schemas/LaneId"
+        dataSource:
+          "$ref": "#/components/schemas/DataSource"
+        sequenceNumber:
+          type: integer
+          format: int64
+          description: Sequence number within the lane.
+        state:
+          "$ref": "#/components/schemas/MessageState"
+        stateProvenance:
+          "$ref": "#/components/schemas/Provenance"
+        flags:
+          type: array
+          description: Condition flags.
+          items:
+            "$ref": "#/components/schemas/MessageFlag"
+        sender:
+          "$ref": "#/components/schemas/HexBytes"
+        receiver:
+          "$ref": "#/components/schemas/HexBytes"
+        sentAt:
+          "$ref": "#/components/schemas/Timestamp"
+        sourceTxHash:
+          "$ref": "#/components/schemas/Hash32"
+        destTxHash:
+          "$ref": "#/components/schemas/Hash32"
+        tokenTransferCount:
+          type: integer
+          format: int64
+          description: Number of token transfers.
+          minimum: 0
+        ageSeconds:
+          type: number
+          description: Seconds since the message was sent.
+          minimum: 0
+        endToEndSeconds:
+          type: number
+          description: "Seconds from send to execution; present once executed."
+          minimum: 0
+        updatedAt:
+          "$ref": "#/components/schemas/Timestamp"
+    MessagePage:
+      type: object
+      description: A page of messages.
+      required:
+        - items
+        - nextCursor
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            "$ref": "#/components/schemas/MessageSummary"
+        nextCursor:
+          type: string
+          description: "Opaque cursor for the next page; null when there are no more items."
+          nullable: true
+    TokenTransfer:
+      type: object
+      description: A token moved by a message.
+      required:
+        - token
+        - amount
+      additionalProperties: false
+      properties:
+        token:
+          "$ref": "#/components/schemas/HexBytes"
+        amount:
+          "$ref": "#/components/schemas/DecimalString"
+    InferenceRule:
+      type: object
+      description: A documented rule used to derive an inferred fact.
+      required:
+        - id
+        - description
+        - inputs
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          description: Rule id.
+        description:
+          type: string
+          description: What the rule concludes and why.
+        inputs:
+          type: array
+          description: Observed facts the rule used.
+          items:
+            "$ref": "#/components/schemas/Evidence"
+    TimelineStage:
+      type: string
+      description: Stage of the message lifecycle.
+      enum:
+        - sent
+        - source_finalized
+        - committed
+        - executed
+    TimelineEntry:
+      type: object
+      description: One stage in a message timeline.
+      required:
+        - stage
+        - status
+        - provenance
+        - detail
+      additionalProperties: false
+      properties:
+        stage:
+          "$ref": "#/components/schemas/TimelineStage"
+        status:
+          type: string
+          description: Status of the stage.
+          enum:
+            - done
+            - pending
+            - expected
+            - failed
+            - skipped
+        provenance:
+          "$ref": "#/components/schemas/Provenance"
+        at:
+          "$ref": "#/components/schemas/Timestamp"
+        chainSelector:
+          "$ref": "#/components/schemas/ChainSelector"
+        txHash:
+          "$ref": "#/components/schemas/Hash32"
+        blockNumber:
+          type: integer
+          format: int64
+          description: Block number.
+        logIndex:
+          type: integer
+          format: int64
+          description: Log index within the block.
+        detail:
+          type: string
+          description: Human-readable explanation.
+        rule:
+          "$ref": "#/components/schemas/InferenceRule"
+    EventRef:
+      type: object
+      description: A raw on-chain event backing a message.
+      required:
+        - chainSelector
+        - blockNumber
+        - blockHash
+        - txHash
+        - logIndex
+        - contract
+        - eventName
+        - canonical
+      additionalProperties: false
+      properties:
+        chainSelector:
+          "$ref": "#/components/schemas/ChainSelector"
+        blockNumber:
+          type: integer
+          format: int64
+          description: Block number.
+        blockHash:
+          "$ref": "#/components/schemas/Hash32"
+        txHash:
+          "$ref": "#/components/schemas/Hash32"
+        logIndex:
+          type: integer
+          format: int64
+          description: Log index within the block.
+        contract:
+          "$ref": "#/components/schemas/EvmAddress"
+        eventName:
+          type: string
+          description: Event name.
+        canonical:
+          type: boolean
+          description: Whether the event is on the canonical chain (false if reorged out).
+    Expectations:
+      type: object
+      description: Inferred deadlines for the remaining stages.
+      required:
+        - ruleIds
+      additionalProperties: false
+      properties:
+        sourceFinalityBy:
+          "$ref": "#/components/schemas/Timestamp"
+        commitBy:
+          "$ref": "#/components/schemas/Timestamp"
+        executionBy:
+          "$ref": "#/components/schemas/Timestamp"
+        ruleIds:
+          type: array
+          description: Ids of the inference rules that produced the expectations.
+          items:
+            type: string
+    MessageDetailExtras:
+      type: object
+      description: Properties MessageDetail adds to MessageSummary.
+      required:
+        - feeToken
+        - feeAmount
+        - dataLength
+        - tokenTransfers
+        - timeline
+        - events
+      properties:
+        feeToken:
+          "$ref": "#/components/schemas/HexBytes"
+        feeAmount:
+          "$ref": "#/components/schemas/DecimalString"
+        dataLength:
+          type: integer
+          format: int64
+          description: Length of the message data in bytes.
+          minimum: 0
+        tokenTransfers:
+          type: array
+          description: Tokens moved.
+          items:
+            "$ref": "#/components/schemas/TokenTransfer"
+        timeline:
+          type: array
+          description: Lifecycle stages in order.
+          items:
+            "$ref": "#/components/schemas/TimelineEntry"
+        events:
+          type: array
+          description: Underlying on-chain events.
+          items:
+            "$ref": "#/components/schemas/EventRef"
+        expectations:
+          "$ref": "#/components/schemas/Expectations"
+    MessageDetail:
+      description: "Full detail of a message: every MessageSummary property plus fee, transfers, timeline and events. Provisional."
+      allOf:
+        - "$ref": "#/components/schemas/MessageSummary"
+        - "$ref": "#/components/schemas/MessageDetailExtras"
+    StateCount:
+      type: object
+      description: Messages in a state.
+      required:
+        - state
+        - count
+      additionalProperties: false
+      properties:
+        state:
+          "$ref": "#/components/schemas/MessageState"
+        count:
+          type: integer
+          format: int64
+          description: Number of messages.
+          minimum: 0
+    Overview:
+      type: object
+      description: Headline numbers over a window.
+      required:
+        - windowSeconds
+        - dataMode
+        - messagesTotal
+        - byState
+        - pending
+        - failed
+        - stalled
+        - openIncidents
+        - chainsLive
+        - chainsTotal
+      additionalProperties: false
+      properties:
+        windowSeconds:
+          type: number
+          description: Window covered.
+        dataMode:
+          "$ref": "#/components/schemas/DataMode"
+        messagesTotal:
+          type: integer
+          format: int64
+          description: Messages sent in the window.
+          minimum: 0
+        byState:
+          type: array
+          description: Counts per state.
+          items:
+            "$ref": "#/components/schemas/StateCount"
+        pending:
+          type: integer
+          format: int64
+          description: Messages not yet executed.
+          minimum: 0
+        failed:
+          type: integer
+          format: int64
+          description: Failed messages.
+          minimum: 0
+        stalled:
+          type: integer
+          format: int64
+          description: Stalled messages.
+          minimum: 0
+        openIncidents:
+          type: integer
+          format: int64
+          description: Open incidents.
+          minimum: 0
+        chainsLive:
+          type: integer
+          format: int64
+          description: Chains with status live.
+          minimum: 0
+        chainsTotal:
+          type: integer
+          format: int64
+          description: Chains known.
+          minimum: 0
+    LatencyStage:
+      type: string
+      description: Latency stage measured.
+      enum:
+        - source_finality
+        - commit
+        - execution
+        - end_to_end
+    Percentiles:
+      type: object
+      description: "Latency percentiles in seconds; null when the sample is empty."
+      required:
+        - p50
+        - p90
+        - p95
+        - p99
+      additionalProperties: false
+      properties:
+        p50:
+          type: number
+          description: p50 latency in seconds.
+          nullable: true
+        p90:
+          type: number
+          description: p90 latency in seconds.
+          nullable: true
+        p95:
+          type: number
+          description: p95 latency in seconds.
+          nullable: true
+        p99:
+          type: number
+          description: p99 latency in seconds.
+          nullable: true
+    HistogramBucket:
+      type: object
+      description: A cumulative histogram bucket.
+      required:
+        - leSeconds
+        - count
+      additionalProperties: false
+      properties:
+        leSeconds:
+          type: number
+          description: Upper bound in seconds (less than or equal).
+        count:
+          type: integer
+          format: int64
+          description: Cumulative count of samples at or below the bound.
+          minimum: 0
+    LatencyStats:
+      type: object
+      description: Latency distribution for a stage. Provisional.
+      required:
+        - windowSeconds
+        - stage
+        - count
+        - percentiles
+        - histogram
+      additionalProperties: false
+      properties:
+        windowSeconds:
+          type: number
+          description: Window covered.
+        stage:
+          "$ref": "#/components/schemas/LatencyStage"
+        sourceSelector:
+          "$ref": "#/components/schemas/ChainSelector"
+        destSelector:
+          "$ref": "#/components/schemas/ChainSelector"
+        count:
+          type: integer
+          format: int64
+          description: Samples in the window.
+          minimum: 0
+        percentiles:
+          "$ref": "#/components/schemas/Percentiles"
+        histogram:
+          type: array
+          description: Cumulative buckets in ascending order of leSeconds.
+          items:
+            "$ref": "#/components/schemas/HistogramBucket"
+    AlertRule:
+      type: object
+      description: A configured alert rule. Provisional.
+      required:
+        - id
+        - kind
+        - description
+        - severity
+        - enabled
+        - thresholdSeconds
+        - channels
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          description: Rule id.
+        kind:
+          "$ref": "#/components/schemas/IncidentKind"
+        description:
+          type: string
+          description: What the rule watches.
+        severity:
+          "$ref": "#/components/schemas/Severity"
+        enabled:
+          type: boolean
+          description: Whether the rule is active.
+        thresholdSeconds:
+          type: number
+          description: Threshold in seconds, or null when the rule has none.
+          nullable: true
+        channels:
+          type: array
+          description: "Notification channel names only; never URLs or secrets."
+          items:
+            type: string
+    AlertRuleList:
+      type: object
+      description: All alert rules.
+      required:
+        - items
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            "$ref": "#/components/schemas/AlertRule"
+    ChainUpdatedEvent:
+      type: object
+      description: Payload of the chain.updated event.
+      required:
+        - chainSelector
+        - at
+      additionalProperties: false
+      properties:
+        chainSelector:
+          "$ref": "#/components/schemas/ChainSelector"
+        at:
+          "$ref": "#/components/schemas/Timestamp"
+    ProviderUpdatedEvent:
+      type: object
+      description: Payload of the provider.updated event.
+      required:
+        - chainSelector
+        - name
+        - at
+      additionalProperties: false
+      properties:
+        chainSelector:
+          "$ref": "#/components/schemas/ChainSelector"
+        name:
+          type: string
+          description: Provider name.
+        at:
+          "$ref": "#/components/schemas/Timestamp"
+    SyncUpdatedEvent:
+      type: object
+      description: Payload of the sync.updated event.
+      required:
+        - chainSelector
+        - stream
+        - at
+      additionalProperties: false
+      properties:
+        chainSelector:
+          "$ref": "#/components/schemas/ChainSelector"
+        stream:
+          type: string
+          description: Stream name.
+        at:
+          "$ref": "#/components/schemas/Timestamp"
+    ReorgDetectedEvent:
+      type: object
+      description: Payload of the reorg.detected event.
+      required:
+        - chainSelector
+        - reorgId
+        - depth
+        - at
+      additionalProperties: false
+      properties:
+        chainSelector:
+          "$ref": "#/components/schemas/ChainSelector"
+        reorgId:
+          type: string
+          description: Reorg id.
+        depth:
+          type: integer
+          format: int64
+          description: Reorg depth.
+          minimum: 0
+        at:
+          "$ref": "#/components/schemas/Timestamp"
+    IncidentUpdatedEvent:
+      type: object
+      description: Payload of the incident.updated event.
+      required:
+        - incidentId
+        - status
+        - at
+      additionalProperties: false
+      properties:
+        incidentId:
+          type: string
+          description: Incident id.
+        status:
+          type: string
+          description: Incident status.
+          enum:
+            - open
+            - resolved
+        at:
+          "$ref": "#/components/schemas/Timestamp"
+    MessageUpdatedEvent:
+      type: object
+      description: Payload of the message.updated event.
+      required:
+        - messageId
+        - state
+        - at
+      additionalProperties: false
+      properties:
+        messageId:
+          "$ref": "#/components/schemas/Hash32"
+        state:
+          "$ref": "#/components/schemas/MessageState"
+        at:
+          "$ref": "#/components/schemas/Timestamp"
