@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 export interface Option {
   value: string;
   label: string;
+  disabled?: boolean;
 }
 
 export function SelectField({
@@ -11,6 +12,7 @@ export function SelectField({
   options,
   onChange,
   allLabel = "All",
+  describedBy,
 }: {
   label: string;
   value: string;
@@ -18,14 +20,15 @@ export function SelectField({
   onChange: (value: string) => void;
   /** Label of the empty choice; pass null to require a value. */
   allLabel?: string | null;
+  describedBy?: string;
 }) {
   return (
     <label className="field">
       <span className="field__label">{label}</span>
-      <select className="field__control" value={value} onChange={(e) => onChange(e.target.value)}>
+      <select className="field__control" value={value} aria-describedby={describedBy} onChange={(e) => onChange(e.target.value)}>
         {allLabel !== null ? <option value="">{allLabel}</option> : null}
         {options.map((o) => (
-          <option key={o.value} value={o.value}>
+          <option key={o.value} value={o.value} disabled={o.disabled}>
             {o.label}
           </option>
         ))}
@@ -40,15 +43,17 @@ export function CheckboxGroup({
   values,
   onChange,
   disabled = false,
+  describedBy,
 }: {
   legend: string;
   options: Option[];
   values: string[];
   onChange: (values: string[]) => void;
   disabled?: boolean;
+  describedBy?: string;
 }) {
   return (
-    <fieldset className="field field--group" disabled={disabled}>
+    <fieldset className="field field--group" disabled={disabled} aria-describedby={describedBy}>
       <legend className="field__label">{legend}</legend>
       <div className="chips">
         {options.map((o) => {

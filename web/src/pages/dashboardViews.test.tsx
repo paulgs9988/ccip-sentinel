@@ -55,8 +55,17 @@ describe("Lanes view", () => {
     const table = await screen.findByRole("table", { name: "Lanes" }, T);
     await waitFor(() => expect(within(table).getAllByRole("row")).toHaveLength(fx.lanes.length + 1), T);
     expect(within(table).getAllByText("Contract health")).toHaveLength(1);
+    expect(within(table).getByRole("columnheader", { name: "Not executed" })).toBeInTheDocument();
+    expect(within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: "Not executed" })).toHaveAttribute("href", "/messages/pending");
     expect(table.querySelectorAll("[data-lane-health]")).toHaveLength(fx.lanes.length);
     expect(within(table).getAllByText(/CCIP (1\.6|2\.0)/).length).toBeGreaterThan(0);
+  });
+
+  it("calls the lane count and navigation entry Not executed", async () => {
+    renderApp("/lanes");
+    const table = await screen.findByRole("table", { name: "Lanes" }, T);
+    expect(within(table).getByRole("columnheader", { name: "Not executed" })).toBeInTheDocument();
+    expect(within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: "Not executed" })).toHaveAttribute("href", "/messages/pending");
   });
 
   it("shows a loading state", () => {
@@ -221,8 +230,14 @@ describe("Lane detail view", () => {
     server.use(http.get("*/api/v1/alerts/rules", () => HttpResponse.json(body)));
     renderApp(`/lanes/${fx.lanes[0]!.id}`);
     await screen.findByRole("heading", { level: 1, name: /to/ }, T);
-    for (const label of ["Delayed after", "Stalled after", "Delay lookback"]) {
+    const expected = new Map([
+      ["Delayed after", "25m"],
+      ["Stalled after", "2h"],
+      ["Delay lookback", "7d"],
+    ]);
+    for (const [label, value] of expected) {
       const row = screen.getByText(label, { selector: "dt" }).closest(".kv__row")!;
+      expect(within(row as HTMLElement).getByText(value)).toBeInTheDocument();
       expect(row).toHaveTextContent("Rule disabled; not applied");
     }
   });
@@ -387,8 +402,10 @@ describe("named message view controls", () => {
     const editableGroup = screen.getByRole("group", { name: editable });
     for (const box of within(lockedGroup).getAllByRole("checkbox")) expect(box).toBeDisabled();
     for (const box of within(editableGroup).getAllByRole("checkbox")) expect(box).toBeEnabled();
-    expect(within(screen.getByRole("combobox", { name: "Order" })).queryByRole("option", { name: "Recently updated first" })).toBeNull();
-    expect(screen.getByText(new RegExp(`${locked}.*fixed by`, "i"))).toBeInTheDocument();
+    expect(lockedGroup).toHaveAccessibleDescription(new RegExp(`${locked}.*fixed by`, "i"));
+    const order = screen.getByRole("combobox", { name: "Order" });
+    expect(within(order).getByRole("option", { name: "Recently updated first" })).toBeDisabled();
+    expect(order).toHaveAccessibleDescription(/unavailable because it takes no filters.*named view always has a fixed filter/i);
   });
 
   it.each([
@@ -426,6 +443,16 @@ describe("named message view controls", () => {
       expect(params.get("sourceSelector")).toBe("5009297550715157269");
       expect(params.getAll("state")).toEqual(["sent", "source_finalized", "committed", "failed"]);
     }, T);
+  });
+
+  it("replaces an incompatible recent-updates order with the named view default", async () => {
+    const { router } = renderApp("/");
+    await router.navigate("/messages/pending?sort=updatedAt_desc");
+    await screen.findByRole("heading", { level: 1, name: "Not executed messages" }, T);
+    await waitFor(() => expect(router.state.location.search).toBe("?state=sent&state=source_finalized&state=committed&state=failed"), T);
+    expect(within(screen.getByRole("combobox", { name: "Order" })).getByRole("option", { name: "Recently updated first" })).toBeDisabled();
+    await router.navigate(-1);
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"), T);
   });
 
   it("names the empty view and mentions a lane only when one is selected", async () => {

@@ -137,7 +137,6 @@ export function MessagesPage({
     else search.setMany({ sort: v === "sentAt_desc" ? "" : v, cursor: [] });
   };
   const chainOptions = list.map((c) => ({ value: c.selector, label: c.displayName }));
-  const sortOptions = MESSAGE_SORTS.filter((v) => !fixedPreset || v !== "updatedAt_desc");
   const laneFiltered = Boolean(sourceSelector || destSelector);
   const tableSort: SortState | undefined =
     sort === "sentAt_asc" ? { id: "sent", dir: "asc" } : sort === "sentAt_desc" ? { id: "sent", dir: "desc" } : undefined;
@@ -221,9 +220,15 @@ export function MessagesPage({
           label="Order"
           value={sort}
           onChange={setSort}
-          options={sortOptions.map((v) => ({ value: v, label: SORT_LABEL[v] }))}
+          options={MESSAGE_SORTS.map((v) => ({ value: v, label: SORT_LABEL[v], disabled: Boolean(fixedPreset) && v === "updatedAt_desc" }))}
           allLabel={null}
+          describedBy={fixedPreset ? "message-order-preset-reason" : undefined}
         />
+        {fixedPreset ? (
+          <p className="muted small" id="message-order-preset-reason">
+            Recently updated first is unavailable because it takes no filters, while this named view always has a fixed filter.
+          </p>
+        ) : null}
         {followChanges ? (
           <p className="muted small" data-filters-unavailable>
             The order &ldquo;{SORT_LABEL.updatedAt_desc}&rdquo; follows changes and takes no filter. Choose another order to filter or search.
@@ -240,8 +245,9 @@ export function MessagesPage({
                 values={states}
                 onChange={(v) => search.setMany({ state: v, cursor: [] })}
                 disabled={Boolean(fixedPreset?.states.length)}
+                describedBy={fixedPreset?.states.length ? "message-state-preset-reason" : undefined}
               />
-              {fixedPreset?.states.length ? <p className="muted small">State is fixed by the {fixedPreset.label} view.</p> : null}
+              {fixedPreset?.states.length ? <p className="muted small" id="message-state-preset-reason">State is fixed by the {fixedPreset.label} view.</p> : null}
             </div>
             <div>
               <CheckboxGroup
@@ -250,8 +256,9 @@ export function MessagesPage({
                 values={flags}
                 onChange={(v) => search.setMany({ flag: v, cursor: [] })}
                 disabled={Boolean(fixedPreset?.flags.length)}
+                describedBy={fixedPreset?.flags.length ? "message-flags-preset-reason" : undefined}
               />
-              {fixedPreset?.flags.length ? <p className="muted small">Flags are fixed by the {fixedPreset.label} view.</p> : null}
+              {fixedPreset?.flags.length ? <p className="muted small" id="message-flags-preset-reason">Flags are fixed by the {fixedPreset.label} view.</p> : null}
             </div>
           </>
         )}
