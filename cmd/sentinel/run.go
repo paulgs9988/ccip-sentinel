@@ -1,0 +1,348 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/paulgs9988/ccip-sentinel/internal/alert"
+	"github.com/paulgs9988/ccip-sentinel/internal/alert/delivery"
+	"github.com/paulgs9988/ccip-sentinel/internal/api"
+	"github.com/paulgs9988/ccip-sentinel/internal/buildinfo"
+	"github.com/paulgs9988/ccip-sentinel/internal/chain"
+	"github.com/paulgs9988/ccip-sentinel/internal/config"
+	"github.com/paulgs9988/ccip-sentinel/internal/coord"
+	"github.com/paulgs9988/ccip-sentinel/internal/incident"
+	"github.com/paulgs9988/ccip-sentinel/internal/store"
+)
+
+const runUsage = `Usage: sentinel run --config FILE [--roles indexer,alerts,api] [--accept-chain-change]
+`
+
+type roleSet map[string]bool
+
+type coordination struct {
+	leases    *coord.Leases
+	runner    *coord.Runner
+	outbox    *coord.Outbox
+	incidents *incident.Store
+	holder    string
+}
+
+func (a application) runService(ctx context.Context, args []string) error {
+	flags := newFlagSet("run")
+	path := flags.String("config", "", "configuration file")
+	roleNames := flags.String("roles", "indexer,alerts,api", "comma-separated roles")
+	acceptChainChange := flags.Bool("accept-chain-change", false, "accept stored chain identity or finality changes")
+	if err := parseFlags(flags, args, runUsage); err != nil {
+		return err
+	}
+	if *path == "" {
+		return commandUsage(errors.New("--config is required"), runUsage)
+	}
+	roles, err := parseRoles(*roleNames)
+	if err != nil {
+		return err
+	}
+	configured, err := config.Load(*path, a.env)
+	if err != nil {
+		return err
+	}
+	logger, err := configuredLogger(configured.Log, a.stderr)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+
+	pool, schemaVersion, err := openConfiguredDatabase(ctx, configured, "ccip-sentinel-run")
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	metrics := newSharedRegistry()
+	if err := buildinfo.Register(metrics); err != nil {
+		return fmt.Errorf("register build metric: %w", err)
+	}
+	if err := metrics.Register(newPoolCollector(pool)); err != nil {
+		return fmt.Errorf("register database pool metrics: %w", err)
+	}
+
+	var shared *coordination
+	if roles["indexer"] || roles["alerts"] {
+		shared, err = a.newCoordination(configured, pool, metrics)
+		if err != nil {
+			return err
+		}
+	}
+
+	var indexer *indexerRole
+	if roles["indexer"] {
+		if err := syncConfiguredChains(ctx, pool, configured, *acceptChainChange, a.clock.Now()); err != nil {
+			return err
+		}
+		indexer, err = a.newIndexer(configured, pool, shared, metrics, logger)
+		if err != nil {
+			return err
+		}
+	}
+
+	var alerts *alertsRole
+	if roles["alerts"] {
+		alerts, err = a.newAlerts(configured, pool, shared, metrics, logger)
+		if err != nil {
+			return err
+		}
+	}
+
+	var apiServer *api.Server
+	if roles["api"] {
+		apiConfig := configured.HTTPAPI()
+		info := buildinfo.Current()
+		builtAt, _ := time.Parse(time.RFC3339, info.Date)
+		apiConfig.Meta = api.MetaConfig{
+			Version: info.Version, Commit: info.Commit, BuiltAt: builtAt, StartedAt: a.clock.Now(),
+		}
+		apiServer, err = api.New(pool, a.clock, apiConfig, metrics)
+		if err != nil {
+			return err
+		}
+		defer apiServer.Close()
+	}
+
+	handler, err := processHandler(configured, pool, schemaVersion, metrics, apiServer)
+	if err != nil {
+		return err
+	}
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", configured.HTTP.Listen)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", configured.HTTP.Listen, err)
+	}
+	server := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: configured.API.QueryTimeout,
+		IdleTimeout:       2 * configured.API.QueryTimeout,
+	}
+	components := []namedComponent{{name: "HTTP listener", run: func(context.Context) error {
+		err := server.Serve(listener)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}}}
+	if indexer != nil {
+		components = append(components, namedComponent{name: "indexer role", run: indexer.Run})
+	}
+	if alerts != nil {
+		components = append(components, namedComponent{name: "alerts role", run: alerts.Run})
+	}
+	logger.Info("sentinel started", "roles", strings.Join(sortedRoles(roles), ","), "listen", listener.Addr().String())
+	err = runComponents(ctx, server, components)
+	if err == nil {
+		logger.Info("sentinel stopped")
+	}
+	return err
+}
+
+func parseRoles(value string) (roleSet, error) {
+	roles := make(roleSet)
+	for _, role := range strings.Split(value, ",") {
+		role = strings.TrimSpace(role)
+		if role == "" {
+			return nil, errors.New("roles must not contain an empty name")
+		}
+		switch role {
+		case "indexer", "alerts", "api":
+			roles[role] = true
+		default:
+			return nil, fmt.Errorf("unknown role %q", role)
+		}
+	}
+	return roles, nil
+}
+
+func sortedRoles(roles roleSet) []string {
+	result := make([]string, 0, len(roles))
+	for role := range roles {
+		result = append(result, role)
+	}
+	slices.Sort(result)
+	return result
+}
+
+func (a application) newCoordination(
+	configured *config.Config,
+	pool *pgxpool.Pool,
+	metrics *sharedRegistry,
+) (*coordination, error) {
+	coordConfig := configured.Coord()
+	random, err := newRandom()
+	if err != nil {
+		return nil, err
+	}
+	coordConfig.Rand = random
+	leases, err := coord.NewLeases(pool, a.clock, coordConfig, metrics)
+	if err != nil {
+		return nil, err
+	}
+	holder, err := coord.NewHolder()
+	if err != nil {
+		return nil, fmt.Errorf("create process holder: %w", err)
+	}
+	runner, err := coord.NewRunner(leases, a.clock, holder, coordConfig, metrics)
+	if err != nil {
+		return nil, err
+	}
+	outbox := coord.NewOutbox(pool, a.clock, metrics)
+	incidents := incident.NewStore(pool, outbox, metrics)
+	return &coordination{
+		leases: leases, runner: runner, outbox: outbox, incidents: incidents, holder: holder,
+	}, nil
+}
+
+func syncConfiguredChains(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	configured *config.Config,
+	acceptChanges bool,
+	at time.Time,
+) error {
+	return store.InTx(ctx, pool, func(tx pgx.Tx) error {
+		_, err := chain.SyncConfiguredChains(ctx, tx, configured.ConfiguredChains(), acceptChanges, at)
+		return err
+	})
+}
+
+func (a application) newAlerts(
+	configured *config.Config,
+	pool *pgxpool.Pool,
+	shared *coordination,
+	metrics *sharedRegistry,
+	logger *slog.Logger,
+) (*alertsRole, error) {
+	evaluator, err := alert.NewEvaluator(
+		pool, shared.runner, shared.leases, shared.incidents, a.clock,
+		configured.AlertEvaluator(), metrics,
+	)
+	if err != nil {
+		return nil, err
+	}
+	deliveryConfig, channels := configured.Delivery()
+	random, err := newRandom()
+	if err != nil {
+		return nil, err
+	}
+	deliverer, err := delivery.New(
+		pool, shared.outbox, channels, deliveryConfig, a.clock, random, logger, metrics,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &alertsRole{evaluator: evaluator, delivery: deliverer}, nil
+}
+
+func processHandler(
+	configured *config.Config,
+	pool *pgxpool.Pool,
+	schemaVersion int,
+	metrics *sharedRegistry,
+	apiServer *api.Server,
+) (http.Handler, error) {
+	mux := http.NewServeMux()
+	mux.Handle("/healthz", api.HealthHandler())
+	mux.Handle("/readyz", api.ReadinessHandler(pool, schemaVersion, configured.API.QueryTimeout))
+	mux.Handle("/metrics", promhttp.HandlerFor(metrics.registry, promhttp.HandlerOpts{
+		ErrorHandling: promhttp.ContinueOnError,
+	}))
+	if apiServer != nil {
+		apiHandler := withCORS(apiServer.Handler(), configured.HTTP.CORSOrigins)
+		mux.Handle("/api/v1", apiHandler)
+		mux.Handle("/api/v1/", apiHandler)
+	}
+	if configured.HTTP.StaticDir != "" && apiServer != nil {
+		info, err := os.Stat(configured.HTTP.StaticDir)
+		if err != nil {
+			return nil, fmt.Errorf("open static directory: %w", err)
+		}
+		if !info.IsDir() {
+			return nil, errors.New("configured static path is not a directory")
+		}
+		mux.Handle("/", http.FileServer(http.Dir(configured.HTTP.StaticDir)))
+	} else {
+		mux.Handle("/", http.NotFoundHandler())
+	}
+	return mux, nil
+}
+
+func withCORS(next http.Handler, origins []string) http.Handler {
+	allowed := make(map[string]struct{}, len(origins))
+	for _, origin := range origins {
+		allowed[origin] = struct{}{}
+	}
+	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		origin := request.Header.Get("Origin")
+		if _, ok := allowed[origin]; ok {
+			response.Header().Set("Access-Control-Allow-Origin", origin)
+			response.Header().Add("Vary", "Origin")
+		}
+		next.ServeHTTP(response, request)
+	})
+}
+
+type namedComponent struct {
+	name string
+	run  func(context.Context) error
+}
+
+func runComponents(parent context.Context, server *http.Server, components []namedComponent) error {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	type result struct {
+		name string
+		err  error
+	}
+	results := make(chan result, len(components))
+	for _, component := range components {
+		go func() {
+			results <- result{name: component.name, err: component.run(ctx)}
+		}()
+	}
+	var runErr error
+	received := 0
+	select {
+	case <-parent.Done():
+	case result := <-results:
+		received = 1
+		if parent.Err() != nil {
+			break
+		}
+		if result.err != nil {
+			runErr = fmt.Errorf("%s: %w", result.name, result.err)
+		} else {
+			runErr = fmt.Errorf("%s stopped unexpectedly", result.name)
+		}
+	}
+	cancel()
+	shutdownErr := server.Shutdown(context.Background())
+	for ; received < len(components); received++ {
+		result := <-results
+		if runErr == nil && result.err != nil && !errors.Is(result.err, context.Canceled) {
+			runErr = fmt.Errorf("%s: %w", result.name, result.err)
+		}
+	}
+	if runErr != nil {
+		return runErr
+	}
+	return shutdownErr
+}
