@@ -29,17 +29,17 @@ func send16Topics() []core.Hash {
 	return []core.Hash{mustHash(TopicMessageSent16), topicHashUint64(22), topicHashUint64(33)}
 }
 
-// tokenAmounts16Log is a 1.6 send with count token amounts, each with its own
-// five-word head and an amount of one; all byte values are empty and share
-// one zero word at the end. The message id is left zero.
+// tokenAmounts16Log is a 1.6 send with count token amounts, each a five-word
+// head with an amount of one followed by one zero word that its three empty
+// byte values share. The message id is left zero.
 func tokenAmounts16Log(count int) core.Log {
 	base := abiWord
 	sharedZero := base + 13*abiWord
 	arrayBase := sharedZero + abiWord
 	offsets := arrayBase + abiWord
-	heads := offsets + count*abiWord
-	tailZero := heads + count*5*abiWord
-	data := make([]byte, tailZero+abiWord)
+	elements := offsets + count*abiWord
+	elementSize := 6 * abiWord
+	data := make([]byte, elements+count*elementSize)
 	putWordInt(data, base)
 	putWordUint64(data[base+2*abiWord:], 22)
 	putWordUint64(data[base+3*abiWord:], 33)
@@ -49,14 +49,61 @@ func tokenAmounts16Log(count int) core.Log {
 	putWordInt(data[base+12*abiWord:], arrayBase-base)
 	putWordInt(data[arrayBase:], count)
 	for i := range count {
-		head := heads + i*5*abiWord
+		head := elements + i*elementSize
 		putWordInt(data[offsets+i*abiWord:], head-offsets)
 		for _, w := range []int{head + abiWord, head + 2*abiWord, head + 4*abiWord} {
-			putWordInt(data[w:], tailZero-head)
+			putWordInt(data[w:], 5*abiWord)
 		}
 		putWordUint64(data[head+3*abiWord:], 1)
 	}
 	return core.Log{Topics: send16Topics(), Data: data}
+}
+
+// interleavedTokenAmounts16Log is tokenAmounts16Log(2) laid out so that the
+// byte values of the first token are the first word of the second token's
+// head (a zero source pool, read as a zero length). The values, and so the
+// message id, are those of tokenAmounts16Log(2).
+func interleavedTokenAmounts16Log(t *testing.T) core.Log {
+	t.Helper()
+	log := tokenAmounts16Log(2)
+	d := abiDecoder{data: log.Data}
+	elements, err := d.dynamicArrayElements(abiWord+12*abiWord, abiWord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := elements[0], elements[1]
+	if second != first+6*abiWord {
+		t.Fatalf("unexpected layout %v", elements)
+	}
+	// Move the second token up by one word, over the first token's zero
+	// word, and point the first token's values at its first word.
+	copy(log.Data[first+5*abiWord:], log.Data[second:])
+	log.Data = log.Data[:len(log.Data)-abiWord]
+	offsetWordAt := abiWord + 13*abiWord + 2*abiWord + abiWord
+	putWordInt(log.Data[offsetWordAt:], first+5*abiWord-(offsetWordAt-abiWord))
+	canonical := withMessageID16(t, tokenAmounts16Log(2))
+	copy(log.Data[abiWord:], canonical.Data[abiWord:2*abiWord])
+	return log
+}
+
+// interleavedRootsCommit16 is a commit report with two blessed roots whose
+// first OnRamp value is the first word of the second root (a zero source
+// selector, read as a zero length).
+func interleavedRootsCommit16() core.Log {
+	root := func(onRampOffset int) []byte {
+		return joinWords(uint64Word(0), offsetWord(onRampOffset), uint64Word(1), uint64Word(1), make([]byte, abiWord))
+	}
+	array := joinWords(uint64Word(2), offsetWord(2*abiWord), offsetWord(2*abiWord+5*abiWord), root(5*abiWord), root(5*abiWord), uint64Word(0))
+	return commit16(array, uint64Word(0))
+}
+
+// interleavedReceipts20Log is a 2.0 send with two receipts at A and A+160:
+// the first receipt's extraArgs offset is 160, so its length word (zero) is
+// the second receipt's issuer word.
+func interleavedReceipts20Log() core.Log {
+	receipt := joinWords(uint64Word(0), uint32Word(1), uint32Word(2), uint64Word(3), offsetWord(5*abiWord))
+	array := joinWords(uint64Word(2), offsetWord(2*abiWord), offsetWord(2*abiWord+5*abiWord), receipt, receipt, uint64Word(0))
+	return send20Raw(uint64Word(0), array, uint64Word(0))
 }
 
 // withMessageID16 writes into the header of a 1.6 send the id that the

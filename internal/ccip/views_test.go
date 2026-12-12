@@ -3,6 +3,8 @@ package ccip
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"math"
 	"strings"
 	"testing"
 
@@ -146,7 +148,9 @@ func TestViewReturns(t *testing.T) {
 	for field, at := range map[string]int{"laneMandatedCCVs": firstArrayElement, "defaultCCVs": firstArrayElement + len(addressArray)} {
 		dirty := bytes.Clone(dest20)
 		dirty[at] = 1
-		if _, err := DecodeOnRampDestChainConfigReturn(dirty, core.Version20); err == nil || !strings.HasPrefix(err.Error(), field+": ") {
+		_, err := DecodeOnRampDestChainConfigReturn(dirty, core.Version20)
+		var decodeError *DecodeError
+		if !errors.As(err, &decodeError) || decodeError.Reason != ReasonLayout || !strings.Contains(err.Error(), ": "+field+": ") {
 			t.Errorf("dirty %s element: error = %v", field, err)
 		}
 	}
@@ -235,12 +239,37 @@ func TestTypeAndVersionParsing(t *testing.T) {
 		{"OnRamp 1.06.0", false, ""},
 		{"OnRamp 1.6.00", false, ""},
 		{"OnRamp 1.6.0-", false, ""},
+		{"OnRamp 18446744073709551616.6.0", false, ""},
+		{"OnRamp 1.18446744073709551616.0", false, ""},
+		{"OnRamp 1.6.18446744073709551616", false, ""},
+		{"OnRamp 18446744073709551615.18446744073709551615.18446744073709551615", true, ""},
+		{"OnRamp 1.6.2-dev build", false, ""},
+		{"OnRamp 1.6.0 ", false, ""},
+		{"OnRamp 1.6.0\t", false, ""},
+		{"OnRamp\t1.6.0", false, ""},
+		{"OnRamp 1.6.0\n", false, ""},
+		{"OnRamp 1.6.0-dev\n", false, ""},
 		{"not-readable", false, ""},
 	}
 	for _, test := range tests {
 		got := ParseTypeAndVersion(test.value)
 		if (got.Reason != UnsupportedUnreadable) != test.valid || got.Suffix != test.suffix {
 			t.Errorf("ParseTypeAndVersion(%q) = %#v", test.value, got)
+		}
+	}
+	if got := ParseTypeAndVersion("OnRamp 18446744073709551615.18446744073709551615.18446744073709551615"); got.Major != math.MaxUint64 || got.Minor != math.MaxUint64 || got.Patch != math.MaxUint64 {
+		t.Errorf("largest version = %#v", got)
+	}
+	// In a ramp role the largest numbers are an unknown version, and one
+	// beyond them does not parse.
+	for value, want := range map[string]UnsupportedReason{
+		"OnRamp 18446744073709551615.0.0": UnsupportedUnknownVersion,
+		"OnRamp 18446744073709551616.0.0": UnsupportedUnreadable,
+		"OnRamp 1.6.2-dev build":          UnsupportedUnreadable,
+	} {
+		data := append(offsetWord(abiWord), encodeBytes([]byte(value))...)
+		if got := ClassifyTypeAndVersion(data, RoleOnRamp); got.Reason != want {
+			t.Errorf("ClassifyTypeAndVersion(%q) = %#v", value, got)
 		}
 	}
 }
@@ -420,4 +449,87 @@ func testCoreAddress(fill byte) core.Address {
 		out[i] = fill
 	}
 	return out
+}
+
+// offRampSource20 is the return data of a 2.0 OffRamp's getSourceChainConfig
+// with the given encoded OnRamps array and empty verifier arrays.
+func offRampSource20(onRamps []byte) []byte {
+	head := 5 * abiWord
+	empty := uint64Word(0)
+	tuple := encodeTuple([][]byte{
+		addressWord(testCoreAddress(0x11)), uint64Word(1),
+		offsetWord(head), offsetWord(head + len(onRamps)), offsetWord(head + len(onRamps) + len(empty)),
+	}, [][]byte{onRamps, empty, empty})
+	return append(offsetWord(abiWord), tuple...)
+}
+
+// sharedValueArray is an array of count bytes values whose offsets all name
+// one value of n bytes.
+func sharedValueArray(count, n int) []byte {
+	array := make([]byte, abiWord+count*abiWord)
+	putWordInt(array, count)
+	for i := range count {
+		putWordInt(array[abiWord+i*abiWord:], count*abiWord)
+	}
+	return append(array, encodeBytes(bytes.Repeat([]byte{0x5a}, n))...)
+}
+
+func TestViewBytesArrays(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+		ok   bool
+	}{
+		{"4096 OnRamps that name one 128 KiB value", offRampSource20(sharedValueArray(4096, 128<<10)), false},
+		{"two OnRamps that name one value", offRampSource20(sharedValueArray(2, 3)), false},
+		{"an OnRamp inside the offsets", offRampSource20(joinWords(uint64Word(1), uint64Word(0))), false},
+		// The second offset follows the first, but the first value, 64 zero
+		// bytes, runs over the second, which reads its first word as a zero
+		// length.
+		{"an OnRamp that runs over the next", offRampSource20(append(joinWords(uint64Word(2), offsetWord(2*abiWord), offsetWord(3*abiWord)), encodeBytes(make([]byte, 64))...)), false},
+		{"4096 distinct 32-byte OnRamps", offRampSource20(distinctValueArray(4096, 32)), true},
+		{"one 128 KiB OnRamp", offRampSource20(distinctValueArray(1, 128<<10)), true},
+		{"no OnRamps", offRampSource20(uint64Word(0)), true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var err error
+			allocated := allocatedBytes(func() { _, err = DecodeOffRampSourceChainConfigReturn(test.data, core.Version20) })
+			t.Logf("%d bytes allocated for %d bytes of return data", allocated, len(test.data))
+			limit := uint64(8*len(test.data) + allocationSlack) // #nosec G115 -- a size is non-negative.
+			if allocated > limit {
+				t.Errorf("decode allocated %d bytes for %d bytes of return data; limit %d", allocated, len(test.data), limit)
+			}
+			if test.ok && err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if !test.ok {
+				assertErrorReason(t, err, ReasonLayout)
+				if !errors.Is(err, errElementOrder) {
+					t.Fatalf("error = %v, want one caused by %v", err, errElementOrder)
+				}
+			}
+		})
+	}
+	t.Run("execute call results that name one value", func(t *testing.T) {
+		message := encodeBytes([]byte{1})
+		addresses := uint64Word(0)
+		results := sharedValueArray(2, 3)
+		head := 4 * abiWord
+		args := encodeTuple([][]byte{offsetWord(head), offsetWord(head + len(message)), offsetWord(head + len(message) + len(addresses)), uint32Word(0)}, [][]byte{message, addresses, results})
+		_, err := DecodeExecute20Call(append(selectorBytes(SelectorExecute20), args...))
+		assertErrorReason(t, err, ReasonLayout)
+		if !errors.Is(err, errElementOrder) {
+			t.Fatalf("error = %v, want one caused by %v", err, errElementOrder)
+		}
+	})
+}
+
+// distinctValueArray is an array of count bytes values of n bytes each.
+func distinctValueArray(count, n int) []byte {
+	values := make([][]byte, count)
+	for i := range values {
+		values[i] = encodeBytes(bytes.Repeat([]byte{byte(i)}, n))
+	}
+	return encodeDynamicTestArray(values...)
 }

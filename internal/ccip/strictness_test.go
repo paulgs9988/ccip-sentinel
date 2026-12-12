@@ -366,10 +366,10 @@ func TestAllocationBudgets(t *testing.T) {
 		assertLayoutCause(t, log, errAllocationBudget)
 	})
 	t.Run("1.6 token values above twice the data", func(t *testing.T) {
-		// 2144 bytes of data; the copies and the canonical token encoding
-		// take 1536 + 3904 = 5440 bytes, more than 2*2144 + 64 = 4352.
-		log := repeatedTokenBytes16Log(8, 64)
-		if len(log.Data) != 2144 {
+		// 3072 bytes of data; the copies and the canonical token encoding
+		// take 2304 + 4672 = 6976 bytes, more than 2*3072 + 64 = 6208.
+		log := repeatedTokenBytes16Log(8, 96)
+		if len(log.Data) != 3072 {
 			t.Fatalf("data is %d bytes", len(log.Data))
 		}
 		assertLayoutCause(t, log, errAllocationBudget)
@@ -379,9 +379,8 @@ func TestAllocationBudgets(t *testing.T) {
 			t.Fatalf("Decode: %v", err)
 		}
 	})
-	t.Run("commit root OnRamps", func(t *testing.T) {
-		log := sharedOnRampRootsCommit16(64, 4<<10)
-		assertDecodeReason(t, log, ReasonLayout)
+	t.Run("commit root OnRamps shared between roots", func(t *testing.T) {
+		assertLayoutCause(t, sharedOnRampRootsCommit16(64, 4<<10), errElementOrder)
 	})
 }
 
@@ -418,13 +417,13 @@ func TestTupleHeads(t *testing.T) {
 		assertLayoutCause(t, shortReceiptSend20(), errTupleHeadOutside)
 	})
 	t.Run("1.6 token amounts share a head", func(t *testing.T) {
-		assertLayoutCause(t, overlappingTokenAmounts16Log(2), errTupleHeadOrder)
+		assertLayoutCause(t, overlappingTokenAmounts16Log(2), errElementOrder)
 	})
 	t.Run("commit roots share a head", func(t *testing.T) {
-		assertLayoutCause(t, overlappingRootsCommit16(2), errTupleHeadOrder)
+		assertLayoutCause(t, overlappingRootsCommit16(2), errElementOrder)
 	})
 	t.Run("receipts share a head", func(t *testing.T) {
-		assertLayoutCause(t, overlappingReceipts20Log(2), errTupleHeadOrder)
+		assertLayoutCause(t, overlappingReceipts20Log(2), errElementOrder)
 	})
 	t.Run("distinct heads are accepted", func(t *testing.T) {
 		if _, err := Decode(withMessageID16(t, tokenAmounts16Log(3))); err != nil {
@@ -435,6 +434,77 @@ func TestTupleHeads(t *testing.T) {
 		}
 		// The receipts decode; the empty message then fails its id.
 		assertDecodeReason(t, receipts20Log(2, false), ReasonMessageID)
+	})
+}
+
+// TestArrayElementExtents checks the rule of 20.6 for arrays that locate
+// their elements by offsets: each element, with its dynamic members, ends at
+// or before the next one begins, and the first begins after the offsets.
+func TestArrayElementExtents(t *testing.T) {
+	t.Run("receipt extraArgs is the next receipt's head", func(t *testing.T) {
+		assertLayoutCause(t, interleavedReceipts20Log(), errElementOrder)
+	})
+	t.Run("token amount values are the next token's head", func(t *testing.T) {
+		assertLayoutCause(t, interleavedTokenAmounts16Log(t), errElementOrder)
+	})
+	t.Run("token destination is the next token's head", func(t *testing.T) {
+		// Only the first token's destination token is moved onto the second
+		// token's head; its other values stay in its own zero word.
+		log := tokenAmounts16Log(2)
+		elements, err := (abiDecoder{data: log.Data}).dynamicArrayElements(abiWord+12*abiWord, abiWord)
+		if err != nil {
+			t.Fatal(err)
+		}
+		putWordInt(log.Data[elements[0]+abiWord:], elements[1]-elements[0])
+		// The values are unchanged, so the message id is the canonical one.
+		copy(log.Data[abiWord:2*abiWord], withMessageID16(t, tokenAmounts16Log(2)).Data[abiWord:])
+		assertLayoutCause(t, log, errElementOrder)
+	})
+	t.Run("root OnRamp is the next root's head", func(t *testing.T) {
+		assertLayoutCause(t, interleavedRootsCommit16(), errElementOrder)
+	})
+	t.Run("receipt inside the offsets", func(t *testing.T) {
+		// The receipt's offset is zero: its issuer word is the offset itself.
+		array := joinWords(uint64Word(1), uint64Word(0), uint32Word(1), uint32Word(2), uint64Word(3), offsetWord(5*abiWord), uint64Word(0))
+		assertLayoutCause(t, send20Raw(uint64Word(0), array, uint64Word(0)), errElementOrder)
+	})
+	t.Run("verifier blob inside the offsets", func(t *testing.T) {
+		// The blob's offset is zero: its length word is the offset itself.
+		blobs := joinWords(uint64Word(1), uint64Word(0))
+		assertLayoutCause(t, send20Raw(uint64Word(0), uint64Word(0), blobs), errElementOrder)
+	})
+	t.Run("verifier blobs that name one value", func(t *testing.T) {
+		blobs := joinWords(uint64Word(2), offsetWord(2*abiWord), offsetWord(2*abiWord), uint64Word(1), make([]byte, abiWord))
+		assertLayoutCause(t, send20Raw(uint64Word(0), uint64Word(0), blobs), errElementOrder)
+	})
+	t.Run("valid arrays still decode", func(t *testing.T) {
+		for name, log := range map[string]core.Log{
+			"no token amounts": withMessageID16(t, tokenAmounts16Log(0)),
+			"one token amount": withMessageID16(t, tokenAmounts16Log(1)),
+			"token amounts":    withMessageID16(t, tokenAmounts16Log(2)),
+			"no roots":         rootsCommit16(0),
+			"one root":         rootsCommit16(1),
+			"roots":            rootsCommit16(3),
+		} {
+			if _, err := Decode(log); err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+		for name, log := range map[string]core.Log{
+			"no receipts":         receipts20Log(0, false),
+			"one receipt":         receipts20Log(1, false),
+			"receipts":            receipts20Log(3, false),
+			"blobs with values":   send20Raw(uint64Word(0), uint64Word(0), encodeDynamicTestArray(encodeBytes([]byte{1}), encodeBytes(bytes.Repeat([]byte{2}, 33)))),
+			"blobs, empty values": send20Raw(uint64Word(0), uint64Word(0), encodeDynamicTestArray(encodeBytes(nil), encodeBytes(nil))),
+		} {
+			// The arrays decode; the empty message then fails its id.
+			t.Run(name, func(t *testing.T) { assertDecodeReason(t, log, ReasonMessageID) })
+		}
+		// The 1.6 values that share one word within a single token are
+		// accepted: the rule is about distinct elements.
+		if _, err := Decode(withMessageID16(t, repeatedTokenBytes16Log(2, 4))); err != nil {
+			t.Errorf("values shared within one token: %v", err)
+		}
 	})
 }
 
@@ -759,16 +829,18 @@ func overlappingTokenAmounts16Log(count int) core.Log {
 	}
 }
 
+// repeatedTokenBytes16Log is a 1.6 send with count token amounts, each
+// followed by one value of byteCount bytes that its three byte members share.
 func repeatedTokenBytes16Log(count, byteCount int) core.Log {
 	base := abiWord
 	headEnd := base + 13*abiWord
 	sharedZero := headEnd
 	arrayBase := sharedZero + abiWord
 	arrayOffsets := arrayBase + abiWord
-	headsBase := arrayOffsets + count*abiWord
-	tailBase := headsBase + count*5*abiWord
+	elementsBase := arrayOffsets + count*abiWord
 	padded, _ := paddedSize(byteCount)
-	data := make([]byte, tailBase+abiWord+padded)
+	elementSize := 5*abiWord + abiWord + padded
+	data := make([]byte, elementsBase+count*elementSize)
 	putWordInt(data, base)
 	putWordUint64(data[base+abiWord:], 11)
 	putWordUint64(data[base+2*abiWord:], 22)
@@ -779,16 +851,16 @@ func repeatedTokenBytes16Log(count, byteCount int) core.Log {
 	putWordInt(data[base+12*abiWord:], arrayBase-base)
 	putWordInt(data[arrayBase:], count)
 	for i := range count {
-		head := headsBase + i*5*abiWord
+		head := elementsBase + i*elementSize
 		putWordInt(data[arrayOffsets+i*abiWord:], head-arrayOffsets)
-		offset := tailBase - head
-		putWordInt(data[head+abiWord:], offset)
-		putWordInt(data[head+2*abiWord:], offset)
-		putWordInt(data[head+4*abiWord:], offset)
-	}
-	putWordInt(data[tailBase:], byteCount)
-	for i := range byteCount {
-		data[tailBase+abiWord+i] = 0x5a
+		putWordInt(data[head+abiWord:], 5*abiWord)
+		putWordInt(data[head+2*abiWord:], 5*abiWord)
+		putWordInt(data[head+4*abiWord:], 5*abiWord)
+		value := head + 5*abiWord
+		putWordInt(data[value:], byteCount)
+		for j := range byteCount {
+			data[value+abiWord+j] = 0x5a
+		}
 	}
 	return core.Log{
 		Topics: []core.Hash{mustHash(TopicMessageSent16), topicHashUint64(22), topicHashUint64(33)},

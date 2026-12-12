@@ -187,30 +187,44 @@ func (d abiDecoder) dynamicBytes(wordOff, base int) ([]byte, error) {
 }
 
 func (d abiDecoder) dynamicBytesView(wordOff, base int) ([]byte, error) {
+	value, _, err := d.dynamicBytesSpan(wordOff, base)
+	return value, err
+}
+
+// dynamicBytesSpan reads the bytes value whose offset, relative to base, is
+// in the word at wordOff. It also returns where the value ends, padding
+// included.
+func (d abiDecoder) dynamicBytesSpan(wordOff, base int) (value []byte, end int, err error) {
 	off, err := d.relativeOffset(wordOff, base)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
+	return d.bytesAt(off)
+}
+
+// bytesAt reads the bytes value whose length word is at off, and returns it
+// with the end of its padding.
+func (d abiDecoder) bytesAt(off int) (value []byte, end int, err error) {
 	n, err := d.uint64(off)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	start := off + abiWord
 	// #nosec G115 -- the non-negative input length always fits uint64.
 	if start > len(d.data) || n > uint64(len(d.data)-start) {
-		return nil, fmt.Errorf("%w: byte length %d outside %d bytes", errABI, n, len(d.data))
+		return nil, 0, fmt.Errorf("%w: byte length %d outside %d bytes", errABI, n, len(d.data))
 	}
 	// #nosec G115 -- n is bounded by the remaining input length above.
-	end := start + int(n)
-	padded, ok := paddedSize(end)
+	valueEnd := start + int(n)
+	padded, ok := paddedSize(valueEnd)
 	if !ok || padded > len(d.data) {
-		return nil, fmt.Errorf("%w: padded bytes outside input", errABI)
+		return nil, 0, fmt.Errorf("%w: padded bytes outside input", errABI)
 	}
-	if !allZero(d.data[end:padded]) {
-		return nil, fmt.Errorf("%w: non-zero byte padding", errABI)
+	if !allZero(d.data[valueEnd:padded]) {
+		return nil, 0, fmt.Errorf("%w: non-zero byte padding", errABI)
 	}
 	d.mark(padded)
-	return d.data[start:end], nil
+	return d.data[start:valueEnd], padded, nil
 }
 
 func (d abiDecoder) array(wordOff, base, minWordsPerItem int) (start, count int, err error) {
@@ -248,49 +262,123 @@ func (d abiDecoder) staticArray(wordOff, base, wordsPerItem int) (start, count i
 }
 
 func (d abiDecoder) dynamicArrayElements(wordOff, base int) (elements []int, err error) {
+	elements, _, err = d.dynamicArray(wordOff, base)
+	return elements, err
+}
+
+// dynamicArray returns where the elements of an array located by offsets
+// begin, and where its offsets end.
+func (d abiDecoder) dynamicArray(wordOff, base int) (elements []int, offsetsEnd int, err error) {
 	start, count, err := d.array(wordOff, base, 1)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if start > len(d.data)-count*abiWord {
-		return nil, fmt.Errorf("%w: dynamic array head outside input", errABI)
+		return nil, 0, fmt.Errorf("%w: dynamic array head outside input", errABI)
 	}
 	elements = make([]int, count)
 	for i := range count {
 		elements[i], err = d.relativeOffset(start+i*abiWord, start)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
-	return elements, nil
+	return elements, start + count*abiWord, nil
 }
 
 var (
 	errTupleHeadOutside = errors.New("tuple head outside input")
-	errTupleHeadOrder   = errors.New("tuple heads overlap or are out of order")
+	errElementOrder     = errors.New("array elements overlap or are out of order")
 )
 
-// tupleArrayElements returns the head offsets of a dynamic array of tuples
-// whose heads are headWords long. Every head must lie inside the data, and
-// the heads must follow one another without overlapping, as abi.encode lays
-// them out. Refusing shared heads keeps the number of decoded elements, and so
-// the memory a decode allocates, proportional to the size of the log
-// (docs/spec/ARCHITECTURE.md 20.6).
-func (d abiDecoder) tupleArrayElements(wordOff, base, headWords int) ([]int, error) {
-	elements, err := d.dynamicArrayElements(wordOff, base)
+// Arrays that locate their elements by offsets must hold them in order and
+// apart: the first element begins at or after the end of the offsets, and
+// each of the others at or after the end of the one before it, counted with
+// its dynamic members and their padding (docs/spec/ARCHITECTURE.md 20.6).
+// Every element then has bytes of its own, so the number of elements, and
+// what a decode copies out of them, is bounded by the length of the input.
+
+// tupleArray is a dynamic array of tuples whose heads are headWords long.
+type tupleArray struct {
+	elements []int
+	headSize int
+}
+
+// tupleArray checks, before any element is decoded, that every head lies
+// inside the data and that the heads follow the offsets and one another
+// without overlapping. The caller decodes the elements in order and reports
+// the end of each through follows.
+func (d abiDecoder) tupleArray(wordOff, base, headWords int) (tupleArray, error) {
+	elements, next, err := d.dynamicArray(wordOff, base)
+	if err != nil {
+		return tupleArray{}, err
+	}
+	headSize := headWords * abiWord
+	for _, element := range elements {
+		if element < next {
+			return tupleArray{}, fmt.Errorf("%w: %w", errABI, errElementOrder)
+		}
+		if element > len(d.data)-headSize {
+			return tupleArray{}, fmt.Errorf("%w: %w", errABI, errTupleHeadOutside)
+		}
+		next = element + headSize
+	}
+	return tupleArray{elements: elements, headSize: headSize}, nil
+}
+
+// follows checks that element i+1, if any, begins at or after end, where
+// element i ends together with its dynamic members.
+func (a tupleArray) follows(i, end int) error {
+	if i+1 < len(a.elements) && a.elements[i+1] < end {
+		return fmt.Errorf("%w: %w", errABI, errElementOrder)
+	}
+	return nil
+}
+
+// elementEnd is the end of the element at base: the end of its head, or of
+// the furthest of its dynamic members.
+func (a tupleArray) elementEnd(base int, memberEnds ...int) int {
+	end := base + a.headSize
+	for _, memberEnd := range memberEnds {
+		end = max(end, memberEnd)
+	}
+	return end
+}
+
+// bytesArray reads an array of bytes. Each value begins at or after the end of
+// the one before it, the first at or after the end of the offsets. It returns
+// copies of the values when keep is set, and nothing otherwise.
+func (d abiDecoder) bytesArray(wordOff, base int, keep bool) ([][]byte, error) {
+	elements, next, err := d.dynamicArray(wordOff, base)
 	if err != nil {
 		return nil, err
 	}
-	headSize := headWords * abiWord
-	for i, element := range elements {
-		if element > len(d.data)-headSize {
-			return nil, fmt.Errorf("%w: %w", errABI, errTupleHeadOutside)
+	for _, off := range elements {
+		if off < next {
+			return nil, fmt.Errorf("%w: %w", errABI, errElementOrder)
 		}
-		if i != 0 && element < elements[i-1]+headSize {
-			return nil, fmt.Errorf("%w: %w", errABI, errTupleHeadOrder)
-		}
+		// A bytes value takes at least its length word.
+		next = off + abiWord
 	}
-	return elements, nil
+	var out [][]byte
+	if keep {
+		out = make([][]byte, len(elements))
+	}
+	next = 0
+	for i, off := range elements {
+		if off < next {
+			return nil, fmt.Errorf("%w: %w", errABI, errElementOrder)
+		}
+		value, end, err := d.bytesAt(off)
+		if err != nil {
+			return nil, err
+		}
+		if keep {
+			out[i] = bytes.Clone(value)
+		}
+		next = end
+	}
+	return out, nil
 }
 
 func (d abiDecoder) string(wordOff, base int) (string, error) {

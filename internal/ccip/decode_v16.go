@@ -145,28 +145,32 @@ func decodeMessage16(d abiDecoder, base int) (message16, error) {
 	// Word 11, feeValueJuels, is a uint256 that takes any value and is
 	// neither hashed nor kept; the head check of the caller places it
 	// inside the data.
-	elements, err := d.tupleArrayElements(base+12*abiWord, base, 5)
+	tokens, err := d.tupleArray(base+12*abiWord, base, 5)
 	if err != nil {
 		return m, err
 	}
-	if len(elements) != 0 {
-		m.tokens = make([]token16, len(elements))
+	if len(tokens.elements) != 0 {
+		m.tokens = make([]token16, len(tokens.elements))
 	}
-	for i, element := range elements {
+	for i, element := range tokens.elements {
 		t := &m.tokens[i]
 		if t.sourcePool, err = d.address(element); err != nil {
 			return m, err
 		}
-		if t.destinationToken, err = d.dynamicBytesView(element+abiWord, element); err != nil {
+		var destinationEnd, extraEnd, execEnd int
+		if t.destinationToken, destinationEnd, err = d.dynamicBytesSpan(element+abiWord, element); err != nil {
 			return m, err
 		}
-		if t.extraData, err = d.dynamicBytesView(element+2*abiWord, element); err != nil {
+		if t.extraData, extraEnd, err = d.dynamicBytesSpan(element+2*abiWord, element); err != nil {
 			return m, err
 		}
 		if t.amount, err = d.bigInt(element + 3*abiWord); err != nil {
 			return m, err
 		}
-		if t.destinationExecutionData, err = d.dynamicBytesView(element+4*abiWord, element); err != nil {
+		if t.destinationExecutionData, execEnd, err = d.dynamicBytesSpan(element+4*abiWord, element); err != nil {
+			return m, err
+		}
+		if err := tokens.follows(i, tokens.elementEnd(element, destinationEnd, extraEnd, execEnd)); err != nil {
 			return m, err
 		}
 	}
@@ -342,24 +346,22 @@ func decodeCommit16(log core.Log) (Event, error) {
 }
 
 func decodeRoots16(d abiDecoder, wordOff int, blessed bool) ([]MerkleRoot, error) {
-	elements, err := d.tupleArrayElements(wordOff, 0, 5)
+	array, err := d.tupleArray(wordOff, 0, 5)
 	if err != nil {
 		return nil, layoutError("Merkle roots", err)
 	}
-	roots := make([]MerkleRoot, len(elements))
-	retained := 0
-	for i, base := range elements {
+	roots := make([]MerkleRoot, len(array.elements))
+	for i, base := range array.elements {
 		source, err := d.uint64(base)
 		if err != nil {
 			return nil, layoutError("root source selector", err)
 		}
-		onRampView, err := d.dynamicBytesView(base+abiWord, base)
+		onRampView, onRampEnd, err := d.dynamicBytesSpan(base+abiWord, base)
 		if err != nil {
 			return nil, layoutError("root OnRamp", err)
 		}
-		retained += len(onRampView)
-		if retained > 4*len(d.data) {
-			return nil, decodeErr(ReasonLayout, "decoded roots exceed input allocation budget")
+		if err := array.follows(i, array.elementEnd(base, onRampEnd)); err != nil {
+			return nil, layoutError("Merkle roots", err)
 		}
 		onRamp := bytes.Clone(onRampView)
 		minSeq, err := d.sequence(base + 2*abiWord)

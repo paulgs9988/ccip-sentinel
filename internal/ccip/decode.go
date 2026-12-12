@@ -134,12 +134,12 @@ func decodeSend20(log core.Log) (Event, error) {
 }
 
 func decodeReceipts(d abiDecoder, wordOff int) (*big.Int, error) {
-	elements, err := d.tupleArrayElements(wordOff, 0, 5)
+	receipts, err := d.tupleArray(wordOff, 0, 5)
 	if err != nil {
 		return nil, err
 	}
 	total := new(big.Int)
-	for _, base := range elements {
+	for i, base := range receipts.elements {
 		if _, err := d.address(base); err != nil {
 			return nil, err
 		}
@@ -153,7 +153,11 @@ func decodeReceipts(d abiDecoder, wordOff int) (*big.Int, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, err := d.dynamicBytesView(base+4*abiWord, base); err != nil {
+		_, extraArgsEnd, err := d.dynamicBytesSpan(base+4*abiWord, base)
+		if err != nil {
+			return nil, err
+		}
+		if err := receipts.follows(i, receipts.elementEnd(base, extraArgsEnd)); err != nil {
 			return nil, err
 		}
 		total.Add(total, amount)
@@ -165,30 +169,8 @@ func decodeReceipts(d abiDecoder, wordOff int) (*big.Int, error) {
 }
 
 func validateBytesArray(d abiDecoder, wordOff, base int) error {
-	elements, err := d.dynamicArrayElements(wordOff, base)
-	if err != nil {
-		return err
-	}
-	for _, off := range elements {
-		// An array element offset points directly to the bytes length word.
-		n, err := d.uint64(off)
-		if err != nil {
-			return err
-		}
-		start := off + abiWord
-		// #nosec G115 -- the non-negative input length always fits uint64.
-		if start > len(d.data) || n > uint64(len(d.data)-start) {
-			return fmt.Errorf("%w: bytes array element outside input", errABI)
-		}
-		// #nosec G115 -- n is bounded by the remaining input length above.
-		end := start + int(n)
-		padded, ok := paddedSize(end)
-		if !ok || padded > len(d.data) || !allZero(d.data[end:padded]) {
-			return fmt.Errorf("%w: bytes array element padding", errABI)
-		}
-		d.mark(padded)
-	}
-	return nil
+	_, err := d.bytesArray(wordOff, base, false)
+	return err
 }
 
 // ParseRequestedFinality applies the MessageV1 finality classification.

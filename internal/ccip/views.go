@@ -1,11 +1,12 @@
 package ccip
 
 import (
-	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 )
@@ -144,7 +145,14 @@ func IsCursedSubjectCall(selector core.ChainSelector) []byte {
 	return out
 }
 
+// DecodeTypeAndVersionReturn decodes the answer. Malformed data gives a *DecodeError with reason
+// layout.
 func DecodeTypeAndVersionReturn(data []byte) (string, error) {
+	v, err := decodeTypeAndVersionReturn(data)
+	return v, viewError("typeAndVersion", err)
+}
+
+func decodeTypeAndVersionReturn(data []byte) (string, error) {
 	d := abiDecoder{data: data}
 	value, err := d.string(0, 0)
 	if err != nil {
@@ -186,7 +194,9 @@ func ClassifyTypeAndVersion(data []byte, role ContractRole) TypeAndVersion {
 func ParseTypeAndVersion(value string) TypeAndVersion {
 	out := TypeAndVersion{Raw: value}
 	typeName, version, ok := strings.Cut(value, " ")
-	if !ok || typeName == "" || version == "" || strings.Contains(version, " ") {
+	// The type precedes the first space and the version follows it; a version
+	// that holds white space of any kind does not parse (21.1 step 4).
+	if !ok || typeName == "" || version == "" || strings.ContainsFunc(version, unicode.IsSpace) {
 		out.Reason = UnsupportedUnreadable
 		return out
 	}
@@ -299,7 +309,14 @@ func ClassifyFeeQuoterTypeAndVersion(data []byte, rampFamily core.MessageVersion
 	return parsed
 }
 
+// DecodeGetOffRampsReturn decodes the answer. Malformed data gives a *DecodeError with reason
+// layout.
 func DecodeGetOffRampsReturn(data []byte) ([]OffRampRef, error) {
+	v, err := decodeGetOffRampsReturn(data)
+	return v, viewError("getOffRamps", err)
+}
+
+func decodeGetOffRampsReturn(data []byte) ([]OffRampRef, error) {
 	d := abiDecoder{data: data}
 	start, count, err := d.staticArray(0, 0, 2)
 	if err != nil {
@@ -324,7 +341,14 @@ func DecodeGetOffRampsReturn(data []byte) ([]OffRampRef, error) {
 	return out, nil
 }
 
+// DecodeAddressReturn decodes the answer. Malformed data gives a *DecodeError with reason
+// layout.
 func DecodeAddressReturn(data []byte) (core.Address, error) {
+	v, err := decodeAddressReturn(data)
+	return v, viewError("address", err)
+}
+
+func decodeAddressReturn(data []byte) (core.Address, error) {
 	if len(data) != abiWord {
 		return core.Address{}, fmt.Errorf("%w: address return is %d bytes", errABI, len(data))
 	}
@@ -334,7 +358,14 @@ func DecodeAddressReturn(data []byte) (core.Address, error) {
 func DecodeGetOnRampReturn(data []byte) (core.Address, error)   { return DecodeAddressReturn(data) }
 func DecodeGetArmProxyReturn(data []byte) (core.Address, error) { return DecodeAddressReturn(data) }
 
+// DecodeStaticConfigReturn decodes the answer. Malformed data gives a *DecodeError with reason
+// layout.
 func DecodeStaticConfigReturn(data []byte, family core.MessageVersion, role ContractRole) (StaticConfig, error) {
+	v, err := decodeStaticConfigReturn(data, family, role)
+	return v, viewError("static config", err)
+}
+
+func decodeStaticConfigReturn(data []byte, family core.MessageVersion, role ContractRole) (StaticConfig, error) {
 	d := abiDecoder{data: data}
 	var words, rmnWord int
 	switch {
@@ -395,7 +426,14 @@ func DecodeStaticConfigReturn(data []byte, family core.MessageVersion, role Cont
 	return StaticConfig{ChainSelector: core.ChainSelector(selector), RMNRemote: rmn}, nil
 }
 
+// DecodeOnRampDynamicConfigReturn decodes the answer. Malformed data gives a *DecodeError with reason
+// layout.
 func DecodeOnRampDynamicConfigReturn(data []byte, family core.MessageVersion) (DynamicConfig, error) {
+	v, err := decodeOnRampDynamicConfigReturn(data, family)
+	return v, viewError("OnRamp dynamic config", err)
+}
+
+func decodeOnRampDynamicConfigReturn(data []byte, family core.MessageVersion) (DynamicConfig, error) {
 	d := abiDecoder{data: data}
 	words := 0
 	switch family {
@@ -424,7 +462,14 @@ func DecodeOnRampDynamicConfigReturn(data []byte, family core.MessageVersion) (D
 	return DynamicConfig{FeeQuoter: feeQuoter}, nil
 }
 
+// DecodeOffRampDynamicConfig16Return decodes the answer. Malformed data gives a *DecodeError with reason
+// layout.
 func DecodeOffRampDynamicConfig16Return(data []byte) (DynamicConfig, error) {
+	v, err := decodeOffRampDynamicConfig16Return(data)
+	return v, viewError("OffRamp dynamic config", err)
+}
+
+func decodeOffRampDynamicConfig16Return(data []byte) (DynamicConfig, error) {
 	if len(data) != 3*abiWord {
 		return DynamicConfig{}, fmt.Errorf("%w: OffRamp dynamic config is %d bytes", errABI, len(data))
 	}
@@ -443,7 +488,14 @@ func DecodeOffRampDynamicConfig16Return(data []byte) (DynamicConfig, error) {
 	return DynamicConfig{FeeQuoter: feeQuoter, PermissionLessExecutionThresholdSeconds: threshold}, nil
 }
 
+// DecodeOnRampDestChainConfigReturn decodes the answer. Malformed data gives a *DecodeError with reason
+// layout.
 func DecodeOnRampDestChainConfigReturn(data []byte, family core.MessageVersion) (core.Address, error) {
+	v, err := decodeOnRampDestChainConfigReturn(data, family)
+	return v, viewError("OnRamp destination config", err)
+}
+
+func decodeOnRampDestChainConfigReturn(data []byte, family core.MessageVersion) (core.Address, error) {
 	d := abiDecoder{data: data}
 	switch family {
 	case core.Version16:
@@ -505,14 +557,28 @@ func DecodeOnRampDestChainConfigReturn(data []byte, family core.MessageVersion) 
 	}
 }
 
+// DecodeFeeQuoterDestChainConfigReturn decodes the answer. Malformed data gives a *DecodeError with reason
+// layout.
 func DecodeFeeQuoterDestChainConfigReturn(data []byte) (bool, error) {
+	v, err := decodeFeeQuoterDestChainConfigReturn(data)
+	return v, viewError("FeeQuoter destination config", err)
+}
+
+func decodeFeeQuoterDestChainConfigReturn(data []byte) (bool, error) {
 	if len(data) == 0 || len(data)%abiWord != 0 {
 		return false, fmt.Errorf("%w: FeeQuoter answer is not whole words", errABI)
 	}
 	return (abiDecoder{data: data}).boolean(0)
 }
 
+// DecodeOffRampSourceChainConfigReturn decodes the answer. Malformed data gives a *DecodeError with reason
+// layout.
 func DecodeOffRampSourceChainConfigReturn(data []byte, family core.MessageVersion) (OffRampSourceConfig, error) {
+	v, err := decodeOffRampSourceChainConfigReturn(data, family)
+	return v, viewError("OffRamp source config", err)
+}
+
+func decodeOffRampSourceChainConfigReturn(data []byte, family core.MessageVersion) (OffRampSourceConfig, error) {
 	d := abiDecoder{data: data}
 	base, err := d.relativeOffset(0, 0)
 	if err != nil {
@@ -564,31 +630,7 @@ func DecodeOffRampSourceChainConfigReturn(data []byte, family core.MessageVersio
 }
 
 func decodeBytesArray(d abiDecoder, wordOff, base int) ([][]byte, error) {
-	elements, err := d.dynamicArrayElements(wordOff, base)
-	if err != nil {
-		return nil, err
-	}
-	out := make([][]byte, len(elements))
-	for i, off := range elements {
-		n, err := d.uint64(off)
-		if err != nil {
-			return nil, err
-		}
-		start := off + abiWord
-		// #nosec G115 -- the non-negative input length always fits uint64.
-		if start > len(d.data) || n > uint64(len(d.data)-start) {
-			return nil, fmt.Errorf("%w: bytes array element outside input", errABI)
-		}
-		// #nosec G115 -- n is bounded by the remaining input length above.
-		end := start + int(n)
-		padded, ok := paddedSize(end)
-		if !ok || padded > len(d.data) || !allZero(d.data[end:padded]) {
-			return nil, fmt.Errorf("%w: bytes array element padding", errABI)
-		}
-		d.mark(padded)
-		out[i] = bytes.Clone(d.data[start:end])
-	}
-	return out, nil
+	return d.bytesArray(wordOff, base, true)
 }
 
 func validateAddressArray(d abiDecoder, wordOff, base int) error {
@@ -604,9 +646,26 @@ func validateAddressArray(d abiDecoder, wordOff, base int) error {
 	return nil
 }
 
+// DecodeIsCursedReturn decodes the answer. Malformed data gives a *DecodeError with reason
+// layout.
 func DecodeIsCursedReturn(data []byte) (bool, error) {
+	v, err := decodeIsCursedReturn(data)
+	return v, viewError("isCursed", err)
+}
+
+func decodeIsCursedReturn(data []byte) (bool, error) {
 	if len(data) != abiWord {
 		return false, fmt.Errorf("%w: curse answer is %d bytes", errABI, len(data))
 	}
 	return (abiDecoder{data: data}).boolean(0)
+}
+
+// viewError gives malformed return or call data the reason layout. An error
+// about the arguments, such as a family without a layout, is returned as it
+// is.
+func viewError(what string, err error) error {
+	if err == nil || !errors.Is(err, errABI) {
+		return err
+	}
+	return layoutError(what, err)
 }
