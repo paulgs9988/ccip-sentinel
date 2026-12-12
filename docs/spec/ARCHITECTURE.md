@@ -1254,6 +1254,11 @@ chains (31). `sentinel_chain_reorgs_total` and
 events. The depth histogram takes ordinary reorganisations only. An observation that ends because its context was
 cancelled is not counted.
 
+A gauge that describes work a process does under a lease is exported by that process only while it does the work:
+the position, lag and span of a chain's ingestion, and the health, circuit and head of its providers. When the run
+ends the values are removed, so that a former holder does not go on reporting its last ones beside the current
+holder's. Counters stay.
+
 The metrics endpoint serves what it can. A collector that reads the database can fail while the database is down,
 which is when the other metrics of the process are needed most: the endpoint's handler continues past a collector
 that fails (`promhttp.HandlerOpts.ErrorHandling` is `ContinueOnError`), so such a failure costs that collector's
