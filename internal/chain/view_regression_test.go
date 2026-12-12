@@ -256,6 +256,88 @@ func TestViewNotBehindReturnsUpstreamFinalizedAboveTheStoredTip(t *testing.T) {
 	}
 }
 
+func TestViewRejectsFinalizedTagThatContradictsStoredBlockAfterMatch(t *testing.T) {
+	for _, behind := range []bool{false, true} {
+		name := "not_behind"
+		if behind {
+			name = "behind"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+			headers := mineHeaders(f.chain, 10)
+			recordPosition(t, f, headers[10], headers[2], nil)
+			appendWindow(t, f, headers[8], headers[10])
+			base := f.chain.Client()
+			contradictory := headers[8]
+			contradictory.Hash[0] ^= 0xff
+			client := &overriddenClient{ChainClient: base}
+			client.byTag = func(ctx context.Context, tag core.BlockTag) (core.Header, error) {
+				switch tag {
+				case core.TagLatest:
+					if behind {
+						return headers[9], nil
+					}
+				case core.TagFinalized:
+					return contradictory, nil
+				case core.TagSafe:
+				}
+				return base.HeaderByTag(ctx, tag)
+			}
+
+			assertObserveKind(t, f.view, client, core.KindInconsistent)
+		})
+	}
+}
+
+func TestViewAcceptsContradictoryFinalizedTagAtHeightWithoutStoredBlock(t *testing.T) {
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+	headers := mineHeaders(f.chain, 10)
+	recordPosition(t, f, headers[10], headers[2], nil)
+	appendWindow(t, f, headers[8], headers[10])
+	base := f.chain.Client()
+	contradictory := headers[9]
+	contradictory.Hash[0] ^= 0xff
+	client := &overriddenClient{ChainClient: base}
+	client.byTag = func(ctx context.Context, tag core.BlockTag) (core.Header, error) {
+		if tag == core.TagFinalized {
+			return contradictory, nil
+		}
+		return base.HeaderByTag(ctx, tag)
+	}
+
+	observation := requireObservation(t, f.view, client)
+	if observation.Reorg != nil || observation.Finalized != contradictory {
+		t.Fatalf("observation = %#v, want contradictory finalized tag accepted because height 9 is not stored", observation)
+	}
+}
+
+func TestViewReportsFinalReorganizationBeyondFinalityBeforePostMatchCheck(t *testing.T) {
+	t.Run("step_3_same_height", func(t *testing.T) {
+		f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+		headers := mineHeaders(f.chain, 10)
+		recordPosition(t, f, headers[10], headers[2], nil)
+		appendWindow(t, f, headers[8], headers[10])
+		f.chain.ReorgFinalized(9, emptyBlocks(9)...)
+		f.chain.SetFinalized(2)
+
+		observation := requireObservation(t, f.view, f.chain.Client())
+		assertBeyondFinality(t, observation.Reorg, headers[2].Ref(),
+			[]core.BlockRef{headers[2].Ref(), headers[8].Ref(), headers[10].Ref()}, headers[10].Ref(), 9)
+	})
+	t.Run("step_7_fallback", func(t *testing.T) {
+		f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+		headers := mineHeaders(f.chain, 10)
+		recordPosition(t, f, headers[10], headers[2], nil)
+		appendWindow(t, f, headers[8], headers[10])
+		f.chain.ReorgFinalized(9, emptyBlocks(9)...)
+		f.chain.SetFinalized(4)
+
+		observation := requireObservation(t, f.view, f.chain.Client())
+		assertBeyondFinality(t, observation.Reorg, headers[2].Ref(),
+			[]core.BlockRef{headers[2].Ref(), headers[8].Ref(), headers[10].Ref()}, headers[10].Ref(), 9)
+	})
+}
+
 func TestViewChecksRecordedFinalizedWhenHeadIsExactlyAtItsHeight(t *testing.T) {
 	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
 	headers := mineHeaders(f.chain, 5)

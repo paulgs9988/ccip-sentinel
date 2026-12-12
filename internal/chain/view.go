@@ -241,6 +241,9 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 		return core.Observation{}, err
 	}
 	if upstreamComparison.Hash == comparison.Hash {
+		if err := v.checkMatchedFinalized(ctx, comparison, reportedFinalized); err != nil {
+			return core.Observation{}, err
+		}
 		matched := comparison.Ref()
 		v.restrictBehindFinalized(&observation, behind, reportedFinalized, recordedFinalized, &matched)
 		return observation, nil
@@ -274,6 +277,58 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 	}
 	v.restrictBehindFinalized(&observation, behind, reportedFinalized, recordedFinalized, matched)
 	return observation, nil
+}
+
+// checkMatchedFinalized applies the consistency check after section 6.3
+// steps 5 and 6. Once a stored block matched, every stored block beneath it
+// is on the chain served by number. A different hash from the finalized tag
+// at one of those stored heights therefore contradicts that match.
+func (v *View) checkMatchedFinalized(
+	ctx context.Context,
+	matched core.Header,
+	reportedFinalized core.Header,
+) error {
+	if reportedFinalized.Number > matched.Number {
+		return nil
+	}
+	if reportedFinalized.Number == matched.Number {
+		if reportedFinalized.Hash != matched.Hash {
+			return finalizedStoredMismatch(reportedFinalized, matched)
+		}
+		return nil
+	}
+
+	below := matched.Number
+	for {
+		stored, err := v.window.Descending(ctx, v.chain, below, v.config.WalkBatchSize)
+		if err != nil {
+			return err
+		}
+		if err := validateStoredDescending(stored, below); err != nil {
+			return err
+		}
+		if len(stored) == 0 {
+			return nil
+		}
+		for _, header := range stored {
+			switch {
+			case header.Number == reportedFinalized.Number:
+				if header.Hash != reportedFinalized.Hash {
+					return finalizedStoredMismatch(reportedFinalized, header)
+				}
+				return nil
+			case header.Number < reportedFinalized.Number:
+				return nil
+			}
+		}
+		below = stored[len(stored)-1].Number
+	}
+}
+
+func finalizedStoredMismatch(reported, stored core.Header) error {
+	return core.Errorf(core.KindInconsistent, "chain.view.observe",
+		"finalized tag and stored block disagree at height %d: finalized %s, stored %s",
+		reported.Number, reported.Hash, stored.Hash)
 }
 
 // restrictBehindFinalized applies the last rule of docs/spec/ARCHITECTURE.md

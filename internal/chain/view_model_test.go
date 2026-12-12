@@ -299,6 +299,7 @@ type modelTruth struct {
 	served             map[uint64]core.Header
 	matched            *core.BlockRef
 	reorg              *core.Reorg
+	inconsistent       bool
 }
 
 func modelObservationClient(t *testing.T, client *testkit.Upstream, step int) core.ChainClient {
@@ -444,6 +445,15 @@ func captureModelTruth(
 		if truth.served[candidate.Number].Hash == candidate.Hash {
 			matched := candidate.Ref()
 			truth.matched = &matched
+			for i := comparison; i >= 0; i-- {
+				if truth.stored[i].Number < reported.Number {
+					break
+				}
+				if truth.stored[i].Number == reported.Number && truth.stored[i].Hash != reported.Hash {
+					truth.inconsistent = true
+					return truth
+				}
+			}
 		} else {
 			ancestor := -1
 			for i := comparison - 1; i >= 0; i-- {
@@ -471,6 +481,47 @@ func captureModelTruth(
 		truth.finalized = *truth.recorded
 	}
 	return truth
+}
+
+func TestViewModelOracleChecksFinalizedContradictionOnlyAtStoredHeightAfterMatch(t *testing.T) {
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+	headers := mineHeaders(f.chain, 10)
+	recordPosition(t, f, headers[10], headers[2], nil)
+	appendWindow(t, f, headers[8], headers[10])
+	base := f.chain.Client()
+
+	for _, tc := range []struct {
+		name         string
+		height       int
+		inconsistent bool
+	}{
+		{name: "stored height", height: 8, inconsistent: true},
+		{name: "unstored height", height: 9, inconsistent: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contradictory := headers[tc.height]
+			contradictory.Hash[0] ^= 0xff
+			client := &overriddenClient{ChainClient: base}
+			client.byTag = func(ctx context.Context, tag core.BlockTag) (core.Header, error) {
+				if tag == core.TagFinalized {
+					return contradictory, nil
+				}
+				return base.HeaderByTag(ctx, tag)
+			}
+
+			truth := captureModelTruth(t, f, client, core.FinalityPolicy{Mode: core.FinalityByTag})
+			if truth.inconsistent != tc.inconsistent {
+				t.Fatalf("model inconsistent = %v, want %v", truth.inconsistent, tc.inconsistent)
+			}
+			_, err := f.view.Observe(context.Background(), client)
+			if tc.inconsistent && core.KindOf(err) != core.KindInconsistent {
+				t.Fatalf("Observe() error = %v, want KindInconsistent", err)
+			}
+			if !tc.inconsistent && err != nil {
+				t.Fatalf("Observe() error = %v, model accepts finalized height without a stored block", err)
+			}
+		})
+	}
 }
 
 func (truth modelTruth) ordinaryReorg(f viewFixture) *core.Reorg {

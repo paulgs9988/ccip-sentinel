@@ -48,13 +48,16 @@ type differentialExpectation struct {
 	restricted bool
 	// safeRaised says that the safe block was below the finalized block.
 	safeRaised bool
+	// inconsistent is the post-match contradiction in the paragraph after
+	// step 7: the finalized tag names another hash at a stored height.
+	inconsistent bool
 }
 
 type differentialOracle struct {
 	t      *testing.T
 	f      viewFixture
 	policy core.FinalityPolicy
-	client *testkit.Upstream
+	client core.ChainClient
 }
 
 func (o differentialOracle) at(number uint64) (core.Header, bool) {
@@ -81,7 +84,11 @@ func (o differentialOracle) tag(tag core.BlockTag) core.Header {
 func (o differentialOracle) reportedFinalized(head core.Header) core.Header {
 	target := uint64(0)
 	if o.policy.Mode == core.FinalityByTag {
-		if tagged := o.tag(core.TagFinalized); tagged.Number > o.policy.TagOffset {
+		tagged := o.tag(core.TagFinalized)
+		if o.policy.TagOffset == 0 {
+			return tagged
+		}
+		if tagged.Number > o.policy.TagOffset {
 			target = tagged.Number - o.policy.TagOffset
 		}
 	} else if head.Number > o.policy.Depth {
@@ -210,6 +217,15 @@ func (o differentialOracle) expect(
 	if upstream, ok := o.at(stored[comparison].Number); ok && upstream.Hash == stored[comparison].Hash {
 		matched := stored[comparison].Ref()
 		fromBehind(&matched)
+		for i := comparison; i >= 0; i-- {
+			if stored[i].Number < reported.Number {
+				break
+			}
+			if stored[i].Number == reported.Number && stored[i].Hash != reported.Hash {
+				result.inconsistent = true
+				break
+			}
+		}
 		return result
 	}
 	// Step 7.
@@ -236,6 +252,48 @@ func (o differentialOracle) expect(
 	}
 	fromBehind(&recorded)
 	return result
+}
+
+func TestViewDifferentialOracleRejectsFinalizedContradictionAfterMatch(t *testing.T) {
+	for _, behind := range []bool{false, true} {
+		name := "not_behind"
+		if behind {
+			name = "behind"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+			headers := mineHeaders(f.chain, 10)
+			recordPosition(t, f, headers[10], headers[2], nil)
+			appendWindow(t, f, headers[8], headers[10])
+			base := f.chain.Client()
+			contradictory := headers[8]
+			contradictory.Hash[0] ^= 0xff
+			client := &overriddenClient{ChainClient: base}
+			client.byTag = func(ctx context.Context, tag core.BlockTag) (core.Header, error) {
+				switch tag {
+				case core.TagLatest:
+					if behind {
+						return headers[9], nil
+					}
+				case core.TagFinalized:
+					return contradictory, nil
+				case core.TagSafe:
+				}
+				return base.HeaderByTag(ctx, tag)
+			}
+
+			position, known, err := f.store.Position(context.Background(), f.chainID)
+			if err != nil {
+				t.Fatalf("Position(): %v", err)
+			}
+			stored := canonicalHeaders(t, f.pool, f.chainID)
+			oracle := differentialOracle{t: t, f: f, policy: core.FinalityPolicy{Mode: core.FinalityByTag}, client: client}
+			if want := oracle.expect(position, known, stored); !want.inconsistent {
+				t.Fatal("differential oracle accepted contradictory finalized tag at a matched stored height")
+			}
+			assertObserveKind(t, f.view, client, core.KindInconsistent)
+		})
+	}
 }
 
 // blockTree holds every block the scripted chain ever had, by hash.
