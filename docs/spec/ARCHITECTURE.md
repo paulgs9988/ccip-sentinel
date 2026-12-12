@@ -1525,7 +1525,8 @@ of its view calls go to one pinned provider and are made at one block, that prov
 single state of the chain.
 
 1. `Router.typeAndVersion()`. The type must be `Router`.
-2. `Router.getOffRamps()` gives pairs of source selector and OffRamp. Several OffRamps can serve one source.
+2. `Router.getOffRamps()` gives pairs of source selector and OffRamp. Several OffRamps can serve one source. A pair
+   with the zero address names no contract and is skipped.
 3. `Router.getOnRamp(selector)` for every candidate destination: the **watched selectors** (the selectors of the other
    configured chains and the chain's configured `remoteSelectors`) and every source selector that step 2 returned,
    since lanes usually exist in both directions. The zero address means that there is no lane.
@@ -1533,7 +1534,10 @@ single state of the chain.
    for the role in which the Router named the address: `OnRamp` for an address that `getOnRamp` returned, `OffRamp`
    for one in the list of `getOffRamps`. A number is decimal digits without a leading zero. The suffix is whatever
    follows the first `-` after the patch number, and is not empty: `1.6.2-beta-1` parses, `01.6.0` and `1.6.0-` do
-   not.
+   not. An address has one row and so one role. One that the Router names in both roles is judged once, in the role
+   its own type names, and in the role of step 2 when its type names neither; its naming in the other role is
+   logged and otherwise ignored. A Router that does this was configured wrongly, and the service neither stops
+   following a ramp for it nor fails the discovery.
 
    | Type and version | Result |
    |---|---|
@@ -1554,7 +1558,11 @@ single state of the chain.
    `FeeQuoter 2.0.x` for a 1.6 OnRamp, whose `getValidatedFee` both have. The address is then kept on the OnRamp's
    row. In every other case it is left empty and the FeeQuoter's answer in 21.3 is unknown.
 7. `Router.getArmProxy()`: the contract the Router itself asks about a global curse. It is kept on the Router's row;
-   a failed call leaves it empty.
+   a call that reverts, or an answer that does not decode, leaves it empty.
+
+In steps 5 to 7 only an answer of the contract decides: a revert, or data that does not decode. A call that could not
+be made (no provider, a timeout, a block the provider no longer serves) fails the discovery as a whole, as in the
+steps before, and nothing is stored from it: a partial discovery would overwrite what is known with nothing.
 
 The result is stored in `contracts` (one row per address: role, family, the reported type and version, and what steps
 5 to 7 kept) and `lane_contracts` (one row per chain, role, remote selector and address). A pair the Router no longer
@@ -1567,7 +1575,8 @@ an OffRamp of its own, and the OffRamp accepts a message only if its id equals a
 address (`docs/research/chainlink-ccip.md`, claims 11 and 32; claim 32 was read from the 1.5 release at its tag, which
 is not among the checkouts the research pins, and the 1.5 bindings that are pinned show only that an OffRamp's static
 configuration names one OnRamp). Any other reason opens the incident
-`unsupported_contract`, which resolves when a later discovery no longer finds the contract. An OffRamp of a kind the
+`unsupported_contract`, which resolves when a later discovery no longer finds the contract, or finds it supported.
+An OffRamp of a kind the
 service does not know may well execute messages it follows, where it cannot see them: while the Router names one, the
 messages of its lanes are not judged late (25.1).
 
@@ -1624,11 +1633,16 @@ names. They are treated as discovered and confirmed, except that steps 4 and 5 o
 
 A chain's log filter is the addresses of all supported ramps with a confirmed pair, active or not, with the five
 topics of 20.1. Discovery never removes an address: an execution can still arrive on an OffRamp after the Router
-stopped naming it.
+stopped naming it. Nor does it take back a classification. Once a pair of a ramp is confirmed, the ramp stays
+supported, with the family and the static configuration it was confirmed with, whatever it answers later; a later
+answer that would classify it otherwise is logged. What a later discovery does refresh on such a ramp is what can
+change by design, its dynamic configuration (step 6 of 21.1, and 21.3).
 
 When the set changes, the chain's engine run ends and the next one starts with the new filter (7.5), which back-fills
 the history of the new addresses. While the set is empty the chain has no engine: its status stays `unknown`, with
-the reason.
+the reason. No engine is there to record it, so the registry does, through `core.BlockWindowWriter.SetStatus` and
+under the fence: the Router could not be validated, no supported ramp was found, or the first pair is not confirmed
+yet. Every failed discovery and every failed read of lane status is logged with its error kind.
 
 The history of a new address is read from the first block of the live stream, which can lie before the block in
 which the Router first named the ramp. What the address emitted then is read as what it emits now: the service takes
