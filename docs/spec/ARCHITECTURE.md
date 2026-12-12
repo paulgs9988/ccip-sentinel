@@ -2854,9 +2854,15 @@ Validation reports every problem it finds, not the first.
   only (6.1).
 - Every interval, timeout, period, lookback and threshold is a duration above zero, and every limit, batch size,
   span, count of workers or attempts, rate, burst and concurrency is at least one. A zero would stop the work the
-  value bounds, not bound it. The two exceptions are values for which zero has a meaning: `headStallAfter` (zero
-  switches the rule off) and `tagOffset`. `ingest.initialSpan` is at most `ingest.maxSpan`, and
-  `lifecycle.maxObservationGap` is at least twice the largest poll interval of the configured chains (22.3).
+  value bounds, not bound it. The exceptions are values for which zero has a meaning: `headStallAfter` (zero
+  switches the rule off), `tagOffset`, and `rpc.historyFloorSlack` (no slack: every refusal of an old block counts
+  as a history limit). A rate is a finite number. `maxRange`, of the pool or of a provider, has no default: left
+  out, there is no known limit, and a value given is at least one. `ingest.initialSpan` is at most
+  `ingest.maxSpan`, and `lifecycle.maxObservationGap` is at least twice the largest poll interval of the configured
+  chains (22.3).
+- A file holds one YAML document. Anchors, aliases and merge keys are refused: the format needs none of them.
+- A literal `url` has no fragment, and `hideHost` is accepted only next to `urlEnv`: a host that must stay out of
+  logs cannot be written into the file (5.2).
 - A chain needs at least one provider that is not optional, or one optional provider whose variable is set.
 - For every lane, `delayedAfter` is at least one minute and at most `stalledAfter`. `alert.delayedLookback` is longer
   than every `stalledAfter`, `alert.failedLookback` longer than `alert.failedAfter`, and `alert.commitLookback` longer
