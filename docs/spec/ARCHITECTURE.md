@@ -1455,6 +1455,10 @@ Decoding is strict, because every value becomes a row that other conclusions are
   have zero bytes above its width.
 - A dynamic value is padded with zero bytes to a whole word, and the data holds nothing after the furthest part its
   layout reaches. Bytes left over are refused for every event alike.
+- The elements of an array of tuples lie inside the data, each after the one before it, and no two share bytes. An
+  encoding whose offsets name one element twice, or go back, is refused, although a lenient reader could follow it:
+  no encoder writes one, and it is how a short log could be made to stand for a long one. The cost of reading a log
+  is thereby bounded by its length.
 - Sequence numbers above `2^63 - 1` are refused: they are stored as signed 64-bit integers, and no lane will reach
   them.
 - No input makes the decoder panic, read outside the log, or allocate more than a small multiple of the log's size.
@@ -1544,7 +1548,8 @@ single state of the chain.
    since lanes usually exist in both directions. The zero address means that there is no lane.
 4. `typeAndVersion()` of every ramp found, parsed as `<Type> <major>.<minor>.<patch>[-suffix]`. The type is judged
    for the role in which the Router named the address: `OnRamp` for an address that `getOnRamp` returned, `OffRamp`
-   for one in the list of `getOffRamps`. A number is decimal digits without a leading zero. The suffix is whatever
+   for one in the list of `getOffRamps`. A number is decimal digits without a leading zero, and one that does not
+   fit in 64 bits does not parse. The suffix is whatever
    follows the first `-` after the patch number, and is not empty: `1.6.2-beta-1` parses, `01.6.0` and `1.6.0-` do
    not. An address has one row and so one role. One that the Router names in both roles is judged once, in the role
    its own type names, and in the role of step 2 when its type names neither; its naming in the other role is
