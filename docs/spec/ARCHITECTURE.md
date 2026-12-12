@@ -1538,7 +1538,8 @@ single state of the chain.
 
 5. `getStaticConfig()` of every supported ramp. Its first field, the ramp's own chain selector, must equal the selector
    configured for the chain; otherwise the ramp is unsupported (reason `selector_mismatch`), because the configuration
-   and the chain disagree about which chain this is. The field `rmnRemote` is kept: it is the contract this ramp asks
+   and the chain disagree about which chain this is. A call that reverts, or an answer that does not decode, makes
+   the ramp unsupported with reason `unreadable`. The field `rmnRemote` is kept: it is the contract this ramp asks
    about curses (21.3).
 6. `getDynamicConfig()` of every supported OnRamp. Its first field is the FeeQuoter the ramp asks for the fee of a
    send, in both families. `typeAndVersion()` of the FeeQuoter must name one the ramp can call: `FeeQuoter 2.0.x` for
@@ -1632,7 +1633,9 @@ decode are stored as CCIP events. The service has no means to tell, and this is 
 stored that way is not judged late unless it was sent after the destination's coverage began (25.1).
 
 If the Router cannot be validated (step 1), the chain does not start either: its status stays `unknown` with the
-reason, and discovery is retried with backoff. If a later discovery fails, the stored set stays in use, and the
+reason, and discovery is tried again every `registry.RefreshInterval`: the provider pool has already retried each
+call with backoff (5.2), so the registry adds none of its own, and a failed read of lane status is likewise tried
+again at the next `registry.StatusInterval`. If a later discovery fails, the stored set stays in use, and the
 record of the last read of the list (21.1) grows old with it.
 
 ### 21.3 Lane status
@@ -2410,16 +2413,23 @@ apply.
 
 `head_stalled` is the one rule that compares a chain's clock with the service's own, and it is wrong by whatever the
 service's clock is wrong: a clock that runs ahead by more than `HeadStallAfter` opens the incident on every chain at
-once, which is how to recognise it. The rule is `unknown`, not clear, while the chain's status is `degraded` or
-`halted`, because then it is the service that is not looking. It is switched off for chains that produce blocks only
-on demand (section 24).
+once, which is how to recognise it. The rule is `unknown`, not clear, while the chain's status is anything but
+`live`: degraded or halted, catching up, or without a live stream. Then it is the service that is not looking, and an
+old recorded head says nothing about the chain. It is switched off for chains that produce blocks only on demand
+(section 24).
 
-The two lane-status rules are `unknown` for a side for which rule `lane-status/v1` answers "unknown" (21.3). Chain
+The two lane-status rules judge the sides a lane has: its OnRamp side when the source chain is indexed, its OffRamp
+side when the destination chain is, or both (21.4). They are evaluated for every watched pair, whether or not the
+chain on the other side is indexed. A side that a lane does not have is not a side that answers "unknown": the
+result is `unknown` only when a side the lane has answers "unknown" (21.3) and no side answers the finding. A side
+that is cursed or disabled is a finding whatever the other side says. Chain
 health otherwise (providers, lag, reorganisations) is reported through metrics and the chain's status, not through
 incidents: an incident is for something a person should look at.
 
 Each rule can be disabled and its thresholds changed in the configuration (section 29). `GET /api/v1/alerts/rules`
-lists the rules as configured; the configuration file is the only way to change them.
+lists the rules as configured; the configuration file is the only way to change them. A rule that is disabled
+resolves its open incidents as `expired` at the evaluator's next pass: nothing watches them any more, and nothing is
+known to have been fixed.
 
 ### 25.4 Committed and never executed (1.6)
 
