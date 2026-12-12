@@ -457,6 +457,12 @@ Progress is kept per chain in `ingest_cursors`.
   segments and the live cursor jumps to the finalized block, so that current data arrives first while history fills
   in), and when the log filter gains addresses (7.5).
 
+The backlog is split when a run of the engine finds more than `ingest.BackfillSegment` blocks between the live cursor
+and the recorded finalized block, at a first start or after a long stop. The blocks from the cursor up to the
+finalized block become backfill streams of at most `BackfillSegment` blocks each, created in the transaction that
+moves the live cursor to the block after the finalized one. Workers take the streams of a chain newest first, so that
+the most recent history is read first.
+
 Backfill streams only ever read blocks at or below the recorded finalized block, so they never interact with
 reorganisations. A backfill stream keeps the block time of the chain's recorded head at the moment it was created
 (`created_head_time`): no block of its range is newer, which is what lets 25.1 say which messages the unread part of
