@@ -290,7 +290,32 @@ func convertProvider(raw *rawProvider, defaults RPCConfig, path string, env Env,
 		out.MaxRangeSet = true
 	}
 	setInt64(raw.MaxResponseBytes, &out.MaxResponseBytes)
+	validateProviderOverrides(raw, &out, path, errs)
 	return out
+}
+
+func validateProviderOverrides(raw *rawProvider, provider *ProviderConfig, path string, errs *errorList) {
+	if raw.Timeout != nil && provider.Timeout <= 0 {
+		errs.at(path+".timeout", "must be positive")
+	}
+	if raw.RatePerSecond != nil && !finiteAtLeastOne(provider.RatePerSecond) {
+		errs.at(path+".ratePerSecond", "must be finite and at least one")
+	}
+	if raw.Burst != nil && provider.Burst < 1 {
+		errs.at(path+".burst", "must be positive")
+	}
+	if raw.MaxConcurrency != nil && provider.MaxConcurrency < 1 {
+		errs.at(path+".maxConcurrency", "must be positive")
+	}
+	if raw.MaxBatch != nil && provider.MaxBatch < 1 {
+		errs.at(path+".maxBatch", "must be positive")
+	}
+	if raw.MaxResponseBytes != nil && provider.MaxResponseBytes < 1 {
+		errs.at(path+".maxResponseBytes", "must be positive")
+	}
+	if raw.MaxRange != nil && provider.MaxRange < 1 {
+		errs.at(path+".maxRange", "must be at least one when set")
+	}
 }
 
 func validateSecretURL(value string) error {

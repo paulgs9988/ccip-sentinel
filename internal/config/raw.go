@@ -352,7 +352,7 @@ func checkShape(node *yaml.Node, typ reflect.Type, path string, locations source
 			}
 			seen[key.Value] = true
 			locations[child] = key.Line
-			content = append(content, key, value)
+			content = appendKnownPair(content, key, value, ok)
 			if !ok {
 				errs.add(child, key.Line, "unknown key")
 				continue

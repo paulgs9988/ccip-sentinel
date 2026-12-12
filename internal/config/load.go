@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"os"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 
@@ -99,18 +98,7 @@ func (e *errorList) err() error {
 	if len(e.problems) == 0 {
 		return nil
 	}
-	slices.SortStableFunc(e.problems, func(a, b Problem) int {
-		if a.line != b.line {
-			if a.line == 0 {
-				return 1
-			}
-			if b.line == 0 {
-				return -1
-			}
-			return a.line - b.line
-		}
-		return a.order - b.order
-	})
+	orderProblems(e.problems)
 	return &ValidationError{Problems: e.problems}
 }
 
@@ -133,6 +121,9 @@ func Parse(data []byte, env Env) (*Config, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	var document yaml.Node
 	if err := decoder.Decode(&document); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, &ValidationError{Problems: []Problem{{Path: "", Message: "empty document"}}}
+		}
 		return nil, fmt.Errorf("parse configuration YAML: %w", err)
 	}
 	if len(document.Content) == 0 {
@@ -149,8 +140,12 @@ func Parse(data []byte, env Env) (*Config, error) {
 	errs := errorList{
 		loc: locations, seen: make(map[[2]string]bool), invalid: make(map[string]bool),
 	}
+	rootIsMapping := document.Content[0].Kind == yaml.MappingNode
 	rejectYAMLFeatures(document.Content[0], "", &errs)
 	checkShape(document.Content[0], reflect.TypeFor[rawConfig](), "", locations, &errs)
+	if !rootIsMapping {
+		return nil, errs.err()
+	}
 
 	var raw rawConfig
 	if err := document.Content[0].Decode(&raw); err != nil {

@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"strings"
@@ -190,6 +191,69 @@ func TestOneDocumentAndYAMLGraphRestrictions(t *testing.T) {
 	}
 }
 
+func TestEmptyInputIsAValidationProblem(t *testing.T) {
+	t.Parallel()
+	for name, data := range map[string]string{
+		"empty": "", "spaces": " \n   \n", "comments": "# first\n  # second\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Parse([]byte(data), validEnv)
+			var validation *ValidationError
+			if !errors.As(err, &validation) {
+				t.Fatalf("error = %T %v, want *ValidationError", err, err)
+			}
+			if len(validation.Problems) != 1 || validation.Problems[0].Path != "" ||
+				validation.Problems[0].Message != "empty document" {
+				t.Fatalf("problems = %#v", validation.Problems)
+			}
+		})
+	}
+}
+
+func TestUnknownKeysAreRemovedBeforeDecode(t *testing.T) {
+	t.Parallel()
+	const unknowns = 64
+	var input strings.Builder
+	input.WriteString("database: {urlEnv: DB}\nchains: []\n")
+	for i := range unknowns {
+		input.WriteString("unknown")
+		fmt.Fprint(&input, i)
+		input.WriteString(": value\n")
+	}
+	var document yaml.Node
+	if err := yaml.NewDecoder(strings.NewReader(input.String())).Decode(&document); err != nil {
+		t.Fatal(err)
+	}
+	locations := sourceLocations{"": document.Content[0].Line}
+	errs := errorList{loc: locations, seen: make(map[[2]string]bool), invalid: make(map[string]bool)}
+	checkShape(document.Content[0], reflect.TypeFor[rawConfig](), "", locations, &errs)
+	if got := len(document.Content[0].Content) / 2; got != 2 {
+		t.Fatalf("mapping pairs handed to decoder = %d, want 2 known pairs", got)
+	}
+	if len(errs.problems) != unknowns {
+		t.Fatalf("problems = %d, want %d", len(errs.problems), unknowns)
+	}
+}
+
+func TestRootShapeErrorHasNoDerivedProblems(t *testing.T) {
+	t.Parallel()
+	for name, data := range map[string]string{"scalar": "value\n", "sequence": "[value]\n"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Parse([]byte(data), validEnv)
+			var validation *ValidationError
+			if !errors.As(err, &validation) {
+				t.Fatalf("error = %T %v, want *ValidationError", err, err)
+			}
+			if len(validation.Problems) != 1 || validation.Problems[0].Path != "" ||
+				validation.Problems[0].Message != "must be a mapping" {
+				t.Fatalf("problems = %#v", validation.Problems)
+			}
+		})
+	}
+}
+
 func TestShapeAndRuleProblemsAggregateInFileOrder(t *testing.T) {
 	t.Parallel()
 	data := `bogus: 1
@@ -215,6 +279,61 @@ chains:
 		if validation.Problems[i].Path != path {
 			t.Fatalf("problem %d = %s, want %s: %v", i, validation.Problems[i].Path, path, err)
 		}
+	}
+}
+
+func TestProblemsAreSortedByFileOrderAcrossValidationPhases(t *testing.T) {
+	t.Parallel()
+	data := `alert:
+  lanes: [{source: "1", dest: "1", delayedAfter: 30s}]
+database: {urlEnv: DB}
+chains:
+- name: local
+  chainId: 1
+  selector: "1"
+  networkType: local
+  dataSource: live
+  finality: {mode: tag}
+  router: "0x0000000000000000000000000000000000000001"
+  pollInterval: 1s
+  liveLagBlocks: 1
+  headStallAfter: 0s
+  expectedFinality: 1s
+  providers: [{name: p, url: https://rpc.invalid}]
+`
+	_, err := Parse([]byte(data), validEnv)
+	var validation *ValidationError
+	if !errors.As(err, &validation) {
+		t.Fatalf("error = %T %v, want *ValidationError", err, err)
+	}
+	want := []string{"alert.lanes[0].delayedAfter", "chains[0].dataSource"}
+	if len(validation.Problems) != len(want) {
+		t.Fatalf("problems = %#v", validation.Problems)
+	}
+	for i, path := range want {
+		if validation.Problems[i].Path != path {
+			t.Fatalf("problem %d = %s, want %s", i, validation.Problems[i].Path, path)
+		}
+	}
+}
+
+func TestInheritedInvalidPoolValuesAreReportedOnce(t *testing.T) {
+	t.Parallel()
+	for name, addition := range map[string]string{
+		"rate":      "rpc: {ratePerSecond: 0.5}\n",
+		"max range": "rpc: {maxRange: 0}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Parse([]byte(validConfig+addition), validEnv)
+			var validation *ValidationError
+			if !errors.As(err, &validation) {
+				t.Fatalf("error = %T %v, want *ValidationError", err, err)
+			}
+			if len(validation.Problems) != 1 || !strings.HasPrefix(validation.Problems[0].Path, "rpc.") {
+				t.Fatalf("problems = %#v", validation.Problems)
+			}
+		})
 	}
 }
 

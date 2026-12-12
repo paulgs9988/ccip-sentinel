@@ -136,27 +136,6 @@ func validateProviders(chain *ChainConfig, chainPath string, errs *errorList) {
 		if provider.Name == "" {
 			errs.at(path+".name", "must not be empty")
 		}
-		if provider.Timeout <= 0 {
-			errs.at(path+".timeout", "must be positive")
-		}
-		if !finiteAtLeastOne(provider.RatePerSecond) {
-			errs.at(path+".ratePerSecond", "must be finite and at least one")
-		}
-		if provider.Burst < 1 {
-			errs.at(path+".burst", "must be positive")
-		}
-		if provider.MaxConcurrency < 1 {
-			errs.at(path+".maxConcurrency", "must be positive")
-		}
-		if provider.MaxBatch < 1 {
-			errs.at(path+".maxBatch", "must be positive")
-		}
-		if provider.MaxResponseBytes < 1 {
-			errs.at(path+".maxResponseBytes", "must be positive")
-		}
-		if provider.MaxRangeSet && provider.MaxRange < 1 {
-			errs.at(path+".maxRange", "must be at least one when set")
-		}
 	}
 }
 
