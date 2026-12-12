@@ -419,9 +419,12 @@ A `Reorg` beyond finality has no ancestor. Its `Orphaned` is `R` followed by eve
 stored tip, or `R` when the window is empty.
 
 When the comparison of step 5 or 6 matched, the stored blocks at and below the compared one are the blocks the
-upstream serves by number, because each stored block names its parent. If one of them is at the height of the
+upstream serves by number, because each stored block names its parent. The same holds for the stored blocks at and
+below the ancestor that step 7 found. If one of them is at the height of the
 upstream's finalized block and has another hash, the upstream's two answers contradict each other: `KindInconsistent`,
-and no observation is returned. The check comes after the match and not before it. Before a match, a reorganisation
+and no observation is returned. Under a policy that subtracts an offset from the `finalized` tag (6.1), the block the
+tag itself names is held to the same rule: it is an answer of the upstream too. The check comes after the match, or
+after the ancestor is found, and not before. Before either, a reorganisation
 that has since become final looks the same, and that is for steps 3 and 7 to find.
 
 Whatever path an observation took, if it reports no reorganisation beyond finality and the upstream's head is at or
@@ -529,7 +532,9 @@ The sink is called once per transaction, with everything the transaction changes
 its own locks in one pass after the engine's (22.4). No transaction of the engine calls it twice.
 
 Every insert that references `chains` takes a key-share lock on the chain's row. No statement of the service takes a
-lock that conflicts with it (6.2), so those locks are not part of the order.
+lock that conflicts with it (6.2), so those locks are not part of the order. The one exception is the change of a
+stored chain's name or selector at start-up, which an operator has to ask for and makes while nothing else runs
+(29.2).
 
 Either all of this happens or none of it. A crash before the commit leaves the cursor where it was, and the range is
 read again on restart; because inserts are keyed by the log's identity and the sink is idempotent, reading a range twice
@@ -1142,6 +1147,7 @@ label is the configured chain name. No label ever holds a URL, a hash, an addres
 | `sentinel_chain_head_block`, `sentinel_chain_safe_block`, `sentinel_chain_finalized_block`, `sentinel_chain_verified_block` | gauge | `chain` |
 | `sentinel_chain_head_timestamp_seconds` | gauge | `chain` |
 | `sentinel_chain_status` | gauge (0 or 1) | `chain`, `status` |
+| `sentinel_chain_info` | gauge (always 1) | `chain`, `data_source` (`live`, `simulated`) |
 | `sentinel_chain_observations_total` | counter | `chain`, `outcome` (`ok`, `stale`, `reorg`, `inconsistent`, `error`) |
 | `sentinel_chain_reorgs_total` | counter | `chain` |
 | `sentinel_chain_reorg_depth_blocks` | histogram | `chain` |
@@ -1166,7 +1172,9 @@ label is the configured chain name. No label ever holds a URL, a hash, an addres
 
 The gauges of a chain's position and status (`sentinel_chain_head_block` to `sentinel_chain_status`) come from a
 collector in `internal/chain` that reads `chain_state` when it is scraped, so every process reports the committed
-values, whichever process holds the chain's lease. `sentinel_chain_reorgs_total` and
+values, whichever process holds the chain's lease. The same collector reports `sentinel_chain_info` for every
+enabled chain of table `chains`, so that an operational dashboard can say which of its figures come from simulated
+chains (31). `sentinel_chain_reorgs_total` and
 `sentinel_chain_finality_violations_total` count detections by observations; the `reorgs` table is the record of
 events. The depth histogram takes ordinary reorganisations only. An observation that ends because its context was
 cancelled is not counted.
@@ -2969,9 +2977,12 @@ packages and is the only package that reads the environment.
 At start-up the indexer role writes the configured chains to table `chains`, through `internal/chain`, which owns the
 table: the file is the source of truth. A
 stored chain that the file no longer names is kept with `enabled` false; its data stays, nothing follows it, and for
-25.1 it is not indexed. The role refuses to start when a stored chain's selector or finality policy differs from the
-file, unless `--accept-chain-change` is given: a changed policy changes what "final" meant for data that is already
-stored.
+25.1 it is not indexed. The role refuses to start when a stored chain's name, selector or finality policy differs
+from the file, unless `--accept-chain-change` is given. A changed policy changes what "final" meant for data that is
+already stored. A changed name or selector changes a unique key of the chain's row, and PostgreSQL then locks the
+row against the inserts of a running service, which no other statement does (7.3): the other processes are stopped
+first. Two stored chains cannot exchange their names or their selectors in one start; the role refuses that with a
+message that says so, and the change is made in two steps.
 
 ## 30. Protocol metrics
 
