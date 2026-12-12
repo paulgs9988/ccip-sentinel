@@ -737,6 +737,13 @@ It runs inside the chain engine, under the same lease. For each pass:
 `chain_state.verified_number` is therefore a statement about data quality: every block at or below it was read at least
 twice, at least once after it became final, and the store matches.
 
+Counting. A log whose identity is stored with other content counts once as missing and once as extra. A run that
+ends `inconclusive` records the counts of its first read against the store.
+
+A pass that fails (a read that cannot be made, a repair that does not commit) is retried with the pauses of section
+11 and a smaller range. It never counts against the live stream and never halts it. `verified_number` stays where it
+was, and its distance to the final block shows in the metrics of section 16.
+
 ## 9. Coordination
 
 ### 9.1 Leases and fencing
