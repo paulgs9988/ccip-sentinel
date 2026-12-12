@@ -252,16 +252,24 @@ func TestStatusFailuresAreUnknownUnconfirmedSkippedAndWritesAreFenced(t *testing
 	}
 	chain := testkit.NewChain(t, seed.ChainID, testkit.WithSeed("status-unknown-store"))
 	head := chain.Mine(1)[0]
+	pendingCalls := 0
 	for _, address := range []core.Address{confirmed, arm} {
 		chain.HandleCall(address, func(context.Context, []byte, core.BlockRef) ([]byte, error) {
 			return nil, core.ErrCallReverted
 		})
 	}
+	chain.HandleCall(pending, func(context.Context, []byte, core.BlockRef) ([]byte, error) {
+		pendingCalls++
+		return nil, core.ErrCallReverted
+	})
 	targets, storedArm, err := r.loadStatusTargets(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	statuses := r.readStatuses(context.Background(), chain.Client(), head.Ref(), targets, storedArm)
+	if pendingCalls != 0 {
+		t.Fatalf("status read made %d calls to unconfirmed pair", pendingCalls)
+	}
 	statuses = append(statuses, statusResult{key: pendingKey, enabled: boolPointer(true),
 		cursed: boolPointer(false), globallyCursed: boolPointer(false), routerCursed: boolPointer(false)})
 	checkedAt := time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC)
@@ -406,11 +414,12 @@ func TestRunSchedulesBothIntervalsContinuesAfterFailureAndCancels(t *testing.T) 
 	})
 	clock := testkit.NewClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))
 	view := &countingView{final: genesis}
+	logs := &recordingLogHandler{}
 	reg, err := New(pool, testkit.NewPinner(chain.Client()), view, &testLeaseManager{},
-		&recordingIncidents{}, &testWindow{}, clock, discardLogger(),
+		&recordingIncidents{}, &testWindow{}, clock, slog.New(logs),
 		ChainConfig{ChainID: seed.ChainID, ChainName: seed.Name, Selector: seed.Selector,
 			Router: router, DataSource: core.DataSimulated, Watched: []core.ChainSelector{208},
-			RefreshInterval: 2 * time.Minute, StatusInterval: time.Minute}, prometheus.NewRegistry())
+			RefreshInterval: 2 * time.Minute, StatusInterval: 3 * time.Minute}, prometheus.NewRegistry())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,25 +430,39 @@ func TestRunSchedulesBothIntervalsContinuesAfterFailureAndCancels(t *testing.T) 
 	if err := clock.AwaitWaiters(t.Context(), 2); err != nil {
 		t.Fatal(err)
 	}
+	mu.Lock()
+	failList = true
+	mu.Unlock()
+	view.failOnce(core.E(core.KindTransient, "observe", errors.New("temporary observation failure")))
+	clock.Advance(2 * time.Minute) // refresh fails, but confirmation still runs immediately
+	<-discoveries
+	if err := clock.AwaitWaiters(t.Context(), 2); err != nil {
+		t.Fatal(err)
+	}
+	view.mu.Lock()
+	observationsAfterRefresh := view.observations
+	view.mu.Unlock()
+	if observationsAfterRefresh != 2 {
+		t.Fatalf("observations after refresh = %d, want initial plus immediate confirmation", observationsAfterRefresh)
+	}
+	if got := logs.count("registry confirmation failed"); got != 1 {
+		t.Fatalf("confirmation failure log count = %d, want 1", got)
+	}
+
 	clock.Advance(time.Minute) // status interval
 	if err := clock.AwaitWaiters(t.Context(), 2); err != nil {
 		t.Fatal(err)
 	}
-	mu.Lock()
-	failList = true
-	mu.Unlock()
-	clock.Advance(time.Minute) // refresh fails, status still runs
+	clock.Advance(time.Minute) // the failed refresh was re-armed
 	<-discoveries
 	if err := clock.AwaitWaiters(t.Context(), 2); err != nil {
 		t.Fatal(err)
 	}
-	clock.Advance(2 * time.Minute) // the failed refresh was re-armed
-	<-discoveries
 	view.mu.Lock()
 	observations := view.observations
 	view.mu.Unlock()
-	if observations < 3 {
-		t.Fatalf("confirmation observations = %d, want initial and both refresh passes", observations)
+	if observations != 4 {
+		t.Fatalf("confirmation observations = %d, want initial, failed refresh, status and successful refresh", observations)
 	}
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
@@ -460,13 +483,54 @@ type countingView struct {
 	mu           sync.Mutex
 	final        core.Header
 	observations int
+	errOnce      error
 }
 
 func (v *countingView) Observe(context.Context, core.ChainClient) (core.Observation, error) {
 	v.mu.Lock()
+	defer v.mu.Unlock()
 	v.observations++
-	v.mu.Unlock()
+	if v.errOnce != nil {
+		err := v.errOnce
+		v.errOnce = nil
+		return core.Observation{}, err
+	}
 	return core.Observation{Head: v.final, Finalized: v.final}, nil
+}
+
+func (v *countingView) failOnce(err error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.errOnce = err
+}
+
+type recordingLogHandler struct {
+	mu       sync.Mutex
+	messages []string
+}
+
+func (*recordingLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *recordingLogHandler) Handle(_ context.Context, record slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.messages = append(h.messages, record.Message)
+	return nil
+}
+
+func (h *recordingLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *recordingLogHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *recordingLogHandler) count(message string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	count := 0
+	for _, value := range h.messages {
+		if value == message {
+			count++
+		}
+	}
+	return count
 }
 
 func storeTestRegistry(pool *pgxpool.Pool, seed testkit.ChainSeed, router core.Address, leases core.LeaseManager) *Registry {

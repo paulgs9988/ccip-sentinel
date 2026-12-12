@@ -78,7 +78,7 @@ func (r *Registry) Confirm(ctx context.Context, lease core.Lease) (bool, error) 
 	if err != nil {
 		return changed, err
 	}
-	if statusErr := r.recordUnknownIfEmpty(ctx, lease, "first pair not confirmed yet"); statusErr != nil {
+	if statusErr := r.recordUnknownIfEmpty(ctx, lease); statusErr != nil {
 		return changed, statusErr
 	}
 	return changed, rediscoveryErr
@@ -286,7 +286,9 @@ func (r *Registry) storeConfirmation(
 			contract := plan.confirmed[key]
 			var classificationFixed bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (
-    SELECT 1 FROM lane_contracts WHERE chain_id = $1 AND address = $2 AND confirmed
+    SELECT 1 FROM lane_contracts lc
+    JOIN contracts c ON c.chain_id = lc.chain_id AND c.address = lc.address
+    WHERE lc.chain_id = $1 AND lc.address = $2 AND lc.confirmed AND c.supported
 )`, r.cfg.ChainID, key.address.Bytes()).Scan(&classificationFixed); err != nil {
 				return store.Classify(err)
 			}
@@ -340,7 +342,9 @@ WHERE chain_id = $1 AND role = $2 AND remote_selector = $3::numeric AND address 
 			contract := reanchored.contract
 			var classificationFixed bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (
-    SELECT 1 FROM lane_contracts WHERE chain_id = $1 AND address = $2 AND confirmed
+    SELECT 1 FROM lane_contracts lc
+    JOIN contracts c ON c.chain_id = lc.chain_id AND c.address = lc.address
+    WHERE lc.chain_id = $1 AND lc.address = $2 AND lc.confirmed AND c.supported
 )`, r.cfg.ChainID, key.address.Bytes()).Scan(&classificationFixed); err != nil {
 				return store.Classify(err)
 			}

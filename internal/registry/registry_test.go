@@ -83,6 +83,24 @@ func TestRoleClassification(t *testing.T) {
 			}
 		})
 	}
+	roleTests := []struct {
+		value string
+		role  Role
+		ok    bool
+	}{
+		{"EVM2EVMOnRamp 1.5.0", RoleOnRamp, true},
+		{"EVM2EVMOffRamp 1.5.0", RoleOffRamp, true},
+		{"OnRamp 2.1.0", RoleOnRamp, true},
+		{"OffRamp 2.1.0", RoleOffRamp, true},
+		{"EVM2EVMOnRamp 1.6.0", "", false},
+		{"FooOnRamp 1.6.0", "", false},
+	}
+	for _, test := range roleTests {
+		role, ok := roleNamedByDecoder(abiString(test.value))
+		if role != test.role || ok != test.ok {
+			t.Errorf("roleNamedByDecoder(%q) = %q, %v; want %q, %v", test.value, role, ok, test.role, test.ok)
+		}
+	}
 }
 
 func TestLaneStatusConclusion(t *testing.T) {
@@ -348,6 +366,14 @@ SELECT ramps_read_at FROM contracts WHERE chain_id = $1 AND address = $2`,
 	}
 	if !rampsAtAfter.Equal(rampsAt) {
 		t.Fatalf("failed read changed ramps_read_at from %v to %v", rampsAt, rampsAtAfter)
+	}
+	var statusAfterListFailure time.Time
+	if err := pool.QueryRow(context.Background(), `SELECT status_checked_at FROM lane_contracts
+WHERE chain_id = $1 AND address = $2 AND remote_selector = 200`, seed.ChainID, on20.Bytes()).Scan(&statusAfterListFailure); err != nil {
+		t.Fatal(err)
+	}
+	if !statusAfterListFailure.After(statusAfter) {
+		t.Fatalf("failed list read did not refresh gates: before %v after %v", statusAfter, statusAfterListFailure)
 	}
 	failOffRampRead = false
 

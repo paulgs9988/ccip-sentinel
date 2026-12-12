@@ -51,11 +51,7 @@ func (r *Registry) CheckStatus(ctx context.Context, lease core.Lease) (bool, err
 		r.logFailure("status read", err)
 	}
 	r.metrics.statusChecks.WithLabelValues(r.cfg.ChainName, outcome).Inc()
-	reason := "no supported confirmed ramp"
-	if err != nil {
-		reason = "status: " + errorKind(err)
-	}
-	if statusErr := r.recordUnknownIfEmpty(ctx, lease, reason); statusErr != nil && (err == nil || fatalLoopError(statusErr)) {
+	if statusErr := r.recordUnknownIfEmpty(ctx, lease); statusErr != nil && (err == nil || fatalLoopError(statusErr)) {
 		err = statusErr
 	}
 	return changed, err

@@ -27,7 +27,7 @@ func (r *Registry) storeDiscovery(
 		if err != nil {
 			return err
 		}
-		previousTrouble, err := unsupportedAddresses(ctx, tx, r.cfg.ChainID)
+		previousTrouble, err := activeUnsupportedAddresses(ctx, tx, r.cfg.ChainID)
 		if err != nil {
 			return err
 		}
@@ -58,7 +58,9 @@ ON CONFLICT (chain_id, address) DO UPDATE SET
 			contract := result.contracts[address]
 			var classificationFixed bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (
-    SELECT 1 FROM lane_contracts WHERE chain_id = $1 AND address = $2 AND confirmed
+    SELECT 1 FROM lane_contracts lc
+    JOIN contracts c ON c.chain_id = lc.chain_id AND c.address = lc.address
+    WHERE lc.chain_id = $1 AND lc.address = $2 AND lc.confirmed AND c.supported
 )`, r.cfg.ChainID, address.Bytes()).Scan(&classificationFixed); err != nil {
 				return store.Classify(err)
 			}
@@ -133,7 +135,19 @@ ON CONFLICT (chain_id, role, remote_selector, address) DO UPDATE SET
 			}
 		}
 		for _, address := range previousTrouble {
-			if contract, ok := found[address]; ok && !contract.supported {
+			if _, ok := found[address]; !ok {
+				if _, err := r.incidents.Resolve(ctx, tx, core.IncidentUnsupportedContract,
+					r.unsupportedKey(address), core.ResolutionCleared, now); err != nil {
+					return err
+				}
+				continue
+			}
+			var storedSupported bool
+			if err := tx.QueryRow(ctx, `SELECT supported FROM contracts
+WHERE chain_id = $1 AND address = $2`, r.cfg.ChainID, address.Bytes()).Scan(&storedSupported); err != nil {
+				return store.Classify(err)
+			}
+			if !storedSupported {
 				continue
 			}
 			if _, err := r.incidents.Resolve(ctx, tx, core.IncidentUnsupportedContract,
@@ -195,11 +209,14 @@ ORDER BY lc.address`, chainID)
 	return result, nil
 }
 
-func unsupportedAddresses(ctx context.Context, q queryer, chainID core.ChainID) ([]core.Address, error) {
+func activeUnsupportedAddresses(ctx context.Context, q queryer, chainID core.ChainID) ([]core.Address, error) {
 	rows, err := q.Query(ctx, `
-SELECT address FROM contracts
-WHERE chain_id = $1 AND role IN ('onramp', 'offramp') AND NOT supported
-  AND unsupported_reason <> 'older_version'`, chainID)
+SELECT c.address FROM contracts c
+WHERE c.chain_id = $1 AND c.role IN ('onramp', 'offramp') AND NOT c.supported
+  AND c.unsupported_reason <> 'older_version' AND EXISTS (
+    SELECT 1 FROM lane_contracts lc
+    WHERE lc.chain_id = c.chain_id AND lc.address = c.address AND lc.active
+  )`, chainID)
 	if err != nil {
 		return nil, store.Classify(err)
 	}

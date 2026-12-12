@@ -81,7 +81,7 @@ func (r *Registry) Run(ctx context.Context, lease core.Lease) error {
 	if _, err := r.Discover(ctx, lease); fatalLoopError(err) {
 		return err
 	}
-	if _, err := r.Confirm(ctx, lease); fatalLoopError(err) {
+	if err := r.confirmForRun(ctx, lease); fatalLoopError(err) {
 		return err
 	}
 	if _, err := r.CheckStatus(ctx, lease); fatalLoopError(err) {
@@ -101,7 +101,7 @@ func (r *Registry) Run(ctx context.Context, lease core.Lease) error {
 			if fatalLoopError(discoverErr) {
 				return discoverErr
 			}
-			if _, err := r.Confirm(ctx, lease); fatalLoopError(err) {
+			if err := r.confirmForRun(ctx, lease); fatalLoopError(err) {
 				return err
 			}
 			refresh.Reset(r.cfg.RefreshInterval)
@@ -109,12 +109,20 @@ func (r *Registry) Run(ctx context.Context, lease core.Lease) error {
 			if _, err := r.CheckStatus(ctx, lease); fatalLoopError(err) {
 				return err
 			}
-			if _, err := r.Confirm(ctx, lease); fatalLoopError(err) {
+			if err := r.confirmForRun(ctx, lease); fatalLoopError(err) {
 				return err
 			}
 			status.Reset(r.cfg.StatusInterval)
 		}
 	}
+}
+
+func (r *Registry) confirmForRun(ctx context.Context, lease core.Lease) error {
+	_, err := r.Confirm(ctx, lease)
+	if err != nil && !fatalLoopError(err) {
+		r.logFailure("confirmation", err)
+	}
+	return err
 }
 
 func fatalLoopError(err error) bool {
