@@ -19,6 +19,7 @@ type projectorMetrics struct {
 	executionLatency    *prometheus.HistogramVec
 	finalityLatency     *prometheus.HistogramVec
 	executedBeforeReady *prometheus.CounterVec
+	enrichment          *prometheus.CounterVec
 }
 
 func newProjectorMetrics(
@@ -42,9 +43,11 @@ func newProjectorMetrics(
 			Help: "Witnessed source finality latency."}, []string{"chain"}),
 		executedBeforeReady: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sentinel_messages_executed_before_ready_total",
 			Help: "Messages first recorded executed before readiness."}, []string{"source", "dest"}),
+		enrichment: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sentinel_lifecycle_enrichment_total",
+			Help: "Attempts to fetch execution transactions."}, []string{"chain", "outcome"}),
 	}
 	collectors := []prometheus.Collector{m.events, m.decodeFailures, newQuarantineCollector(pool, chains), m.duration, m.summaries,
-		m.executionLatency, m.finalityLatency, m.executedBeforeReady}
+		m.executionLatency, m.finalityLatency, m.executedBeforeReady, m.enrichment}
 	for _, collector := range collectors {
 		if err := reg.Register(collector); err != nil {
 			var already prometheus.AlreadyRegisteredError

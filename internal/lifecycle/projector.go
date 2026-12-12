@@ -30,6 +30,7 @@ type Chain struct {
 type Projector struct {
 	cfg       Config
 	chains    map[core.ChainID]Chain
+	pool      *pgxpool.Pool
 	incidents core.IncidentStore
 	clock     core.Clock
 	decode    func(core.Log) (ccip.Event, error)
@@ -39,6 +40,7 @@ type Projector struct {
 var (
 	_ core.LogSink    = (*Projector)(nil)
 	_ core.LogRetrier = (*Projector)(nil)
+	_ core.PruneFunc  = (*Projector)(nil).PruneOrphaned
 )
 
 // New constructs a message projector.
@@ -94,7 +96,7 @@ func New(
 	if err != nil {
 		return nil, fmt.Errorf("lifecycle metrics: %w", err)
 	}
-	return &Projector{cfg: configured, chains: byID, incidents: incidents, clock: clock, decode: ccip.Decode, metrics: metrics}, nil
+	return &Projector{cfg: configured, chains: byID, pool: pool, incidents: incidents, clock: clock, decode: ccip.Decode, metrics: metrics}, nil
 }
 
 // Project applies one ingestion transaction's change in the order defined by
