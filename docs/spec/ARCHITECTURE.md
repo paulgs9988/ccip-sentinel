@@ -804,10 +804,14 @@ opens) is written as a row in the same transaction as the change. A delivery wor
   message is buried: kept for inspection, never claimed again, counted in a metric.
 - A worker owns a message from the moment it claims it until another worker claims it, which can happen once the
   visibility period is over. `Retry` and `Bury` from a worker that no longer owns the message change nothing and return
-  `ErrClaimLost`; `Ack` skips such a message. So that one message is not in flight twice, a worker abandons a delivery
-  after `DeliveryTimeout`, which may be at most half of `OutboxVisibility` (the configuration is rejected otherwise).
+  `ErrClaimLost`; `Ack` skips such a message. So that one message is not in flight twice, a worker gives a delivery
+  `DeliveryTimeout`, counted from the claim, and then as long again to record how it ended (`Ack`, `Retry` or
+  `Bury`). `DeliveryTimeout` may be at most half of `OutboxVisibility` (the configuration is rejected otherwise), so
+  both are over before another worker can claim the message. A delivery that ran out of time has failed and is
+  retried like any other failure. A worker that could not record the outcome in its time gives the message up, and
+  it becomes due again when the visibility period ends.
   A consumer name identifies one worker of one process run. The table cannot tell two claims by the same name apart,
-  so a worker never acknowledges, retries or buries a delivery it has abandoned.
+  so a worker never acknowledges, retries or buries a message it has given up.
 
 ### 9.3 Incidents
 
@@ -818,7 +822,9 @@ its evidence grew older than the rule that raised it looks back (25.2), so that 
 the end of a problem. Both run in the caller's transaction and enqueue an outbox message when the incident changes
 state, so an alert is sent if and only if the incident transition committed.
 
-A refresh replaces the severity, title, summary and evidence of the open incident. The messages have topic `incident`
+A refresh replaces the severity, title, summary and evidence of the open incident. The row also keeps the highest
+severity the incident has had: `peak_severity` is written when a refresh lowers the severity and only rises
+afterwards, and it is empty while the present severity is the highest. The messages have topic `incident`
 and key `<incident id>/opened`, `<incident id>/resolved`, or `<incident id>/escalated/<severity>/<t>` when a refresh
 raises the severity, where `t` is the time of the refresh in Unix milliseconds; a refresh that does not raise it
 enqueues nothing. The time is part of the key because a severity can fall and rise again, and the second rise is a new
@@ -1224,7 +1230,7 @@ Defaults for the parameters named in this document. Each is a field of the ownin
 | `coord.StandbyInterval` | 5s | How often a process that does not hold a lease tries to acquire it; jittered by ±10%. |
 | `coord.TxStatementTimeout` | 10s | Statement timeout inside a protected transaction. |
 | `coord.OutboxVisibility` | 60s | How long a claimed message is hidden. |
-| `coord.DeliveryTimeout` | 20s | A delivery is abandoned after this; at most half the visibility period. |
+| `coord.DeliveryTimeout` | 20s | What a delivery has from its claim, and again what recording its outcome has; at most half the visibility period. |
 | `coord.OutboxMaxAttempts` | 10 | Before a message is buried. |
 | `maintenance.OutboxRetention` | 7 days | Delivered messages. |
 | `maintenance.ReconcileRunRetention` | 7 days | Reconciliation runs that matched. |
@@ -2522,7 +2528,8 @@ the rule finds a key clear that has an open incident, it reads the canonical roo
 between that bound and the lower bound of the present window, oldest first, within the same two limits. One of them
 with a sequence number that has no execution means `expired`. None, with all of them read, means `cleared`. When a
 limit is reached without one, or the incident carries no such bound, the resolution is `expired`: nothing is known
-to have been fixed. The key is never unknown for this reason, so an incident whose messages were all executed, or
+to have been fixed. A read that returns as many roots as `alert.ScanLimit` allows has reached the limit, whether or
+not more exist. The key is never unknown for this reason, so an incident whose messages were all executed, or
 all aged out, resolves at the first evaluation that finds the key clear.
 
 A sequence number that has only failed attempts is not missing; its message has a summary in state `failed` and is the
@@ -2543,7 +2550,22 @@ Delivery has two stages, both outbox consumers in the `alerts` role, and neither
    transaction of its own, 9.2). A crash between the two leaves the incident message claimed; when its visibility
    period ends it is routed again, and because enqueue is idempotent on the key, the second routing creates nothing.
 2. **Sending.** A worker per channel claims its topic and delivers. The incident is read at delivery time, so a retry
-   sends the current state; the transition and its time come from the message.
+   sends the current state; the transition and its time come from the message (the time is when the message was
+   written, in the transaction of the transition).
+
+A channel's minimum severity is compared with the severity the transition carries. For `resolved` it is compared
+with the highest severity the incident had while it was open (9.3): a severity can fall before an incident ends,
+and a channel that was told an incident opened or escalated is told that it ended.
+
+Both stages work within the time of 9.2. It runs from the claim and covers reading the incident, the request and
+reading the response. Each worker's consumer name contains a token drawn when its process starts, so that the name
+belongs to one worker of one process run.
+
+A message that can never be routed or delivered is buried at once, in either stage: one whose payload cannot be
+read, or which names an incident that does not exist. A message that comes back from a claim with more than
+`coord.OutboxMaxAttempts` attempts is buried without another, so that one which stops its worker every time does
+not return for ever. Any other failure before the request (the database, as a rule) is a failed attempt like a
+failed delivery. A payload may carry fields that this version does not know; they are ignored.
 
 Channels:
 
@@ -2571,6 +2593,10 @@ receiver sent, which in turn counts for at most `MaxBackoff`. Of a response the 
 values when it is given none, so that a test can shorten them and the binary need not name them.
 
 Delivery is at least once (9.2). Receivers de-duplicate on the idempotency key.
+
+A channel that is removed from the configuration keeps the messages already routed to it. They stay pending and
+counted (`sentinel_outbox_pending`), and are delivered if a channel of that name is configured again. Nothing
+discards them; this is a stated limit.
 
 Simulated data alerts like live data, and every notification says which it is (`dataSource`). A channel can refuse
 one or the other.
@@ -2947,7 +2973,8 @@ Validation reports every problem it finds, not the first.
   name; a lane among `alert.lanes`.
 - **Secrets never appear in the file.** A database URL, a provider URL that carries a key, a webhook URL and a signing
   secret are named by environment variable (`...Env`). A literal `url` that contains user information or a query
-  string is rejected.
+  string is rejected. A variable named by `secretEnv` holds a value: an empty one is refused, because deliveries
+  that the file says are signed would go out unsigned.
 - `networkType: local` requires `dataSource: simulated`, and `mainnet` and `testnet` require `live` (section 31).
 - A finality policy has a `depth`, of at least one, under `mode: depth` only, and a `tagOffset` under `mode: tag`
   only (6.1).

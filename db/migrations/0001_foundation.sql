@@ -237,6 +237,11 @@ CREATE TABLE incidents (
     kind        TEXT        NOT NULL,
     dedup_key   TEXT        NOT NULL,
     severity    TEXT        NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
+    -- The highest severity the incident has had, written when a refresh
+    -- lowers the severity and only raised afterwards. NULL while the present
+    -- severity is the highest. It decides which channels are told that the
+    -- incident ended.
+    peak_severity TEXT      CHECK (peak_severity IN ('info', 'warning', 'critical')),
     status      TEXT        NOT NULL CHECK (status IN ('open', 'resolved')),
     title       TEXT        NOT NULL,
     summary     TEXT        NOT NULL,
