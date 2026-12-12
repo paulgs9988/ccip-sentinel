@@ -2559,7 +2559,7 @@ lane of the list costs several queries (28.4). They are sorted by source selecto
 | `sender`, `receiver` | Exact match on the stored bytes. A 20-byte `receiver` also matches the same address left-padded to 32 bytes, which is how a 1.6 send names an EVM receiver. |
 | `txHash` | The message was sent, committed or executed in this transaction. |
 | `sentAfter`, `sentBefore` | Bounds on `orderingTime`. |
-| `q` | 32 bytes of hex: a message id or a transaction hash. 20 bytes: a sender or receiver. Anything else is `400`. |
+| `q` | 32 bytes of hex: a message id or a transaction hash. 20 bytes: a sender or receiver. Lowercase with the `0x` prefix, like every hash and address the API takes (28.1): it does not fold case, so a client lowercases an address copied in its checksum form. Anything else is `400`. |
 | `sort` | `sentAt_desc` (default), `sentAt_asc`: by `(orderingTime, messageId)`. `updatedAt_desc`: by `(updatedAt, messageId)`; it exists to follow changes (28.1) and takes no other filter: with one, the answer is `400`, because no index serves the combination. |
 
 A summary in the list carries its `flags` and a short `assessment`: the rule id and the reason of 25.1, labelled
