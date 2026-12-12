@@ -105,8 +105,8 @@ func NewEngine(
 	return engine, nil
 }
 
-// Run follows the chain until ctx ends, the lease is fenced, or a stale
-// filter is detected. ErrFenced is a clean end.
+// Run follows the chain until ctx ends, the lease is lost or fenced, or a
+// stale filter is detected.
 func (e *Engine) Run(ctx context.Context, lease core.Lease, filter core.LogFilter) error {
 	if !e.runMu.TryLock() {
 		return core.Errorf(core.KindInvalidRequest, "ingest.run", "engine is already running")
@@ -122,21 +122,19 @@ func (e *Engine) Run(ctx context.Context, lease core.Lease, filter core.LogFilte
 		return core.Errorf(core.KindInvalidRequest, "ingest.run", "lease %q does not protect %q", lease.Name, wantLease)
 	}
 	if err := e.prepareCursor(ctx, lease, filter); err != nil {
-		return e.cleanEnd(err)
+		return err
 	}
 	if retrier, ok := e.deps.Sink.(core.LogRetrier); ok {
-		if err := e.retryQuarantined(ctx, lease, retrier); err != nil {
-			return e.cleanEnd(err)
+		if err := e.retryQuarantined(ctx, lease, filter, retrier); err != nil {
+			return err
 		}
 	}
-	return e.cleanEnd(e.runLive(ctx, lease, filter))
+	return e.runLive(ctx, lease, filter)
 }
 
-func (e *Engine) cleanEnd(err error) error {
-	if errors.Is(err, core.ErrFenced) {
-		return nil
-	}
-	return err
+func terminalRunError(_ context.Context, err error) bool {
+	return errors.Is(err, core.ErrFenced) || errors.Is(err, core.ErrLeaseLost) ||
+		errors.Is(err, ErrStaleFilter)
 }
 
 func (e *Engine) prepareCursor(ctx context.Context, lease core.Lease, filter core.LogFilter) error {
@@ -149,7 +147,16 @@ func (e *Engine) prepareCursor(ctx context.Context, lease core.Lease, filter cor
 		_, err := e.readCursor(ctx)
 		switch {
 		case err == nil:
-			return e.synchronizeFilter(ctx, lease, filter)
+			if err := e.synchronizeFilter(ctx, lease, filter); err == nil {
+				return nil
+			} else if terminalRunError(ctx, err) {
+				return err
+			}
+			if err := e.sleepRetry(ctx, attempt); err != nil {
+				return err
+			}
+			attempt++
+			continue
 		case !errors.Is(err, errNoCursor):
 			if err := e.sleepRetry(ctx, attempt); err != nil {
 				return err
@@ -166,7 +173,7 @@ func (e *Engine) prepareCursor(ctx context.Context, lease core.Lease, filter cor
 			}
 			if now.Sub(providersDownSince) >= e.config.DegradedAfter {
 				if statusErr := e.markProvidersDown(ctx, lease, err); statusErr != nil &&
-					(errors.Is(statusErr, core.ErrFenced) || errors.Is(statusErr, ErrStaleFilter)) {
+					terminalRunError(ctx, statusErr) {
 					return statusErr
 				}
 			}
@@ -176,13 +183,21 @@ func (e *Engine) prepareCursor(ctx context.Context, lease core.Lease, filter cor
 			attempt++
 			continue
 		}
-		if !providersDownSince.IsZero() {
-			if err := e.resolveProvidersDown(ctx, lease); err != nil {
-				release()
+		// The incident may have been opened by an earlier process, so every run
+		// resolves it after its first successful pin rather than relying on an
+		// in-memory outage marker.
+		if err := e.resolveProvidersDown(ctx, lease); err != nil {
+			release()
+			if terminalRunError(ctx, err) {
 				return err
 			}
-			providersDownSince = time.Time{}
+			if sleepErr := e.sleepRetry(ctx, attempt); sleepErr != nil {
+				return sleepErr
+			}
+			attempt++
+			continue
 		}
+		providersDownSince = time.Time{}
 		observation, err := e.deps.View.Observe(ctx, client)
 		if err != nil {
 			release()
@@ -202,7 +217,7 @@ func (e *Engine) prepareCursor(ctx context.Context, lease core.Lease, filter cor
 			continue
 		}
 		if err := e.createCursor(ctx, lease, filter, start); err != nil {
-			if errors.Is(err, core.ErrFenced) {
+			if terminalRunError(ctx, err) {
 				return err
 			}
 			if sleepErr := e.sleepRetry(ctx, attempt); sleepErr != nil {
@@ -212,7 +227,14 @@ func (e *Engine) prepareCursor(ctx context.Context, lease core.Lease, filter cor
 			continue
 		}
 		if err := e.synchronizeFilter(ctx, lease, filter); err != nil {
-			return err
+			if terminalRunError(ctx, err) {
+				return err
+			}
+			if sleepErr := e.sleepRetry(ctx, attempt); sleepErr != nil {
+				return sleepErr
+			}
+			attempt++
+			continue
 		}
 		return nil
 	}
@@ -251,16 +273,29 @@ func (e *Engine) startHeader(
 	}
 }
 
-func (e *Engine) retryQuarantined(ctx context.Context, lease core.Lease, retrier core.LogRetrier) error {
+func (e *Engine) retryQuarantined(
+	ctx context.Context,
+	lease core.Lease,
+	filter core.LogFilter,
+	retrier core.LogRetrier,
+) error {
+	attempt := 0
+	poison := poisonState{}
 	for {
 		more := false
+		var from uint64
 		err := store.InTx(ctx, e.pool, func(tx pgx.Tx) error {
 			if err := e.deps.Leases.CheckFence(ctx, tx, lease); err != nil {
 				return err
 			}
-			if _, err := e.lockCursor(ctx, tx); err != nil {
+			cursor, err := e.lockCursor(ctx, tx)
+			if err != nil {
 				return err
 			}
+			if cursor.filterHash != filter.Fingerprint() {
+				return ErrStaleFilter
+			}
+			from = cursor.nextBlock
 			position, err := e.readPositionInTx(ctx, tx)
 			if err != nil {
 				return err
@@ -277,8 +312,29 @@ func (e *Engine) retryQuarantined(ctx context.Context, lease core.Lease, retrier
 			return err
 		})
 		if err != nil {
-			return err
+			if terminalRunError(ctx, err) {
+				return err
+			}
+			if e.countsAgainstRange(err) && poison.fail(from) >= e.config.PoisonAttempts {
+				if haltErr := e.haltRange(ctx, lease, filter, from, err); haltErr != nil {
+					if terminalRunError(ctx, haltErr) {
+						return haltErr
+					}
+				} else if sleepErr := e.deps.Clock.Sleep(ctx, e.config.HaltedRetryInterval); sleepErr != nil {
+					return sleepErr
+				} else {
+					attempt = 0
+					continue
+				}
+			}
+			if sleepErr := e.sleepRetry(ctx, attempt); sleepErr != nil {
+				return sleepErr
+			}
+			attempt++
+			continue
 		}
+		poison.clear()
+		attempt = 0
 		if !more {
 			return nil
 		}
@@ -315,8 +371,8 @@ func (s *spanState) failed(attempted uint64, now time.Time, memory time.Duration
 	s.ceilingUntil = now.Add(memory)
 }
 
-func (s *spanState) succeeded(attempted, maximum uint64, now time.Time) {
-	if attempted > 0 {
+func (s *spanState) succeeded(attempted, maximum uint64, fullRead bool, now time.Time) {
+	if fullRead && attempted > 0 {
 		s.good = attempted
 	}
 	growth := max(uint64(1), s.span/8)
@@ -348,16 +404,49 @@ func (p *poisonState) fail(from uint64) int {
 
 func (p *poisonState) clear() { *p = poisonState{} }
 
+func (e *Engine) handleCycleFailure(
+	ctx context.Context,
+	lease core.Lease,
+	filter core.LogFilter,
+	from uint64,
+	cause error,
+	poison *poisonState,
+	retryAttempt *int,
+) error {
+	if terminalRunError(ctx, cause) {
+		return cause
+	}
+	if e.countsAgainstRange(cause) && poison.fail(from) >= e.config.PoisonAttempts {
+		haltErr := e.haltRange(ctx, lease, filter, from, cause)
+		if haltErr == nil {
+			*retryAttempt = 0
+			return nil
+		}
+		if terminalRunError(ctx, haltErr) {
+			return haltErr
+		}
+	}
+	if err := e.sleepRetry(ctx, *retryAttempt); err != nil {
+		return err
+	}
+	(*retryAttempt)++
+	return nil
+}
+
 func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogFilter) error {
 	span := spanState{span: e.config.InitialSpan}
 	poison := poisonState{}
-	lastObservationSuccess := e.deps.Clock.Now()
+	var lastObservationSuccess time.Time
+	var lastBackfillMetric time.Time
 	var providersDownSince time.Time
+	providersIncidentResolved := false
+	observationHealthyAt := e.deps.Clock.Now()
 	var lastHead core.BlockRef
 	var headKnown bool
 	var headChangedAt time.Time
 	staleCount := 0
 	retryAttempt := 0
+	forceObservation := false
 	var client core.ChainClient
 	var releasePin func()
 	dropPin := func() {
@@ -375,6 +464,9 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 		}
 		cursor, err := e.readCursor(ctx)
 		if err != nil {
+			if terminalRunError(ctx, err) {
+				return err
+			}
 			if sleepErr := e.sleepRetry(ctx, retryAttempt); sleepErr != nil {
 				return sleepErr
 			}
@@ -382,7 +474,7 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 			continue
 		}
 		e.metrics.nextBlock.WithLabelValues(e.config.ChainName).Set(float64(cursor.nextBlock))
-		e.updateBackfillMetric(ctx)
+		e.updateBackfillMetric(ctx, &lastBackfillMetric)
 		if cursor.filterHash != filter.Fingerprint() {
 			return ErrStaleFilter
 		}
@@ -407,25 +499,33 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 
 		position, err := e.readPosition(ctx)
 		if err != nil {
-			if sleepErr := e.sleepRetry(ctx, retryAttempt); sleepErr != nil {
-				return sleepErr
+			if err := e.handleCycleFailure(
+				ctx, lease, filter, cursor.nextBlock, err, &poison, &retryAttempt,
+			); err != nil {
+				return err
 			}
-			retryAttempt++
 			continue
 		}
 		history := position.finalizedKnown && cursor.nextBlock <= position.finalized.Number
-		refreshHistory := history && e.deps.Clock.Now().Sub(lastObservationSuccess) >= e.config.PollInterval
+		refreshHistory := history && (lastObservationSuccess.IsZero() ||
+			e.deps.Clock.Now().Sub(lastObservationSuccess) >= e.config.PollInterval)
 
 		if client == nil {
 			client, releasePin, err = e.deps.Pinner.Pin(ctx)
 			if err != nil {
+				providersIncidentResolved = false
 				now := e.deps.Clock.Now()
 				if providersDownSince.IsZero() {
 					providersDownSince = now
 				}
 				if now.Sub(providersDownSince) >= e.config.DegradedAfter {
-					if statusErr := e.markProvidersDown(ctx, lease, err); statusErr != nil && errors.Is(statusErr, core.ErrFenced) {
-						return statusErr
+					if statusErr := e.markProvidersDown(ctx, lease, err); statusErr != nil {
+						if failureErr := e.handleCycleFailure(
+							ctx, lease, filter, cursor.nextBlock, statusErr, &poison, &retryAttempt,
+						); failureErr != nil {
+							return failureErr
+						}
+						continue
 					}
 				}
 				if sleepErr := e.sleepRetry(ctx, retryAttempt); sleepErr != nil {
@@ -435,49 +535,74 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 				continue
 			}
 		}
-		if !providersDownSince.IsZero() {
+		if !providersIncidentResolved {
 			if err := e.resolveProvidersDown(ctx, lease); err != nil {
-				if errors.Is(err, core.ErrFenced) {
+				if err := e.handleCycleFailure(
+					ctx, lease, filter, cursor.nextBlock, err, &poison, &retryAttempt,
+				); err != nil {
 					return err
 				}
-				if sleepErr := e.sleepRetry(ctx, retryAttempt); sleepErr != nil {
-					return sleepErr
-				}
-				retryAttempt++
 				continue
 			}
+			providersIncidentResolved = true
 			providersDownSince = time.Time{}
 		}
 
 		var observation *core.Observation
-		if !history || refreshHistory {
+		if !history || refreshHistory || forceObservation {
+			forceObservation = false
 			observed, observeErr := e.deps.View.Observe(ctx, client)
 			if observeErr != nil {
 				dropPin()
+				forceObservation = true
 				now := e.deps.Clock.Now()
-				if now.Sub(lastObservationSuccess) >= e.config.DegradedAfter {
+				if now.Sub(observationHealthyAt) >= e.config.DegradedAfter {
 					if statusErr := e.markObservationDegraded(ctx, lease, observeErr); statusErr != nil &&
-						(errors.Is(statusErr, core.ErrFenced) || errors.Is(statusErr, ErrStaleFilter)) {
+						terminalRunError(ctx, statusErr) {
 						return statusErr
 					}
 				}
-				if sleepErr := e.sleepRetry(ctx, retryAttempt); sleepErr != nil {
-					return sleepErr
+				if err := e.handleCycleFailure(
+					ctx, lease, filter, cursor.nextBlock, observeErr, &poison, &retryAttempt,
+				); err != nil {
+					return err
 				}
-				retryAttempt++
 				continue
 			}
+			if observed.Reorg != nil && observed.Reorg.BeyondFinality {
+				firstClient := client
+				firstRelease := releasePin
+				client = nil
+				releasePin = nil
+				client, releasePin, observed, err = e.secondOpinion(
+					ctx, lease, filter, position, firstClient, firstRelease, observed,
+				)
+				if err != nil {
+					if errors.Is(err, errCycleRestart) {
+						continue
+					}
+					if failureErr := e.handleCycleFailure(
+						ctx, lease, filter, cursor.nextBlock, err, &poison, &retryAttempt,
+					); failureErr != nil {
+						return failureErr
+					}
+					continue
+				}
+				if client == nil {
+					continue
+				}
+			}
 			observation = &observed
-			if observed.Reorg == nil && observed.Tip != nil && observed.Head.Number < observed.Tip.Number {
+			if observationIsStale(observed, position) {
 				staleCount++
 				now := e.deps.Clock.Now()
-				if now.Sub(lastObservationSuccess) >= e.config.DegradedAfter {
+				if now.Sub(observationHealthyAt) >= e.config.DegradedAfter {
 					statusErr := e.markObservationDegraded(
 						ctx,
 						lease,
 						core.Errorf(core.KindNotFound, "ingest.observe", "provider head is stale"),
 					)
-					if statusErr != nil && (errors.Is(statusErr, core.ErrFenced) || errors.Is(statusErr, ErrStaleFilter)) {
+					if statusErr != nil && terminalRunError(ctx, statusErr) {
 						return statusErr
 					}
 				}
@@ -492,26 +617,11 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 			}
 			staleCount = 0
 			lastObservationSuccess = observed.ObservedAt
+			observationHealthyAt = e.deps.Clock.Now()
 			if !headKnown || lastHead != observed.Head.Ref() {
 				headKnown = true
 				lastHead = observed.Head.Ref()
 				headChangedAt = observed.ObservedAt
-			}
-			if observed.Reorg != nil && observed.Reorg.BeyondFinality {
-				firstClient := client
-				firstRelease := releasePin
-				client = nil
-				releasePin = nil
-				client, releasePin, observed, err = e.secondOpinion(
-					ctx, lease, filter, firstClient, firstRelease, observed,
-				)
-				if err != nil {
-					return err
-				}
-				if client == nil {
-					continue
-				}
-				observation = &observed
 			}
 			if observation.Reorg != nil {
 				err := e.rollback(ctx, lease, filter, *observation.Reorg)
@@ -519,7 +629,12 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 					if errors.Is(err, errCycleRestart) {
 						continue
 					}
-					return err
+					if failureErr := e.handleCycleFailure(
+						ctx, lease, filter, cursor.nextBlock, err, &poison, &retryAttempt,
+					); failureErr != nil {
+						return failureErr
+					}
+					continue
 				}
 				poison.clear()
 				continue
@@ -545,7 +660,12 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 				if errors.Is(err, errCycleRestart) {
 					continue
 				}
-				return err
+				if failureErr := e.handleCycleFailure(
+					ctx, lease, filter, cursor.nextBlock, err, &poison, &retryAttempt,
+				); failureErr != nil {
+					return failureErr
+				}
+				continue
 			}
 			retryAttempt = 0
 			poison.clear()
@@ -583,24 +703,15 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 			if core.KindOf(fetchErr) == core.KindUnsupported ||
 				(core.KindOf(fetchErr) == core.KindRangeTooLarge && blockRange.Len() == 1) {
 				dropPin()
-				continue
 			}
-			if core.KindOf(fetchErr) == core.KindInconsistent {
-				continue
+			if core.KindOf(fetchErr) == core.KindNotFound || core.KindOf(fetchErr) == core.KindInconsistent {
+				forceObservation = true
 			}
-			if e.countsAgainstRange(fetchErr) && poison.fail(blockRange.From) >= e.config.PoisonAttempts {
-				if err := e.haltRange(ctx, lease, filter, blockRange.From, fetchErr); err != nil {
-					if errors.Is(err, errCycleRestart) {
-						continue
-					}
-					return err
-				}
-				continue
+			if err := e.handleCycleFailure(
+				ctx, lease, filter, blockRange.From, fetchErr, &poison, &retryAttempt,
+			); err != nil {
+				return err
 			}
-			if sleepErr := e.sleepRetry(ctx, retryAttempt); sleepErr != nil {
-				return sleepErr
-			}
-			retryAttempt++
 			continue
 		}
 		if history && observation != nil {
@@ -620,32 +731,24 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 			if errors.Is(err, errCycleRestart) {
 				continue
 			}
-			if errors.Is(err, ErrStaleFilter) || errors.Is(err, core.ErrFenced) {
-				return err
-			}
-			if store.IsStatementTimeout(err) {
+			if store.IsStatementTimeout(err) && blockRange.Len() > 1 {
 				span.failed(blockRange.Len(), e.deps.Clock.Now(), e.config.SpanMemory)
-			}
-			if e.countsAgainstRange(err) && poison.fail(blockRange.From) >= e.config.PoisonAttempts {
-				if haltErr := e.haltRange(ctx, lease, filter, blockRange.From, err); haltErr != nil {
-					if errors.Is(haltErr, errCycleRestart) {
-						continue
-					}
-					return haltErr
-				}
 				continue
 			}
-			if sleepErr := e.sleepRetry(ctx, retryAttempt); sleepErr != nil {
-				return sleepErr
+			if failureErr := e.handleCycleFailure(
+				ctx, lease, filter, blockRange.From, err, &poison, &retryAttempt,
+			); failureErr != nil {
+				return failureErr
 			}
-			retryAttempt++
 			continue
 		}
 
 		e.metrics.batches.WithLabelValues(e.config.ChainName, liveSourceLabel, "ok").Inc()
 		e.metrics.logs.WithLabelValues(e.config.ChainName, liveSourceLabel).Add(float64(len(work.logs)))
 		e.metrics.nextBlock.WithLabelValues(e.config.ChainName).Set(float64(blockRange.To + 1))
-		span.succeeded(blockRange.Len(), e.config.MaxSpan, e.deps.Clock.Now())
+		span.succeeded(
+			blockRange.Len(), e.config.MaxSpan, blockRange.Len() == plannedSpan, e.deps.Clock.Now(),
+		)
 		poison.clear()
 		retryAttempt = 0
 		if !history {
@@ -666,7 +769,12 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 	}
 }
 
-func (e *Engine) updateBackfillMetric(ctx context.Context) {
+func (e *Engine) updateBackfillMetric(ctx context.Context, lastUpdated *time.Time) {
+	now := e.deps.Clock.Now()
+	if !lastUpdated.IsZero() && now.Sub(*lastUpdated) < e.config.PollInterval {
+		return
+	}
+	*lastUpdated = now
 	var remaining float64
 	err := e.pool.QueryRow(ctx, `SELECT COALESCE(sum(to_block - next_block + 1), 0)::float8
 FROM ingest_cursors
@@ -687,8 +795,13 @@ func rangeEnd(from, span, head uint64) uint64 {
 }
 
 func (e *Engine) countsAgainstRange(err error) bool {
+	if store.IsStatementTimeout(err) {
+		return true
+	}
 	kind := core.KindOf(err)
-	return kind != core.KindTransient && kind != core.KindRateLimited && kind != core.KindCanceled
+	return kind != core.KindTransient && kind != core.KindRateLimited && kind != core.KindCanceled &&
+		kind != core.KindNotFound && kind != core.KindInconsistent && kind != core.KindUnsupported &&
+		kind != core.KindRangeTooLarge
 }
 
 func (e *Engine) sleepRetry(ctx context.Context, attempt int) error {
@@ -731,6 +844,7 @@ func (e *Engine) secondOpinion(
 	ctx context.Context,
 	lease core.Lease,
 	filter core.LogFilter,
+	position recordedPosition,
 	first core.ChainClient,
 	firstRelease func(),
 	firstObservation core.Observation,
@@ -755,8 +869,27 @@ func (e *Engine) secondOpinion(
 			}
 			return nil, nil, core.Observation{}, err
 		}
-		observed, observeErr := e.deps.View.Observe(ctx, other)
-		if observeErr != nil || e.secondOpinionBehind(firstObservation, observed) {
+		observeAttempt := 0
+		var observed core.Observation
+		for {
+			observed, err = e.deps.View.Observe(ctx, other)
+			if err == nil {
+				break
+			}
+			if sleepErr := e.sleepRetry(ctx, observeAttempt); sleepErr != nil {
+				firstRelease()
+				release()
+				releaseAll()
+				return nil, nil, core.Observation{}, sleepErr
+			}
+			observeAttempt++
+			kind := core.KindOf(err)
+			if kind == core.KindTransient || kind == core.KindRateLimited {
+				continue
+			}
+			break
+		}
+		if err != nil || e.secondOpinionBehind(firstObservation, observed, position.finalized.Number) {
 			avoid = append(avoid, other)
 			releases = append(releases, release)
 			continue
@@ -777,11 +910,21 @@ func (e *Engine) secondOpinion(
 	}
 }
 
-func (e *Engine) secondOpinionBehind(first, second core.Observation) bool {
-	if second.Head.Number < first.Finalized.Number {
+func (e *Engine) secondOpinionBehind(first, second core.Observation, recordedFinalized uint64) bool {
+	if second.Head.Number < recordedFinalized {
 		return true
 	}
 	return first.Head.Time.Sub(second.Head.Time) > e.config.MaxHeadLag
+}
+
+func observationIsStale(observation core.Observation, position recordedPosition) bool {
+	if observation.Reorg != nil {
+		return false
+	}
+	if observation.Tip != nil && observation.Head.Number < observation.Tip.Number {
+		return true
+	}
+	return position.finalizedKnown && observation.Head.Number < position.finalized.Number
 }
 
 func (e *Engine) String() string {

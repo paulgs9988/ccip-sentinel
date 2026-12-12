@@ -2,6 +2,8 @@ package ingest
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -280,15 +282,12 @@ func (e *Engine) recordPosition(
 	headStalled bool,
 	allowHalted bool,
 ) error {
-	if allowHalted {
-		return errCycleRestart
-	}
 	now := e.deps.Clock.Now()
 	return store.InTx(ctx, e.pool, func(tx pgx.Tx) error {
 		if err := e.deps.Leases.CheckFence(ctx, tx, lease); err != nil {
 			return err
 		}
-		if err := e.lockCursorForWrite(ctx, tx, filter, cursor.nextBlock, false); err != nil {
+		if err := e.lockCursorForWrite(ctx, tx, filter, cursor.nextBlock, allowHalted); err != nil {
 			return err
 		}
 		previous, err := e.readPositionInTx(ctx, tx)
@@ -321,6 +320,22 @@ func (e *Engine) recordPosition(
 		if !previous.finalizedKnown || observation.Finalized.Number > previous.finalized.Number {
 			if _, err := e.deps.Window.Prune(ctx, tx, e.chain, observation.Finalized.Number); err != nil {
 				return err
+			}
+		}
+		if allowHalted {
+			if _, err := e.deps.Incidents.Resolve(
+				ctx, tx, core.IncidentChainHalted, e.chain.String(), core.ResolutionCleared, now,
+			); err != nil {
+				return err
+			}
+			result, err := tx.Exec(ctx, `UPDATE ingest_cursors
+SET status = 'active', halt_kind = NULL, status_reason = NULL, updated_at = $3
+WHERE chain_id = $1 AND stream = $2`, e.chain, "live", now)
+			if err != nil {
+				return store.Classify(err)
+			}
+			if result.RowsAffected() != 1 {
+				return core.Errorf(core.KindUnknown, "ingest.position.cursor", "live cursor disappeared")
 			}
 		}
 		return nil
@@ -386,34 +401,63 @@ func (e *Engine) lockCursorForWrite(
 }
 
 func (e *Engine) insertRawLogs(ctx context.Context, tx pgx.Tx, logs []core.Log, ingestedAt time.Time) error {
-	batch := &pgx.Batch{}
-	for _, log := range logs {
-		var topic0 any
-		if first, ok := log.Topic0(); ok {
-			topic0 = first.Bytes()
+	if len(logs) == 0 {
+		return nil
+	}
+	type rawLogRow struct {
+		BlockHash   string    `json:"block_hash"`
+		LogIndex    uint32    `json:"log_index"`
+		BlockNumber uint64    `json:"block_number"`
+		BlockTime   time.Time `json:"block_time"`
+		TxHash      string    `json:"tx_hash"`
+		TxIndex     uint32    `json:"tx_index"`
+		Address     string    `json:"address"`
+		Topic0      *string   `json:"topic0"`
+		Topics      []string  `json:"topics"`
+		Data        string    `json:"data"`
+	}
+	rows := make([]rawLogRow, len(logs))
+	for index, log := range logs {
+		row := rawLogRow{
+			BlockHash:   hex.EncodeToString(log.BlockHash.Bytes()),
+			LogIndex:    log.LogIndex,
+			BlockNumber: log.BlockNumber,
+			BlockTime:   log.BlockTime,
+			TxHash:      hex.EncodeToString(log.TxHash.Bytes()),
+			TxIndex:     log.TxIndex,
+			Address:     hex.EncodeToString(log.Address.Bytes()),
+			Topics:      make([]string, len(log.Topics)),
+			Data:        hex.EncodeToString(log.Data),
 		}
-		topics := make([][]byte, len(log.Topics))
-		for index, topic := range log.Topics {
-			topics[index] = topic.Bytes()
+		for topicIndex, topic := range log.Topics {
+			row.Topics[topicIndex] = hex.EncodeToString(topic.Bytes())
 		}
-		batch.Queue(`INSERT INTO raw_logs (
+		if len(row.Topics) > 0 {
+			row.Topic0 = &row.Topics[0]
+		}
+		rows[index] = row
+	}
+	payload, err := json.Marshal(rows)
+	if err != nil {
+		return core.E(core.KindUnknown, "ingest.logs.encode", err)
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO raw_logs (
 chain_id, block_hash, log_index, block_number, block_time,
 tx_hash, tx_index, address, topic0, topics, data, canonical, source, ingested_at, orphaned_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE, 'live', $12, NULL)
+)
+SELECT $1, decode(row.block_hash, 'hex'), row.log_index, row.block_number, row.block_time,
+       decode(row.tx_hash, 'hex'), row.tx_index, decode(row.address, 'hex'),
+       CASE WHEN row.topic0 IS NULL THEN NULL ELSE decode(row.topic0, 'hex') END,
+       ARRAY(SELECT decode(value, 'hex') FROM jsonb_array_elements_text(row.topics)),
+       decode(row.data, 'hex'), TRUE, 'live', $3, NULL
+FROM jsonb_to_recordset($2::jsonb) AS row(
+    block_hash text, log_index integer, block_number bigint, block_time timestamptz,
+    tx_hash text, tx_index integer, address text, topic0 text, topics jsonb, data text
+)
 ON CONFLICT (chain_id, block_hash, log_index) DO UPDATE SET
 canonical = TRUE, orphaned_at = NULL
-WHERE NOT raw_logs.canonical`,
-			e.chain, log.BlockHash.Bytes(), log.LogIndex, log.BlockNumber, log.BlockTime,
-			log.TxHash.Bytes(), log.TxIndex, log.Address.Bytes(), topic0, topics, log.Data, ingestedAt)
-	}
-	results := tx.SendBatch(ctx, batch)
-	for range logs {
-		if _, err := results.Exec(); err != nil {
-			_ = results.Close()
-			return store.Classify(err)
-		}
-	}
-	return store.Classify(results.Close())
+WHERE NOT raw_logs.canonical`, e.chain, payload, ingestedAt)
+	return store.Classify(err)
 }
 
 func (e *Engine) rollback(
@@ -438,7 +482,7 @@ func (e *Engine) rollback(
 		if cursor.filterHash != filter.Fingerprint() {
 			return ErrStaleFilter
 		}
-		if cursor.status != "active" {
+		if cursor.status != "active" && (cursor.status != "halted" || cursor.haltKind != "range_failed") {
 			return errCycleRestart
 		}
 		orphanedWindow, err := e.deps.Window.Orphan(ctx, tx, e.chain, reorg.Ancestor.Number, now)
@@ -566,6 +610,9 @@ func (e *Engine) haltRange(
 		if cursor.status == "halted" && cursor.haltKind == "range_failed" {
 			return nil
 		}
+		if cursor.status == "halted" && cursor.haltKind == "finality_violation" {
+			return errCycleRestart
+		}
 		if cursor.status != "active" {
 			return errCycleRestart
 		}
@@ -611,7 +658,10 @@ func (e *Engine) haltFinality(
 		if cursor.filterHash != filter.Fingerprint() {
 			return ErrStaleFilter
 		}
-		if cursor.status != "active" {
+		if cursor.status == "halted" && cursor.haltKind == "finality_violation" {
+			return nil
+		}
+		if cursor.status != "active" && (cursor.status != "halted" || cursor.haltKind != "range_failed") {
 			return errCycleRestart
 		}
 		if err := e.insertReorg(ctx, tx, reorg, 0, 0, true); err != nil {
@@ -624,6 +674,13 @@ WHERE chain_id = $1 AND stream = $2`, e.chain, "live", reason, now); err != nil 
 		}
 		if err := e.deps.Window.SetStatus(ctx, tx, e.chain, core.ChainHalted, reason, now); err != nil {
 			return err
+		}
+		if cursor.status == "halted" && cursor.haltKind == "range_failed" {
+			if _, err := e.deps.Incidents.Resolve(
+				ctx, tx, core.IncidentChainHalted, e.chain.String(), core.ResolutionCleared, now,
+			); err != nil {
+				return err
+			}
 		}
 		_, _, err = e.deps.Incidents.Open(ctx, tx, core.Incident{
 			Kind:       core.IncidentReorgBeyondFinality,

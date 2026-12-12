@@ -1,5 +1,7 @@
 // Package ingest follows the head of one chain and atomically records raw
-// logs, cursor progress, chain position and derived state.
+// logs, cursor progress, chain position and derived state. Filter changes
+// create backfill cursors here; the backfill streams are run by a separate
+// worker package.
 package ingest
 
 import (
@@ -120,7 +122,8 @@ type Config struct {
 	LogRetryLimit int
 
 	// Rand is the caller-seeded source used for retry and poll jitter. The
-	// engine takes ownership of it.
+	// engine takes ownership of it. A source must not be shared by engines.
+	// When nil, NewEngine creates an independent source for this engine.
 	Rand *rand.Rand
 }
 

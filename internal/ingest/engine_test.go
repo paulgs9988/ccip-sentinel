@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/rand/v2"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -80,6 +80,18 @@ id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 payload JSONB NOT NULL
 )`); err != nil {
 		t.Fatalf("create recording sink table: %v", err)
+	}
+	if _, err := pool.Exec(context.Background(), `CREATE FUNCTION ingest_test_notify_cursor() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_notify('ingest_cursor_status', NEW.status || '/' || COALESCE(NEW.halt_kind, ''));
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER ingest_test_cursor_status
+AFTER INSERT OR UPDATE ON ingest_cursors
+FOR EACH ROW EXECUTE FUNCTION ingest_test_notify_cursor()`); err != nil {
+		t.Fatalf("create cursor status notification: %v", err)
 	}
 	registry := prometheus.NewRegistry()
 	clock := testkit.NewClock(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
@@ -187,6 +199,23 @@ func (h *engineHarness) useTagFinality(t *testing.T) {
 	h.view = view
 }
 
+func (h *engineHarness) useDepthFinality(t *testing.T, depth uint64) {
+	t.Helper()
+	view, err := chainpkg.NewView(
+		testChainID,
+		core.FinalityPolicy{Mode: core.FinalityByDepth, Depth: depth},
+		h.window,
+		h.clock,
+		chainpkg.Config{ChainName: "ingest-test"},
+		h.registry,
+	)
+	if err != nil {
+		t.Fatalf("new depth-finality view: %v", err)
+	}
+	h.chain.FinalizeBehind(depth)
+	h.view = view
+}
+
 func runToWait(t *testing.T, engine *Engine, clock *testkit.Clock, lease core.Lease, filter core.LogFilter) (context.CancelFunc, <-chan error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -223,7 +252,7 @@ func driveUntilNext(
 	target uint64,
 ) {
 	t.Helper()
-	for attempt := 0; attempt < 20; attempt++ {
+	for attempt := 0; attempt < 100; attempt++ {
 		waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if err := clock.AwaitWaiters(waitCtx, 1); err != nil {
 			waitCancel()
@@ -276,20 +305,29 @@ func readChanges(t *testing.T, pool *pgxpool.Pool, afterID int64) []core.Change 
 	return changes
 }
 
-func awaitCursorStatus(t *testing.T, pool *pgxpool.Pool, status, haltKind string) {
+func awaitCursorStatus(t *testing.T, h *engineHarness, status, haltKind string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	for ctx.Err() == nil {
+	listener, err := h.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire status listener: %v", err)
+	}
+	defer listener.Release()
+	if _, err := listener.Exec(ctx, `LISTEN ingest_cursor_status`); err != nil {
+		t.Fatalf("listen for cursor status: %v", err)
+	}
+	for {
 		var gotStatus, gotHalt string
-		err := pool.QueryRow(ctx, `SELECT status, COALESCE(halt_kind, '') FROM ingest_cursors
+		err := h.pool.QueryRow(ctx, `SELECT status, COALESCE(halt_kind, '') FROM ingest_cursors
 WHERE chain_id = $1 AND stream = 'live'`, testChainID).Scan(&gotStatus, &gotHalt)
 		if err == nil && gotStatus == status && gotHalt == haltKind {
 			return
 		}
-		runtime.Gosched()
+		if _, err := listener.Conn().WaitForNotification(ctx); err != nil {
+			t.Fatalf("cursor did not reach status %s/%s: %v", status, haltKind, err)
+		}
 	}
-	t.Fatalf("cursor did not reach status %s/%s: %v", status, haltKind, ctx.Err())
 }
 
 func TestLiveFollowsHead(t *testing.T) {
@@ -377,12 +415,12 @@ func TestSpanAdapts(t *testing.T) {
 		})
 	}
 	state := spanState{span: 8}
-	state.succeeded(8, 100, now)
+	state.succeeded(8, 100, true, now)
 	if state.span != 9 || state.good != 8 {
 		t.Fatalf("successful span = %+v, want span 9 good 8", state)
 	}
 	state = spanState{span: 1}
-	state.succeeded(1, 100, now)
+	state.succeeded(1, 100, true, now)
 	if state.span != 2 {
 		t.Fatalf("single successful block grows to %d, want 2", state.span)
 	}
@@ -630,14 +668,7 @@ WHERE chain_id = $1 AND block_hash = $2 AND log_index = $3`,
 		if err := h.clock.AwaitWaiters(waitCtx, 1); err != nil {
 			t.Fatalf("await post-reorg poll: %v", err)
 		}
-		var next uint64
-		if err := h.pool.QueryRow(context.Background(), `SELECT next_block FROM ingest_cursors
-WHERE chain_id = $1 AND stream = 'live'`, testChainID).Scan(&next); err != nil {
-			t.Fatal(err)
-		}
-		if next != 36 {
-			t.Fatalf("cursor next = %d, want 36", next)
-		}
+		driveUntilNext(t, h.pool, h.clock, 36)
 		var reorgs int
 		if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM reorgs
 WHERE chain_id = $1 AND depth >= 5`, testChainID).Scan(&reorgs); err != nil {
@@ -777,7 +808,7 @@ WHERE chain_id = $1 AND canonical`, testChainID).Scan(&canonicalBefore); err != 
 			[]testkit.LogSpec{{Address: testAddress, Topics: []core.Hash{testTopic}, Data: []byte{0x53, 1}}},
 		)
 		h.clock.Advance(2 * time.Second)
-		awaitCursorStatus(t, h.pool, "halted", "finality_violation")
+		awaitCursorStatus(t, h, "halted", "finality_violation")
 
 		var canonicalAfter, changesAfter, violations, incidents, next int
 		if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM raw_logs
@@ -880,8 +911,8 @@ func TestFencedEngineWritesNothing(t *testing.T) {
 	defer joinCancel()
 	select {
 	case err := <-done:
-		if err != nil {
-			t.Fatalf("fenced Run returned %v, want clean end", err)
+		if !errors.Is(err, core.ErrFenced) {
+			t.Fatalf("fenced Run returned %v, want ErrFenced", err)
 		}
 	case <-joinCtx.Done():
 		t.Fatal("fenced Run did not return")
@@ -1250,7 +1281,7 @@ func TestPoisonRangeHaltsAndResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitCancel()
-	awaitCursorStatus(t, h.pool, "halted", "range_failed")
+	awaitCursorStatus(t, h, "halted", "range_failed")
 	var open int
 	if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM incidents
 WHERE kind = 'chain_halted' AND resolved_at IS NULL`).Scan(&open); err != nil {
@@ -1267,7 +1298,7 @@ WHERE kind = 'chain_halted' AND resolved_at IS NULL`).Scan(&open); err != nil {
 		t.Fatal(err)
 	}
 	waitCancel()
-	awaitCursorStatus(t, h.pool, "active", "")
+	awaitCursorStatus(t, h, "active", "")
 	var resolved int
 	if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM incidents
 WHERE kind = 'chain_halted' AND resolved_at IS NOT NULL`).Scan(&resolved); err != nil {
@@ -1466,6 +1497,7 @@ func TestInconsistentRangeIsNotStored(t *testing.T) {
 	lease := h.acquire(t, "inconsistent-range")
 	cancel, done := runToWait(t, engine, h.clock, lease, testFilter)
 	defer stopRun(t, cancel, done)
+	driveUntilNext(t, h.pool, h.clock, 3)
 
 	canonical := h.chain.CanonicalLogs(testFilter, 1, 2)
 	var stored int
@@ -1790,22 +1822,40 @@ func TestChangeCarriesThePosition(t *testing.T) {
 }
 
 func TestIngestionModel(t *testing.T) {
-	const seed = uint64(0xCC1F5EED)
+	const firstSeed = uint64(0xCC1F5EED)
+	for offset := range 10 {
+		seed := firstSeed + uint64(offset) // #nosec G115 -- ten deterministic cases.
+		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
+			runIngestionModel(t, seed, offset >= 5)
+		})
+	}
+}
+
+func runIngestionModel(t *testing.T, seed uint64, historyMode bool) {
+	t.Helper()
 	random := rand.New(rand.NewPCG(seed, seed^0x9E3779B97F4A7C15)) //nolint:gosec // Reproducible model script.
 	h := newEngineHarness(t)
 	mineLogs(h.chain, 5, 0x90)
+	if historyMode {
+		h.useTagFinality(t)
+		h.chain.SetFinalized(2)
+	}
 	engine := h.newEngine(t, databaseSink{}, func(config *Config) {
 		config.InitialSpan = 3
 		config.MaxSpan = 8
 	})
-	lease := h.acquire(t, "model")
+	lease := h.acquire(t, fmt.Sprintf("model-%d-0", seed))
 	cancel, done := runToWait(t, engine, h.clock, lease, testFilter)
-	defer stopRun(t, cancel, done)
+	defer func() { stopRun(t, cancel, done) }()
 
 	for step := 0; step < 30; step++ {
 		head := h.chain.Head().Number
 		if head > 1 && random.IntN(3) == 0 {
-			depth := 1 + random.IntN(int(min(head, 5))) // #nosec G115 -- min bounds the conversion by five.
+			maximumDepth := min(head, uint64(5))
+			if historyMode {
+				maximumDepth = min(maximumDepth, uint64(2))
+			}
+			depth := 1 + random.IntN(int(maximumDepth)) // #nosec G115 -- maximumDepth is at most five.
 			replacements := make([][]testkit.LogSpec, depth)
 			for index := range replacements {
 				replacements[index] = []testkit.LogSpec{{
@@ -1819,9 +1869,36 @@ func TestIngestionModel(t *testing.T) {
 			count := 1 + random.IntN(3)
 			mineLogs(h.chain, count, byte(0x92+step)) // #nosec G115 -- step is bounded by 30.
 		}
+		if historyMode {
+			head = h.chain.Head().Number
+			finalized := uint64(0)
+			if head > 2 {
+				finalized = head - 2
+			}
+			h.chain.SetFinalized(finalized)
+		}
+		if step%10 == 4 {
+			h.upstream.Fail(
+				testkit.MethodLogs,
+				core.E(core.KindTransient, "model.logs", errors.New("injected provider fault")),
+				1,
+			)
+		}
 		h.clock.Advance(2 * time.Second)
 		driveUntilNext(t, h.pool, h.clock, h.chain.Head().Number+1)
 		assertCanonicalModel(t, h.pool, h.chain, seed, step)
+		if step == 9 || step == 19 {
+			stopRun(t, cancel, done)
+			if err := h.leases.Release(context.Background(), lease); err != nil {
+				t.Fatalf("seed %d step %d: release for restart: %v", seed, step, err)
+			}
+			engine = h.newEngine(t, databaseSink{}, func(config *Config) {
+				config.InitialSpan = 3
+				config.MaxSpan = 8
+			})
+			lease = h.acquire(t, fmt.Sprintf("model-%d-%d", seed, step+1))
+			cancel, done = runToWait(t, engine, h.clock, lease, testFilter)
+		}
 	}
 
 	changes := readChanges(t, h.pool, 0)
