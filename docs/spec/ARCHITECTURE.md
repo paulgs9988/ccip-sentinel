@@ -2489,8 +2489,22 @@ sequence numbers in `min..max` that have no canonical execution row, successful 
 source selector. A count above zero is a finding. The evidence names the roots and the first missing sequence numbers.
 Every time in this rule is a block time of the destination chain.
 
-The work is bounded: a root covers at most `lifecycle.MaxRootSpan` sequence numbers (22.1), and the count for one root
-is one range scan of an index (`message_executions_sequence`).
+The work is bounded: a root covers at most `lifecycle.MaxRootSpan` sequence numbers (22.1), the count for one root
+is one range scan of an index (`message_executions_sequence`), and one evaluation of a lane judges roots whose
+spans add up to at most `alert.CommitSpanLimit` sequence numbers (a constant, 2^20). It stops before the root that
+would exceed that, as it stops at `alert.ScanLimit` roots, and has then reached its limit in the sense of 25.3: a
+lane with more roots or more messages than that within `CommitLookback` is a finding when one of its oldest roots
+has a message missing, and unknown otherwise.
+
+**Expired or cleared.** The question of 25.2, asked without the lower bound of the lookback, would read every root
+the lane ever had. The rule asks it of the roots that have left the lookback since the incident was last found
+instead. Each finding records in its evidence the lower bound of the window it was judged over (`windowFrom`). When
+the rule finds a key clear that has an open incident, it reads the canonical roots of the lane whose block time lies
+between that bound and the lower bound of the present window, oldest first, within the same two limits. One of them
+with a sequence number that has no execution means `expired`. None, with all of them read, means `cleared`. When a
+limit is reached without one, or the incident carries no such bound, the resolution is `expired`: nothing is known
+to have been fixed. The key is never unknown for this reason, so an incident whose messages were all executed, or
+all aged out, resolves at the first evaluation that finds the key clear.
 
 A sequence number that has only failed attempts is not missing; its message has a summary in state `failed` and is the
 business of `executions_failed`.
