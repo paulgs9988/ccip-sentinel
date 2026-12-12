@@ -56,6 +56,12 @@ ON CONFLICT (chain_id, address) DO UPDATE SET
 		slices.SortFunc(addresses, compareAddress)
 		for _, address := range addresses {
 			contract := result.contracts[address]
+			var classificationFixed bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+    SELECT 1 FROM lane_contracts WHERE chain_id = $1 AND address = $2 AND confirmed
+)`, r.cfg.ChainID, address.Bytes()).Scan(&classificationFixed); err != nil {
+				return store.Classify(err)
+			}
 			origin := "discovered"
 			if contract.originConfigured {
 				origin = "configured"
@@ -66,14 +72,18 @@ INSERT INTO contracts (
     type_and_version, rmn_remote, fee_quoter, origin, first_seen_at, last_seen_at
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
 ON CONFLICT (chain_id, address) DO UPDATE SET
-    role = EXCLUDED.role, family = EXCLUDED.family, supported = EXCLUDED.supported,
-    unsupported_reason = EXCLUDED.unsupported_reason,
-    type_and_version = EXCLUDED.type_and_version, rmn_remote = EXCLUDED.rmn_remote,
+	role = CASE WHEN $12 THEN contracts.role ELSE EXCLUDED.role END,
+	family = CASE WHEN $12 THEN contracts.family ELSE EXCLUDED.family END,
+	supported = CASE WHEN $12 THEN contracts.supported ELSE EXCLUDED.supported END,
+	unsupported_reason = CASE WHEN $12 THEN contracts.unsupported_reason ELSE EXCLUDED.unsupported_reason END,
+	type_and_version = CASE WHEN $12 THEN contracts.type_and_version ELSE EXCLUDED.type_and_version END,
+	rmn_remote = CASE WHEN $12 THEN contracts.rmn_remote ELSE EXCLUDED.rmn_remote END,
     fee_quoter = EXCLUDED.fee_quoter, origin = EXCLUDED.origin,
     last_seen_at = EXCLUDED.last_seen_at`,
 				r.cfg.ChainID, address.Bytes(), contract.role, nullableVersion(contract.family),
 				contract.supported, nullableString(contract.reason), contract.typeAndVersion,
-				addressValue(contract.rmnRemote), addressValue(contract.feeQuoter), origin, now); err != nil {
+				addressValue(contract.rmnRemote), addressValue(contract.feeQuoter), origin, now,
+				classificationFixed); err != nil {
 				return store.Classify(err)
 			}
 		}
@@ -101,10 +111,10 @@ ON CONFLICT (chain_id, role, remote_selector, address) DO UPDATE SET
     confirmed = lane_contracts.confirmed OR EXCLUDED.confirmed,
     named_block_number = CASE
         WHEN lane_contracts.confirmed OR EXCLUDED.confirmed THEN NULL
-        ELSE EXCLUDED.named_block_number END,
+		ELSE lane_contracts.named_block_number END,
     named_block_hash = CASE
         WHEN lane_contracts.confirmed OR EXCLUDED.confirmed THEN NULL
-        ELSE EXCLUDED.named_block_hash END,
+		ELSE lane_contracts.named_block_hash END,
     watched = EXCLUDED.watched,
     last_seen_at = EXCLUDED.last_seen_at`,
 				r.cfg.ChainID, key.role, key.remote.String(), key.address.Bytes(), pair.confirmed,
@@ -113,9 +123,9 @@ ON CONFLICT (chain_id, role, remote_selector, address) DO UPDATE SET
 			}
 		}
 
-		found := make(map[core.Address]struct{}, len(result.contracts))
+		found := make(map[core.Address]contractRecord, len(result.contracts))
 		for address, contract := range result.contracts {
-			found[address] = struct{}{}
+			found[address] = contract
 			if !contract.supported && contract.reason != string(ccip.UnsupportedOlderVersion) {
 				if err := r.openUnsupported(ctx, tx, contract, now); err != nil {
 					return err
@@ -123,7 +133,7 @@ ON CONFLICT (chain_id, role, remote_selector, address) DO UPDATE SET
 			}
 		}
 		for _, address := range previousTrouble {
-			if _, ok := found[address]; ok {
+			if contract, ok := found[address]; ok && !contract.supported {
 				continue
 			}
 			if _, err := r.incidents.Resolve(ctx, tx, core.IncidentUnsupportedContract,

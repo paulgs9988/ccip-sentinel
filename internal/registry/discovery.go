@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/ccip"
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
+	"github.com/paulgs9988/ccip-sentinel/internal/store"
 )
 
 type discoveryResult struct {
@@ -29,16 +31,24 @@ func (r *Registry) discoverLocked(ctx context.Context, lease core.Lease) (bool, 
 	result, err := r.readDiscovery(ctx)
 	if err != nil {
 		r.metrics.discoveries.WithLabelValues(r.cfg.ChainName, "error").Inc()
+		r.logFailure("discovery", err)
+		if statusErr := r.recordUnknownIfEmpty(ctx, lease, "discovery: "+errorKind(err)); statusErr != nil && fatalLoopError(statusErr) {
+			return false, statusErr
+		}
 		return false, err
 	}
 	changed, err := r.storeDiscovery(ctx, lease, result)
 	if err != nil {
 		r.metrics.discoveries.WithLabelValues(r.cfg.ChainName, "error").Inc()
+		r.logFailure("discovery", err)
 		return false, err
 	}
 	r.metrics.discoveries.WithLabelValues(r.cfg.ChainName, "ok").Inc()
 	if changed {
 		r.signalFilterChange()
+	}
+	if err := r.recordUnknownIfEmpty(ctx, lease, "no supported confirmed ramp"); err != nil {
+		return changed, err
 	}
 	return changed, nil
 }
@@ -88,8 +98,14 @@ func (r *Registry) readDiscovery(ctx context.Context) (discoveryResult, error) {
 	}
 	pairs := make(map[pairKey]pairRecord, len(offRamps)+len(candidates)+len(r.cfg.ExtraContracts))
 	for _, offRamp := range offRamps {
-		if offRamp.SourceSelector == 0 || offRamp.Address.IsZero() {
-			return discoveryResult{}, core.Errorf(core.KindInconsistent, "registry.discover", "Router returned a zero OffRamp pair")
+		if offRamp.Address.IsZero() {
+			r.logger.Warn("skipping zero Router OffRamp", "chain", r.cfg.ChainName,
+				"remote_selector", offRamp.SourceSelector, "address", offRamp.Address.Hex())
+			continue
+		}
+		if offRamp.SourceSelector == 0 {
+			return discoveryResult{}, core.Errorf(core.KindInconsistent, "registry.discover",
+				"Router returned an OffRamp with zero source selector")
 		}
 		candidates[offRamp.SourceSelector] = struct{}{}
 		key := pairKey{role: RoleOffRamp, remote: offRamp.SourceSelector, address: offRamp.Address}
@@ -116,20 +132,63 @@ func (r *Registry) readDiscovery(ctx context.Context) (discoveryResult, error) {
 		pairs[key] = pairRecord{pairKey: key, active: true, watched: watched[selector], named: at}
 	}
 
-	contracts := make(map[core.Address]contractRecord, len(pairs))
+	roles := make(map[core.Address]map[Role]struct{}, len(pairs))
 	for key := range pairs {
-		if existing, ok := contracts[key.address]; ok {
-			if existing.role != key.role {
-				return discoveryResult{}, core.Errorf(core.KindInconsistent, "registry.discover",
-					"Router named %s as both OnRamp and OffRamp", key.address)
-			}
-			continue
+		if roles[key.address] == nil {
+			roles[key.address] = make(map[Role]struct{}, 2)
 		}
-		contract, inspectErr := r.inspectRamp(ctx, client, at, key.address, key.role, "", false)
+		roles[key.address][key.role] = struct{}{}
+	}
+	contracts := make(map[core.Address]contractRecord, len(roles))
+	fixed, err := r.loadConfirmedContracts(ctx)
+	if err != nil {
+		return discoveryResult{}, err
+	}
+	for address, namedRoles := range roles {
+		role := RoleOffRamp // step 2 wins when the contract names neither role.
+		if _, off := namedRoles[RoleOffRamp]; !off {
+			role = RoleOnRamp
+		}
+		var typeData []byte
+		if prior, ok := fixed[address]; ok {
+			role = prior.role
+		}
+		if len(namedRoles) == 2 {
+			data, callErr := client.Call(ctx, address, ccip.TypeAndVersionCall(), at)
+			if callErr != nil && !errors.Is(callErr, core.ErrCallReverted) {
+				return discoveryResult{}, fmt.Errorf("read ramp %s typeAndVersion: %w", address, callErr)
+			}
+			typeData = data
+			if callErr == nil {
+				parsed := ccip.ClassifyTypeAndVersion(data, ccip.RoleOnRamp)
+				if parsed.Type == string(ccip.RoleOnRamp) || strings.HasSuffix(parsed.Type, string(ccip.RoleOnRamp)) {
+					role = RoleOnRamp
+				} else if parsed.Type == string(ccip.RoleOffRamp) || strings.HasSuffix(parsed.Type, string(ccip.RoleOffRamp)) {
+					role = RoleOffRamp
+				}
+			}
+			if prior, ok := fixed[address]; ok {
+				role = prior.role
+			}
+			r.logger.Warn("Router named contract in both ramp roles", "chain", r.cfg.ChainName,
+				"address", address.Hex(), "kept_role", role)
+			for key := range pairs {
+				if key.address == address && key.role != role {
+					delete(pairs, key)
+				}
+			}
+		}
+		var contract contractRecord
+		var inspectErr error
+		if prior, ok := fixed[address]; ok {
+			contract, inspectErr = r.inspectConfirmedRamp(ctx, client, at, prior, typeData)
+		} else {
+			contract, inspectErr = r.inspectRampWithType(ctx, client, at, address, role, "", typeData)
+		}
 		if inspectErr != nil {
 			return discoveryResult{}, inspectErr
 		}
-		contracts[key.address] = contract
+		contracts[address] = contract
 	}
 
 	for _, extra := range r.cfg.ExtraContracts {
@@ -139,10 +198,11 @@ func (r *Registry) readDiscovery(ctx context.Context) (discoveryResult, error) {
 			watched: watched[extra.RemoteSelector],
 		}
 		if existing, ok := contracts[extra.Address]; ok && existing.role != extra.Role {
-			return discoveryResult{}, core.Errorf(core.KindInvalidRequest, "registry.discover",
-				"configured ramp %s has a different Router role", extra.Address)
+			r.logger.Warn("configured ramp has a different Router role", "chain", r.cfg.ChainName,
+				"address", extra.Address.Hex(), "configured_role", extra.Role, "router_role", existing.role)
+			continue
 		}
-		contract, _ := r.inspectRamp(ctx, client, at, extra.Address, extra.Role, extra.Family, false)
+		contract, _ := r.inspectRamp(ctx, client, at, extra.Address, extra.Role, extra.Family)
 		contract.address = extra.Address
 		contract.role = extra.Role
 		contract.family = extra.Family
@@ -153,7 +213,11 @@ func (r *Registry) readDiscovery(ctx context.Context) (discoveryResult, error) {
 	}
 
 	var armProxy *core.Address
-	if data, callErr := client.Call(ctx, r.cfg.Router, ccip.GetArmProxyCall(), at); callErr == nil {
+	data, callErr := client.Call(ctx, r.cfg.Router, ccip.GetArmProxyCall(), at)
+	if callErr != nil && !errors.Is(callErr, core.ErrCallReverted) {
+		return discoveryResult{}, fmt.Errorf("read Router arm proxy: %w", callErr)
+	}
+	if callErr == nil {
 		if address, decodeErr := ccip.DecodeGetArmProxyReturn(data); decodeErr == nil && !address.IsZero() {
 			armProxy = &address
 		}
@@ -164,6 +228,52 @@ func (r *Registry) readDiscovery(ctx context.Context) (discoveryResult, error) {
 	}, nil
 }
 
+func (r *Registry) loadConfirmedContracts(ctx context.Context) (map[core.Address]contractRecord, error) {
+	rows, err := r.pool.Query(ctx, `
+SELECT c.address, c.role, c.family, c.type_and_version, c.rmn_remote, c.fee_quoter
+FROM contracts c
+WHERE c.chain_id = $1 AND c.supported AND EXISTS (
+    SELECT 1 FROM lane_contracts lc
+    WHERE lc.chain_id = c.chain_id AND lc.address = c.address AND lc.confirmed
+)`, r.cfg.ChainID)
+	if err != nil {
+		return nil, store.Classify(err)
+	}
+	defer rows.Close()
+	result := make(map[core.Address]contractRecord)
+	for rows.Next() {
+		var addressBytes, rmnBytes, feeBytes []byte
+		var role Role
+		var family string
+		var typeAndVersion *string
+		if err := rows.Scan(&addressBytes, &role, &family, &typeAndVersion, &rmnBytes, &feeBytes); err != nil {
+			return nil, store.Classify(err)
+		}
+		address, err := core.AddressFromBytes(addressBytes)
+		if err != nil {
+			return nil, err
+		}
+		record := contractRecord{address: address, role: role, family: core.MessageVersion(family),
+			supported: true, typeAndVersion: typeAndVersion}
+		if len(rmnBytes) != 0 {
+			rmn, err := core.AddressFromBytes(rmnBytes)
+			if err != nil {
+				return nil, err
+			}
+			record.rmnRemote = &rmn
+		}
+		if len(feeBytes) != 0 {
+			fee, err := core.AddressFromBytes(feeBytes)
+			if err != nil {
+				return nil, err
+			}
+			record.feeQuoter = &fee
+		}
+		result[address] = record
+	}
+	return result, store.Classify(rows.Err())
+}
+
 func (r *Registry) inspectRamp(
 	ctx context.Context,
 	client core.ChainClient,
@@ -171,10 +281,24 @@ func (r *Registry) inspectRamp(
 	address core.Address,
 	role Role,
 	configuredFamily core.MessageVersion,
-	historical bool,
+) (contractRecord, error) {
+	return r.inspectRampWithType(ctx, client, at, address, role, configuredFamily, nil)
+}
+
+func (r *Registry) inspectRampWithType(
+	ctx context.Context,
+	client core.ChainClient,
+	at core.BlockRef,
+	address core.Address,
+	role Role,
+	configuredFamily core.MessageVersion,
+	typeData []byte,
 ) (contractRecord, error) {
 	record := contractRecord{address: address, role: role}
-	data, err := client.Call(ctx, address, ccip.TypeAndVersionCall(), at)
+	data, err := typeData, error(nil)
+	if data == nil {
+		data, err = client.Call(ctx, address, ccip.TypeAndVersionCall(), at)
+	}
 	if err != nil && !errors.Is(err, core.ErrCallReverted) {
 		if configuredFamily == "" {
 			return contractRecord{}, fmt.Errorf("read ramp %s typeAndVersion: %w", address, err)
@@ -236,30 +360,95 @@ func (r *Registry) inspectRamp(
 	}
 
 	if role == RoleOnRamp {
-		dynamicData, dynamicErr := client.Call(ctx, address, ccip.GetDynamicConfigCall(), at)
-		if historical && stateUnavailable(dynamicErr) {
-			return contractRecord{}, fmt.Errorf("read historical ramp %s dynamic config: %w", address, dynamicErr)
-		}
-		if dynamicErr == nil {
-			dynamic, decodeErr := ccip.DecodeOnRampDynamicConfigReturn(dynamicData, record.family)
-			if decodeErr == nil && !dynamic.FeeQuoter.IsZero() {
-				feeData, feeErr := client.Call(ctx, dynamic.FeeQuoter, ccip.TypeAndVersionCall(), at)
-				if historical && stateUnavailable(feeErr) {
-					return contractRecord{}, fmt.Errorf("read historical FeeQuoter %s: %w", dynamic.FeeQuoter, feeErr)
-				}
-				if feeErr == nil && feeQuoterAccepted(feeData, record.family) {
-					record.feeQuoter = &dynamic.FeeQuoter
-				}
-			}
+		record.feeQuoter, err = r.readFeeQuoter(ctx, client, at, address, record.family)
+		if err != nil {
+			return contractRecord{}, err
 		}
 	}
 	return record, nil
 }
 
-func (r *Registry) warnConfigured(address core.Address, step, message string) {
-	if r.cfg.Warn != nil {
-		r.cfg.Warn(Warning{Address: address, Step: step, Message: message})
+func (r *Registry) inspectConfirmedRamp(
+	ctx context.Context,
+	client core.ChainClient,
+	at core.BlockRef,
+	prior contractRecord,
+	typeData []byte,
+) (contractRecord, error) {
+	data, err := typeData, error(nil)
+	if data == nil {
+		data, err = client.Call(ctx, prior.address, ccip.TypeAndVersionCall(), at)
 	}
+	if err != nil && !errors.Is(err, core.ErrCallReverted) {
+		return contractRecord{}, fmt.Errorf("read ramp %s typeAndVersion: %w", prior.address, err)
+	}
+	if err != nil {
+		r.logger.Warn("ignoring later ramp classification", "chain", r.cfg.ChainName,
+			"address", prior.address.Hex(), "reason", "unreadable")
+	} else {
+		answer := classifyRamp(data, prior.role)
+		if !answer.supported || answer.family != prior.family {
+			r.logger.Warn("ignoring later ramp classification", "chain", r.cfg.ChainName,
+				"address", prior.address.Hex(), "reason", answer.reason)
+		}
+	}
+	staticData, staticErr := client.Call(ctx, prior.address, ccip.GetStaticConfigCall(), at)
+	if staticErr != nil && !errors.Is(staticErr, core.ErrCallReverted) {
+		return contractRecord{}, fmt.Errorf("read ramp %s static config: %w", prior.address, staticErr)
+	}
+	if staticErr != nil {
+		r.logger.Warn("ignoring later ramp static configuration", "chain", r.cfg.ChainName,
+			"address", prior.address.Hex(), "reason", "unreadable")
+	} else if static, decodeErr := ccip.DecodeStaticConfigReturn(staticData, prior.family, ccipRole(prior.role)); decodeErr != nil ||
+		static.ChainSelector != r.cfg.Selector || prior.rmnRemote == nil || static.RMNRemote != *prior.rmnRemote {
+		r.logger.Warn("ignoring later ramp static configuration", "chain", r.cfg.ChainName,
+			"address", prior.address.Hex())
+	}
+	if prior.role == RoleOnRamp {
+		prior.feeQuoter, err = r.readFeeQuoter(ctx, client, at, prior.address, prior.family)
+		if err != nil {
+			return contractRecord{}, err
+		}
+	}
+	return prior, nil
+}
+
+func (r *Registry) readFeeQuoter(
+	ctx context.Context,
+	client core.ChainClient,
+	at core.BlockRef,
+	ramp core.Address,
+	family core.MessageVersion,
+) (*core.Address, error) {
+	dynamicData, err := client.Call(ctx, ramp, ccip.GetDynamicConfigCall(), at)
+	if err != nil {
+		if errors.Is(err, core.ErrCallReverted) {
+			return emptyFeeQuoter()
+		}
+		return nil, fmt.Errorf("read ramp %s dynamic config: %w", ramp, err)
+	}
+	dynamic, err := ccip.DecodeOnRampDynamicConfigReturn(dynamicData, family)
+	if err != nil || dynamic.FeeQuoter.IsZero() {
+		return emptyFeeQuoter()
+	}
+	feeData, err := client.Call(ctx, dynamic.FeeQuoter, ccip.TypeAndVersionCall(), at)
+	if err != nil {
+		if errors.Is(err, core.ErrCallReverted) {
+			return emptyFeeQuoter()
+		}
+		return nil, fmt.Errorf("read FeeQuoter %s typeAndVersion: %w", dynamic.FeeQuoter, err)
+	}
+	if !ccip.ClassifyFeeQuoterTypeAndVersion(feeData, family).Supported {
+		return nil, nil
+	}
+	return &dynamic.FeeQuoter, nil
+}
+
+func emptyFeeQuoter() (*core.Address, error) { return nil, nil }
+
+func (r *Registry) warnConfigured(address core.Address, step, message string) {
+	r.logger.Warn("configured contract answer differs from configuration", "chain", r.cfg.ChainName,
+		"address", address.Hex(), "step", step, "answer", message)
 }
 
 func ccipRole(role Role) ccip.ContractRole {

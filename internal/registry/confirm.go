@@ -13,11 +13,12 @@ import (
 )
 
 type confirmationPlan struct {
-	confirmed   map[pairKey]contractRecord
-	byOwnBlock  map[pairKey]struct{}
-	reanchored  map[pairKey]reanchoredPair
-	deleted     map[pairKey]struct{}
-	rediscovery *discoveryResult
+	confirmed      map[pairKey]contractRecord
+	byOwnBlock     map[pairKey]struct{}
+	reanchored     map[pairKey]reanchoredPair
+	deleted        map[pairKey]struct{}
+	rediscovery    *discoveryResult
+	rediscoveryErr error
 }
 
 type reanchoredPair struct {
@@ -48,6 +49,7 @@ func (r *Registry) Confirm(ctx context.Context, lease core.Lease) (bool, error) 
 		return false, err
 	}
 	changed := false
+	var rediscoveryErr error
 	if plan.rediscovery != nil {
 		discoveryChanged, storeErr := r.storeDiscovery(ctx, lease, *plan.rediscovery)
 		outcome := "ok"
@@ -63,12 +65,23 @@ func (r *Registry) Confirm(ctx context.Context, lease core.Lease) (bool, error) 
 			r.signalFilterChange()
 		}
 	}
+	if plan.rediscoveryErr != nil {
+		rediscoveryErr = plan.rediscoveryErr
+		r.metrics.discoveries.WithLabelValues(r.cfg.ChainName, "error").Inc()
+		r.logFailure("discovery", rediscoveryErr)
+	}
 	confirmationChanged, err := r.storeConfirmation(ctx, lease, plan)
 	changed = changed || confirmationChanged
 	if changed && err == nil {
 		r.signalFilterChange()
 	}
-	return changed, err
+	if err != nil {
+		return changed, err
+	}
+	if statusErr := r.recordUnknownIfEmpty(ctx, lease, "first pair not confirmed yet"); statusErr != nil {
+		return changed, statusErr
+	}
+	return changed, rediscoveryErr
 }
 
 func (r *Registry) loadUnconfirmed(ctx context.Context) ([]pairRecord, error) {
@@ -130,7 +143,7 @@ func (r *Registry) planConfirmation(
 	for key := range finalFound {
 		contract, ok := classified[key.address]
 		if !ok {
-			contract, err = r.inspectRamp(ctx, client, final.Ref(), key.address, key.role, "", true)
+			contract, err = r.inspectRamp(ctx, client, final.Ref(), key.address, key.role, "")
 			if err != nil {
 				if stateUnavailable(err) {
 					continue
@@ -163,7 +176,8 @@ func (r *Registry) planConfirmation(
 	if len(replaced) != 0 {
 		latest, err := r.readDiscovery(ctx)
 		if err != nil {
-			return confirmationPlan{}, err
+			plan.rediscoveryErr = err
+			return plan, nil //nolint:nilerr // prior confirmations remain writable when refresh fails
 		}
 		plan.rediscovery = &latest
 		for _, key := range replaced {
@@ -270,13 +284,31 @@ func (r *Registry) storeConfirmation(
 		slices.SortFunc(keys, comparePairKey)
 		for _, key := range keys {
 			contract := plan.confirmed[key]
+			var classificationFixed bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+    SELECT 1 FROM lane_contracts WHERE chain_id = $1 AND address = $2 AND confirmed
+)`, r.cfg.ChainID, key.address.Bytes()).Scan(&classificationFixed); err != nil {
+				return store.Classify(err)
+			}
+			var hadIncidentClassification bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+    SELECT 1 FROM contracts WHERE chain_id = $1 AND address = $2 AND NOT supported
+      AND unsupported_reason <> 'older_version'
+)`, r.cfg.ChainID, key.address.Bytes()).Scan(&hadIncidentClassification); err != nil {
+				return store.Classify(err)
+			}
 			if _, err := tx.Exec(ctx, `
-UPDATE contracts SET family = $3, supported = $4, unsupported_reason = $5,
-    type_and_version = $6, rmn_remote = $7, fee_quoter = $8
+UPDATE contracts SET
+    family = CASE WHEN $9 THEN family ELSE $3 END,
+    supported = CASE WHEN $9 THEN supported ELSE $4 END,
+    unsupported_reason = CASE WHEN $9 THEN unsupported_reason ELSE $5 END,
+    type_and_version = CASE WHEN $9 THEN type_and_version ELSE $6 END,
+    rmn_remote = CASE WHEN $9 THEN rmn_remote ELSE $7 END,
+    fee_quoter = $8
 WHERE chain_id = $1 AND address = $2`,
 				r.cfg.ChainID, key.address.Bytes(), nullableVersion(contract.family), contract.supported,
 				nullableString(contract.reason), contract.typeAndVersion,
-				addressValue(contract.rmnRemote), addressValue(contract.feeQuoter)); err != nil {
+				addressValue(contract.rmnRemote), addressValue(contract.feeQuoter), classificationFixed); err != nil {
 				return store.Classify(err)
 			}
 			if _, err := tx.Exec(ctx, `
@@ -285,8 +317,13 @@ WHERE chain_id = $1 AND role = $2 AND remote_selector = $3::numeric AND address 
 				r.cfg.ChainID, key.role, key.remote.String(), key.address.Bytes()); err != nil {
 				return store.Classify(err)
 			}
-			if !contract.supported && contract.reason != string(ccip.UnsupportedOlderVersion) {
+			if !classificationFixed && !contract.supported && contract.reason != string(ccip.UnsupportedOlderVersion) {
 				if err := r.openUnsupported(ctx, tx, contract, now); err != nil {
+					return err
+				}
+			} else if !classificationFixed && contract.supported && hadIncidentClassification {
+				if _, err := r.incidents.Resolve(ctx, tx, core.IncidentUnsupportedContract,
+					r.unsupportedKey(key.address), core.ResolutionCleared, now); err != nil {
 					return err
 				}
 			}
@@ -301,13 +338,24 @@ WHERE chain_id = $1 AND role = $2 AND remote_selector = $3::numeric AND address 
 		}
 		for key, reanchored := range plan.reanchored {
 			contract := reanchored.contract
+			var classificationFixed bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+    SELECT 1 FROM lane_contracts WHERE chain_id = $1 AND address = $2 AND confirmed
+)`, r.cfg.ChainID, key.address.Bytes()).Scan(&classificationFixed); err != nil {
+				return store.Classify(err)
+			}
 			if _, err := tx.Exec(ctx, `
-UPDATE contracts SET family = $3, supported = $4, unsupported_reason = $5,
-    type_and_version = $6, rmn_remote = $7, fee_quoter = $8
+UPDATE contracts SET
+    family = CASE WHEN $9 THEN family ELSE $3 END,
+    supported = CASE WHEN $9 THEN supported ELSE $4 END,
+    unsupported_reason = CASE WHEN $9 THEN unsupported_reason ELSE $5 END,
+    type_and_version = CASE WHEN $9 THEN type_and_version ELSE $6 END,
+    rmn_remote = CASE WHEN $9 THEN rmn_remote ELSE $7 END,
+    fee_quoter = $8
 WHERE chain_id = $1 AND address = $2`,
 				r.cfg.ChainID, key.address.Bytes(), nullableVersion(contract.family), contract.supported,
 				nullableString(contract.reason), contract.typeAndVersion,
-				addressValue(contract.rmnRemote), addressValue(contract.feeQuoter)); err != nil {
+				addressValue(contract.rmnRemote), addressValue(contract.feeQuoter), classificationFixed); err != nil {
 				return store.Classify(err)
 			}
 			if _, err := tx.Exec(ctx, `

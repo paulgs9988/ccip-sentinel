@@ -24,14 +24,6 @@ type ExtraContract struct {
 	RemoteSelector core.ChainSelector
 }
 
-// Warning reports a configured contract whose self-description disagrees
-// with configuration. Configured contracts remain trusted and followed.
-type Warning struct {
-	Address core.Address
-	Step    string
-	Message string
-}
-
 // ChainConfig contains the registry-owned configuration for one chain.
 type ChainConfig struct {
 	ChainID         core.ChainID
@@ -41,7 +33,6 @@ type ChainConfig struct {
 	DataSource      core.DataSource
 	Watched         []core.ChainSelector
 	ExtraContracts  []ExtraContract
-	Warn            func(Warning)
 	RefreshInterval time.Duration
 	StatusInterval  time.Duration
 }

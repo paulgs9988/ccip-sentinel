@@ -9,8 +9,10 @@
 // Each method returns whether its committed transaction changed the set of
 // addresses in Filter; FilterChanges provides a coalescing wake-up signal for
 // callers that do not invoke the methods directly. Run schedules all three
-// operations with the injected core.Clock. ChainConfig.Warn receives the
-// non-fatal self-description warnings produced by configured extra contracts.
+// operations with the injected core.Clock. Contract disagreements and
+// operation failures are written to the logger supplied to New. The supplied
+// core.BlockWindowWriter records the chain as unknown while Filter is empty;
+// the engine owns chain status after the first address enters the filter.
 //
 // Filter contains the five supported CCIP event topics and every supported
 // ramp that has at least one confirmed pair, including inactive pairs. A

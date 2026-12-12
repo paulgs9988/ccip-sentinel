@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"log/slog"
 	"slices"
 	"sync"
 	"testing"
@@ -29,14 +30,26 @@ func TestRoleClassification(t *testing.T) {
 	}{
 		{"onramp 1.6", RoleOnRamp, "OnRamp 1.6.0", true, core.Version16, ""},
 		{"onramp suffix", RoleOnRamp, "OnRamp 1.6.2-dev", true, core.Version16, ""},
+		{"onramp hyphenated suffix", RoleOnRamp, "OnRamp 1.6.2-beta-1", true, core.Version16, ""},
+		{"offramp 1.6", RoleOffRamp, "OffRamp 1.6.0", true, core.Version16, ""},
+		{"offramp hyphenated suffix", RoleOffRamp, "OffRamp 1.6.2-beta-1", true, core.Version16, ""},
 		{"offramp 2.0", RoleOffRamp, "OffRamp 2.0.9", true, core.Version20, ""},
+		{"onramp 2.0", RoleOnRamp, "OnRamp 2.0.9", true, core.Version20, ""},
+		{"other role reverse", RoleOffRamp, "OnRamp 1.6.0", false, "", "unknown_version"},
 		{"other role", RoleOnRamp, "OffRamp 1.6.0", false, "", "unknown_version"},
+		{"legacy own role onramp", RoleOnRamp, "OnRamp 1.5.0", false, "", "older_version"},
 		{"legacy own role", RoleOffRamp, "OffRamp 1.5.0", false, "", "older_version"},
 		{"legacy evm own role", RoleOnRamp, "EVM2EVMOnRamp 1.2.0", false, "", "older_version"},
+		{"legacy evm own role off", RoleOffRamp, "EVM2EVMOffRamp 1.2.0", false, "", "older_version"},
 		{"evm at 1.6", RoleOnRamp, "EVM2EVMOnRamp 1.6.0", false, "", "unknown_version"},
 		{"legacy evm other role", RoleOnRamp, "EVM2EVMOffRamp 1.5.0", false, "", "unknown_version"},
 		{"future", RoleOffRamp, "OffRamp 2.1.0", false, "", "unknown_version"},
+		{"future onramp", RoleOnRamp, "OnRamp 2.1.0", false, "", "unknown_version"},
 		{"bad version", RoleOffRamp, "OffRamp 2.x.0", false, "", "unreadable"},
+		{"bad version onramp", RoleOnRamp, "OnRamp 2.x.0", false, "", "unreadable"},
+		{"leading zero major", RoleOnRamp, "OnRamp 01.6.0", false, "", "unreadable"},
+		{"leading zero minor", RoleOffRamp, "OffRamp 1.06.0", false, "", "unreadable"},
+		{"empty suffix", RoleOnRamp, "OnRamp 1.6.0-", false, "", "unreadable"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -123,6 +136,9 @@ func TestDiscoveryConfirmationFilterAndFence(t *testing.T) {
 		{SourceSelector: 300, Address: off16b},
 	}
 	failOffRampRead := false
+	var clock *testkit.Clock
+	advanceListClock := false
+	listClockAdvanced := false
 
 	var callsMu sync.Mutex
 	var callBlocks []core.BlockRef
@@ -140,6 +156,10 @@ func TestDiscoveryConfirmationFilterAndFence(t *testing.T) {
 		case ccip.SelectorTypeAndVersion:
 			return abiString("Router 1.2.0"), nil
 		case ccip.SelectorGetOffRamps:
+			if advanceListClock && !listClockAdvanced {
+				clock.Advance(time.Minute)
+				listClockAdvanced = true
+			}
 			if failOffRampRead {
 				return nil, core.ErrCallReverted
 			}
@@ -193,17 +213,16 @@ func TestDiscoveryConfirmationFilterAndFence(t *testing.T) {
 		return nil, core.ErrCallReverted
 	})
 
-	clock := testkit.NewClock(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	clock = testkit.NewClock(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
 	leases := &testLeaseManager{}
 	incidents := &recordingIncidents{}
 	view := &fixedView{final: head}
-	var warnings []Warning
-	reg, err := New(pool, testkit.NewPinner(chain.Client()), view, leases, incidents, clock,
+	reg, err := New(pool, testkit.NewPinner(chain.Client()), view, leases, incidents,
+		&testWindow{}, clock, slog.Default(),
 		ChainConfig{ChainID: seed.ChainID, ChainName: seed.Name, Selector: seed.Selector,
 			Router: router, DataSource: core.DataSimulated, Watched: []core.ChainSelector{200},
 			ExtraContracts: []ExtraContract{{Address: extra, Role: RoleOnRamp,
-				Family: core.Version16, RemoteSelector: 600}},
-			Warn: func(warning Warning) { warnings = append(warnings, warning) }},
+				Family: core.Version16, RemoteSelector: 600}}},
 		prometheus.NewRegistry())
 	if err != nil {
 		t.Fatal(err)
@@ -224,8 +243,13 @@ func TestDiscoveryConfirmationFilterAndFence(t *testing.T) {
 		t.Fatalf("initial filter = %#v", filter)
 	}
 	assertCounts(t, pool, 6, 5, 4)
-	if len(warnings) != 2 {
-		t.Fatalf("configured contract produced %d warnings, want 2", len(warnings))
+	var storedArm []byte
+	if err := pool.QueryRow(context.Background(), `SELECT arm_proxy FROM contracts
+WHERE chain_id = $1 AND address = $2`, seed.ChainID, router.Bytes()).Scan(&storedArm); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(storedArm, arm.Bytes()) {
+		t.Fatalf("stored arm proxy = %x, want %x", storedArm, arm.Bytes())
 	}
 	callsMu.Lock()
 	if len(callBlocks) == 0 || !slices.Equal(callBlocks, slices.Repeat([]core.BlockRef{head.Ref()}, len(callBlocks))) {
@@ -256,6 +280,8 @@ func TestDiscoveryConfirmationFilterAndFence(t *testing.T) {
 	newOff := testAddress(9)
 	offRamps = append(offRamps, ccip.OffRampRef{SourceSelector: 400, Address: newOff})
 	handleRamp(newOff, RoleOffRamp, core.Version16, "OffRamp 1.6.0")
+	readStartedAt := clock.Now()
+	advanceListClock = true
 	changed, err = reg.CheckStatus(context.Background(), lease)
 	if err != nil {
 		t.Fatal(err)
@@ -270,7 +296,7 @@ SELECT ramps_read_block_number, ramps_read_at FROM contracts
 WHERE chain_id = $1 AND address = $2`, seed.ChainID, router.Bytes()).Scan(&rampsBlock, &rampsAt); err != nil {
 		t.Fatal(err)
 	}
-	if rampsBlock != head.Number || !rampsAt.Equal(clock.Now()) {
+	if rampsBlock != head.Number || !rampsAt.Equal(readStartedAt) {
 		t.Fatalf("ramps read record = block %d at %v", rampsBlock, rampsAt)
 	}
 	var newPair bool
@@ -281,6 +307,34 @@ SELECT 1 FROM lane_contracts WHERE chain_id = $1 AND address = $2)`, seed.ChainI
 	if !newPair {
 		t.Fatal("status OffRamp-list read did not trigger discovery")
 	}
+	var statusBefore time.Time
+	if err := pool.QueryRow(context.Background(), `SELECT status_checked_at FROM lane_contracts
+WHERE chain_id = $1 AND address = $2 AND remote_selector = 200`, seed.ChainID, on20.Bytes()).Scan(&statusBefore); err != nil {
+		t.Fatal(err)
+	}
+	broken := testAddress(12)
+	offRamps = append(offRamps, ccip.OffRampRef{SourceSelector: 401, Address: broken})
+	chain.HandleCall(broken, func(context.Context, []byte, core.BlockRef) ([]byte, error) {
+		return nil, core.E(core.KindTransient, "eth_call", errors.New("temporary ramp failure"))
+	})
+	clock.Advance(time.Minute)
+	if _, err := reg.CheckStatus(context.Background(), lease); core.KindOf(err) != core.KindTransient {
+		t.Fatalf("status-triggered discovery error = %v", err)
+	}
+	var rampsAfterBroken, statusAfter time.Time
+	if err := pool.QueryRow(context.Background(), `SELECT ramps_read_at FROM contracts
+WHERE chain_id = $1 AND address = $2`, seed.ChainID, router.Bytes()).Scan(&rampsAfterBroken); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(context.Background(), `SELECT status_checked_at FROM lane_contracts
+WHERE chain_id = $1 AND address = $2 AND remote_selector = 200`, seed.ChainID, on20.Bytes()).Scan(&statusAfter); err != nil {
+		t.Fatal(err)
+	}
+	if !rampsAfterBroken.Equal(rampsAt) || !statusAfter.After(statusBefore) {
+		t.Fatalf("failed discovery ramps/status times = %v/%v, previous %v/%v",
+			rampsAfterBroken, statusAfter, rampsAt, statusBefore)
+	}
+	offRamps = offRamps[:len(offRamps)-1]
 	clock.Advance(time.Minute)
 	failOffRampRead = true
 	if _, err := reg.CheckStatus(context.Background(), lease); err == nil {
@@ -301,7 +355,8 @@ SELECT ramps_read_at FROM contracts WHERE chain_id = $1 AND address = $2`,
 	offRamps = append(offRamps, ccip.OffRampRef{SourceSelector: 500, Address: fencedOnly})
 	handleRamp(fencedOnly, RoleOffRamp, core.Version16, "OffRamp 1.6.0")
 	fenced := &testLeaseManager{checkErr: core.ErrFenced}
-	regFenced, err := New(pool, testkit.NewPinner(chain.Client()), view, fenced, incidents, clock,
+	regFenced, err := New(pool, testkit.NewPinner(chain.Client()), view, fenced, incidents,
+		&testWindow{}, clock, slog.Default(),
 		ChainConfig{ChainID: seed.ChainID, ChainName: seed.Name + "-fenced", Selector: seed.Selector,
 			Router: router, DataSource: core.DataSimulated, Watched: []core.ChainSelector{200}},
 		prometheus.NewRegistry())
@@ -413,6 +468,7 @@ func TestReplacedDiscoveryIsReanchoredOrDeleted(t *testing.T) {
 			name = "reanchored"
 		}
 		t.Run(name, func(t *testing.T) {
+			pool := testkit.NewDB(t)
 			chain := testkit.NewChain(t, 55, testkit.WithSeed("registry-replaced-"+name))
 			old := chain.Mine(2)[1]
 			replacement := chain.Reorg(1, nil, nil)
@@ -452,7 +508,9 @@ func TestReplacedDiscoveryIsReanchoredOrDeleted(t *testing.T) {
 			})
 			client := chain.Client()
 			r := &Registry{
+				pool:   pool,
 				pinner: testkit.NewPinner(client),
+				logger: slog.Default(),
 				cfg: ChainConfig{ChainID: 55, ChainName: "replaced", Selector: 100,
 					Router: router, DataSource: core.DataSimulated},
 			}
@@ -532,7 +590,7 @@ func TestUnsupportedIncidentsAndFailedDiscovery(t *testing.T) {
 	clock := testkit.NewClock(time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC))
 	incidents := &recordingIncidents{}
 	reg, err := New(pool, testkit.NewPinner(chain.Client()), &fixedView{final: chain.Head()},
-		&testLeaseManager{}, incidents, clock,
+		&testLeaseManager{}, incidents, &testWindow{}, clock, slog.Default(),
 		ChainConfig{ChainID: seed.ChainID, ChainName: seed.Name, Selector: seed.Selector,
 			Router: router, DataSource: core.DataSimulated}, prometheus.NewRegistry())
 	if err != nil {
@@ -590,6 +648,12 @@ func (v *fixedView) Observe(context.Context, core.ChainClient) (core.Observation
 }
 
 type testLeaseManager struct{ checkErr error }
+
+type testWindow struct{ core.BlockWindowWriter }
+
+func (*testWindow) SetStatus(context.Context, pgx.Tx, core.ChainID, core.ChainStatus, string, time.Time) error {
+	return nil
+}
 
 func (*testLeaseManager) Acquire(context.Context, string, string, time.Duration) (core.Lease, error) {
 	return core.Lease{}, nil

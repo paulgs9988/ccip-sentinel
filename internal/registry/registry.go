@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -19,7 +20,9 @@ type Registry struct {
 	view      core.ChainView
 	leases    core.LeaseManager
 	incidents core.IncidentStore
+	window    core.BlockWindowWriter
 	clock     core.Clock
+	logger    *slog.Logger
 	cfg       ChainConfig
 	metrics   *registryMetrics
 
@@ -35,7 +38,9 @@ func New(
 	view core.ChainView,
 	leases core.LeaseManager,
 	incidents core.IncidentStore,
+	window core.BlockWindowWriter,
 	clock core.Clock,
+	logger *slog.Logger,
 	cfg ChainConfig,
 	registerer prometheus.Registerer,
 ) (*Registry, error) {
@@ -44,16 +49,16 @@ func New(
 	if err != nil {
 		return nil, err
 	}
-	if pool == nil || pinner == nil || view == nil || leases == nil || incidents == nil || clock == nil {
-		return nil, fmt.Errorf("registry: pool, pinner, ChainView, lease manager, incident store and clock are required")
+	if pool == nil || pinner == nil || view == nil || leases == nil || incidents == nil || window == nil || clock == nil || logger == nil {
+		return nil, fmt.Errorf("registry: pool, pinner, ChainView, lease manager, incident store, block-window writer, clock and logger are required")
 	}
 	metrics, err := newRegistryMetrics(pool, clock, cfg, registerer)
 	if err != nil {
 		return nil, err
 	}
 	return &Registry{
-		pool: pool, pinner: pinner, view: view, leases: leases, incidents: incidents,
-		clock: clock, cfg: cfg, metrics: metrics, changes: make(chan struct{}, 1),
+		pool: pool, pinner: pinner, view: view, leases: leases, incidents: incidents, window: window,
+		clock: clock, logger: logger, cfg: cfg, metrics: metrics, changes: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -92,7 +97,11 @@ func (r *Registry) Run(ctx context.Context, lease core.Lease) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-refresh.C():
-			if _, err := r.Discover(ctx, lease); fatalLoopError(err) {
+			_, discoverErr := r.Discover(ctx, lease)
+			if fatalLoopError(discoverErr) {
+				return discoverErr
+			}
+			if _, err := r.Confirm(ctx, lease); fatalLoopError(err) {
 				return err
 			}
 			refresh.Reset(r.cfg.RefreshInterval)

@@ -48,56 +48,100 @@ func (r *Registry) CheckStatus(ctx context.Context, lease core.Lease) (bool, err
 	outcome := "ok"
 	if err != nil {
 		outcome = "error"
+		r.logFailure("status read", err)
 	}
 	r.metrics.statusChecks.WithLabelValues(r.cfg.ChainName, outcome).Inc()
+	reason := "no supported confirmed ramp"
+	if err != nil {
+		reason = "status: " + errorKind(err)
+	}
+	if statusErr := r.recordUnknownIfEmpty(ctx, lease, reason); statusErr != nil && (err == nil || fatalLoopError(statusErr)) {
+		err = statusErr
+	}
 	return changed, err
 }
 
 func (r *Registry) checkStatusLocked(ctx context.Context, lease core.Lease) (bool, error) {
+	readAt := r.clock.Now()
+	targets, _, err := r.loadStatusTargets(ctx)
+	if err != nil {
+		return false, err
+	}
 	client, release, err := r.pinner.Pin(ctx)
 	if err != nil {
+		results := unknownStatuses(targets, "no_provider")
+		if storeErr := r.storeStatuses(ctx, lease, nil, readAt, false, results); storeErr != nil {
+			return false, storeErr
+		}
 		return false, err
 	}
 	defer release()
-	readAt := r.clock.Now()
 	header, err := client.HeaderByTag(ctx, core.TagLatest)
 	if err != nil {
+		results := unknownStatuses(targets, statusCallReason(err))
+		if storeErr := r.storeStatuses(ctx, lease, nil, readAt, false, results); storeErr != nil {
+			return false, storeErr
+		}
 		return false, err
 	}
 	at := header.Ref()
-	offData, err := client.Call(ctx, r.cfg.Router, ccip.GetOffRampsCall(), at)
-	if err != nil {
-		return false, fmt.Errorf("read Router OffRamps during status: %w", err)
-	}
-	offRamps, err := ccip.DecodeGetOffRampsReturn(offData)
-	if err != nil {
-		return false, core.E(core.KindInconsistent, "registry.status", err)
+	var operationErr error
+	var offRamps []ccip.OffRampRef
+	offData, listErr := client.Call(ctx, r.cfg.Router, ccip.GetOffRampsCall(), at)
+	if listErr != nil {
+		operationErr = fmt.Errorf("read Router OffRamps during status: %w", listErr)
+	} else if offRamps, listErr = ccip.DecodeGetOffRampsReturn(offData); listErr != nil {
+		operationErr = core.E(core.KindInconsistent, "registry.status", listErr)
+	} else {
+		offRamps = slices.DeleteFunc(offRamps, func(ramp ccip.OffRampRef) bool {
+			return ramp.Address.IsZero()
+		})
 	}
 
-	missing, err := r.missingOffRamps(ctx, offRamps)
-	if err != nil {
-		return false, err
-	}
-	discoveryChanged := false
-	if missing {
-		discoveryChanged, err = r.discoverLocked(ctx, lease)
+	missing := false
+	if operationErr == nil {
+		missing, err = r.missingOffRamps(ctx, offRamps)
 		if err != nil {
-			return false, err
+			operationErr = err
 		}
 	}
-	allKnown, err := r.allOffRampsKnown(ctx, offRamps)
-	if err != nil {
-		return discoveryChanged, err
+	discoveryChanged := false
+	if operationErr == nil && missing {
+		discoveryChanged, err = r.discoverLocked(ctx, lease)
+		if err != nil {
+			operationErr = err
+		}
 	}
-	targets, armProxy, err := r.loadStatusTargets(ctx)
+	allKnown := false
+	if operationErr == nil {
+		allKnown, err = r.allOffRampsKnown(ctx, offRamps)
+		if err != nil {
+			operationErr = err
+		}
+	}
+	var armProxy *core.Address
+	targets, armProxy, err = r.loadStatusTargets(ctx)
 	if err != nil {
 		return discoveryChanged, err
 	}
 	results := r.readStatuses(ctx, client, at, targets, armProxy)
-	if err := r.storeStatuses(ctx, lease, header, readAt, allKnown, results); err != nil {
+	if err := r.storeStatuses(ctx, lease, &header, readAt, allKnown, results); err != nil {
 		return discoveryChanged, err
 	}
-	return discoveryChanged, nil
+	return discoveryChanged, operationErr
+}
+
+func unknownStatuses(targets []statusTarget, reason string) []statusResult {
+	results := make([]statusResult, 0, len(targets))
+	for _, target := range targets {
+		failures := []string{"enabled: " + reason, "cursed: " + reason,
+			"globally_cursed: " + reason, "router_cursed: " + reason}
+		if target.role == RoleOnRamp {
+			failures = append(failures, "fee_quoter_enabled: "+reason)
+		}
+		results = append(results, statusResult{key: target.pairKey, error: joinStatusErrors(failures)})
+	}
+	return results
 }
 
 func (r *Registry) missingOffRamps(ctx context.Context, ramps []ccip.OffRampRef) (bool, error) {
@@ -299,7 +343,7 @@ func appendFailure(failures *[]string, gate string, answer boolRead) {
 func (r *Registry) storeStatuses(
 	ctx context.Context,
 	lease core.Lease,
-	header core.Header,
+	header *core.Header,
 	readAt time.Time,
 	allRampsKnown bool,
 	results []statusResult,
@@ -309,7 +353,7 @@ func (r *Registry) storeStatuses(
 			return err
 		}
 		checkedAt := r.clock.Now()
-		if allRampsKnown {
+		if allRampsKnown && header != nil {
 			if _, err := tx.Exec(ctx, `
 UPDATE contracts SET ramps_read_block_number = $3, ramps_read_block_time = $4, ramps_read_at = $5
 WHERE chain_id = $1 AND address = $2 AND role = 'router'`,
@@ -318,6 +362,10 @@ WHERE chain_id = $1 AND address = $2 AND role = 'router'`,
 			}
 		}
 		slices.SortFunc(results, func(a, b statusResult) int { return comparePairKey(a.key, b.key) })
+		var statusBlock any
+		if header != nil {
+			statusBlock = header.Number
+		}
 		for _, result := range results {
 			if _, err := tx.Exec(ctx, `
 UPDATE lane_contracts SET
@@ -328,10 +376,10 @@ WHERE chain_id = $1 AND role = $2 AND remote_selector = $3::numeric AND address 
   AND active AND confirmed AND watched`,
 				r.cfg.ChainID, result.key.role, result.key.remote.String(), result.key.address.Bytes(),
 				result.enabled, result.feeQuoterEnabled, result.cursed, result.globallyCursed,
-				result.routerCursed, header.Number, checkedAt, result.error); err != nil {
+				result.routerCursed, statusBlock, checkedAt, result.error); err != nil {
 				return store.Classify(err)
 			}
-			if result.manualThresholdAtBlock {
+			if result.manualThresholdAtBlock && header != nil {
 				if _, err := tx.Exec(ctx, `
 UPDATE contracts SET manual_execution_threshold_seconds = $3,
     manual_execution_threshold_block = $4
