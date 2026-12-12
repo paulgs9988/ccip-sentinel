@@ -26,13 +26,13 @@ type preparedReconciliation struct {
 	release func()
 }
 
-type mutatingReconciliationClient struct {
+type changingReconciliationClient struct {
 	core.ChainClient
-	mutate func([]core.Log) []core.Log
+	change func([]core.Log) []core.Log
 	calls  atomic.Int64
 }
 
-func (c *mutatingReconciliationClient) Logs(
+func (c *changingReconciliationClient) Logs(
 	ctx context.Context,
 	filter core.LogFilter,
 	from, to uint64,
@@ -42,14 +42,22 @@ func (c *mutatingReconciliationClient) Logs(
 		return nil, core.Header{}, err
 	}
 	c.calls.Add(1)
-	return c.mutate(logs), anchor, nil
+	return c.change(logs), anchor, nil
 }
+
+type namedReconciliationClient struct {
+	core.ChainClient
+	name string
+}
+
+func (c namedReconciliationClient) ProviderName() string { return c.name }
 
 type reconciliationTestPinner struct {
 	mu         sync.Mutex
 	clients    []core.ChainClient
 	active     []int
 	distrusted []int
+	pinned     []int
 }
 
 func newReconciliationTestPinner(clients ...core.ChainClient) *reconciliationTestPinner {
@@ -107,6 +115,7 @@ func (p *reconciliationTestPinner) pin(
 
 func (p *reconciliationTestPinner) pinLocked(index int) (core.ChainClient, func(), error) {
 	p.active[index]++
+	p.pinned = append(p.pinned, index)
 	var once sync.Once
 	return p.clients[index], func() {
 		once.Do(func() {
@@ -724,7 +733,7 @@ WHERE kind = $1 AND status = 'open'`, core.IncidentReconciliationMismatch).Scan(
 	}
 }
 
-func TestReconciliationConfirmedBlockHashDifferenceHaltsWithoutRepair(t *testing.T) {
+func TestReconciliationDamagedStoredBlockHashHaltsWithoutRepair(t *testing.T) {
 	prepared := prepareReconciliation(t, 4, 4, databaseSink{}, honestPair)
 	_, _ = corruptReconciliationData(t, prepared, damageHash)
 	lastChange := latestChangeID(t, prepared.h)
@@ -770,6 +779,89 @@ WHERE chain_id = $1`, testChainID).Scan(&reorgs); err != nil {
 	}
 }
 
+func TestReconciliationAnotherFinalBlockFromTwoProvidersHalts(t *testing.T) {
+	prepared := prepareReconciliation(t, 4, 4, databaseSink{}, honestPair)
+	before, err := prepared.engine.readCanonicalLogs(
+		context.Background(), prepared.h.pool, testFilter, core.BlockRange{From: 1, To: 4},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var beforeRows int
+	if err := prepared.h.pool.QueryRow(context.Background(), `SELECT count(*) FROM raw_logs
+WHERE chain_id = $1`, testChainID).Scan(&beforeRows); err != nil {
+		t.Fatal(err)
+	}
+	prepared.h.upstream.Freeze()
+	first := &namedReconciliationClient{ChainClient: prepared.h.chain.Client(), name: "forked-b"}
+	second := &namedReconciliationClient{ChainClient: prepared.h.chain.Client(), name: "forked-c"}
+	prepared.h.chain.ReorgFinalized(1, []testkit.LogSpec{{
+		Address: testAddress,
+		Topics:  []core.Hash{testTopic},
+		Data:    []byte("another final block"),
+	}})
+	replaceReconciliationPinner(t, &prepared, newReconciliationTestPinner(
+		prepared.h.upstream, first, second,
+	))
+	lastChange := latestChangeID(t, prepared.h)
+	runReconciliationPass(t, prepared, 4)
+
+	after, err := prepared.engine.readCanonicalLogs(
+		context.Background(), prepared.h.pool, testFilter, core.BlockRange{From: 1, To: 4},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outcome, cursorStatus string
+	var haltKind *string
+	var afterRows, reorgs int
+	if err := prepared.h.pool.QueryRow(context.Background(), `SELECT outcome
+FROM reconciliation_runs ORDER BY id DESC LIMIT 1`).Scan(&outcome); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepared.h.pool.QueryRow(context.Background(), `SELECT status, halt_kind
+FROM ingest_cursors WHERE chain_id = $1 AND stream = 'live'`, testChainID).Scan(&cursorStatus, &haltKind); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepared.h.pool.QueryRow(context.Background(), `SELECT count(*) FROM raw_logs
+WHERE chain_id = $1`, testChainID).Scan(&afterRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepared.h.pool.QueryRow(context.Background(), `SELECT count(*) FROM reorgs
+WHERE chain_id = $1`, testChainID).Scan(&reorgs); err != nil {
+		t.Fatal(err)
+	}
+	var evidenceJSON []byte
+	if err := prepared.h.pool.QueryRow(context.Background(), `SELECT evidence FROM incidents
+WHERE kind = $1 AND status = 'open'`, core.IncidentReorgBeyondFinality).Scan(&evidenceJSON); err != nil {
+		t.Fatal(err)
+	}
+	var evidence []core.Evidence
+	if err := json.Unmarshal(evidenceJSON, &evidence); err != nil {
+		t.Fatal(err)
+	}
+	providers := map[string]string{}
+	for _, item := range evidence {
+		if item.Label == "first provider" || item.Label == "second provider" {
+			providers[item.Label] = item.Value
+		}
+	}
+	unchanged := compareReconciliationLogs(before, after).equal() && beforeRows == afterRows
+	halt := ""
+	if haltKind != nil {
+		halt = *haltKind
+	}
+	if outcome != string(reconciliationInconclusive) || cursorStatus != "halted" ||
+		halt != "finality_violation" || !unchanged || reorgs != 0 ||
+		providers["first provider"] != "forked-b" || providers["second provider"] != "forked-c" {
+		t.Fatalf("another block outcome/status/halt/unchanged/reorgs/providers = %s/%s/%s/%v/%d/%v",
+			outcome, cursorStatus, halt, unchanged, reorgs, providers)
+	}
+	if changes := readChanges(t, prepared.h.pool, lastChange); len(changes) != 0 {
+		t.Fatalf("another final block projected %d sink changes", len(changes))
+	}
+}
+
 func TestReconciliationDisagreeingReadsAreInconclusive(t *testing.T) {
 	prepared := prepareReconciliation(t, 4, 4, databaseSink{}, func(h *engineHarness) *testkit.Pinner {
 		liar := testkit.NewChain(t, testChainID, testkit.WithSeed("reconciliation-liar"))
@@ -805,9 +897,9 @@ WHERE from_block = 1 AND to_block = 4 AND outcome = 'inconclusive'`).Scan(&runs)
 
 func TestReconciliationDistrustsProviderThatOmittedRecordedLog(t *testing.T) {
 	prepared := prepareReconciliation(t, 4, 4, databaseSink{}, honestPair)
-	liar := &mutatingReconciliationClient{
+	liar := &changingReconciliationClient{
 		ChainClient: prepared.h.chain.Client(),
-		mutate: func(logs []core.Log) []core.Log {
+		change: func(logs []core.Log) []core.Log {
 			return append([]core.Log(nil), logs[:len(logs)-1]...)
 		},
 	}
@@ -838,9 +930,9 @@ FROM chain_state WHERE chain_id = $1`, testChainID).Scan(&verified); err != nil 
 
 func TestReconciliationDoesNotMatchOnOneProvidersInventedLog(t *testing.T) {
 	prepared := prepareReconciliation(t, 4, 4, databaseSink{}, honestPair)
-	liar := &mutatingReconciliationClient{
+	liar := &changingReconciliationClient{
 		ChainClient: prepared.h.chain.Client(),
-		mutate: func(logs []core.Log) []core.Log {
+		change: func(logs []core.Log) []core.Log {
 			invented := logs[len(logs)-1]
 			invented.LogIndex = 99
 			invented.TxIndex = 99
@@ -873,36 +965,61 @@ FROM chain_state WHERE chain_id = $1`, testChainID).Scan(&verified); err != nil 
 	}
 }
 
-func TestReconciliationAlternateAttemptHearsLiveProvider(t *testing.T) {
+func TestReconciliationProviderChoiceAlternatesAfterFailedReread(t *testing.T) {
 	prepared := prepareReconciliation(t, 4, 4, databaseSink{}, honestPair)
-	live := &mutatingReconciliationClient{
+	live := &changingReconciliationClient{
 		ChainClient: prepared.h.upstream,
-		mutate:      func(logs []core.Log) []core.Log { return logs },
+		change:      func(logs []core.Log) []core.Log { return logs },
 	}
-	first := &mutatingReconciliationClient{
+	first := &changingReconciliationClient{
 		ChainClient: prepared.h.chain.Client(),
-		mutate: func(logs []core.Log) []core.Log {
-			changed := append([]core.Log(nil), logs...)
-			changed[0].Data = []byte("wrong")
-			return changed
+		change: func(logs []core.Log) []core.Log {
+			invented := logs[len(logs)-1]
+			invented.LogIndex = 99
+			invented.TxIndex = 99
+			invented.TxHash[0] ^= 0xFF
+			return append(append([]core.Log(nil), logs...), invented)
 		},
 	}
-	third := &mutatingReconciliationClient{
+	third := &changingReconciliationClient{
 		ChainClient: prepared.h.chain.Client(),
-		mutate:      func(logs []core.Log) []core.Log { return logs },
+		change:      func(logs []core.Log) []core.Log { return logs },
 	}
 	pinner := newReconciliationTestPinner(live, first, third)
 	replaceReconciliationPinner(t, &prepared, pinner)
-	result, err := prepared.engine.reconcilePassAttempt(
-		context.Background(), prepared.lease, testFilter, prepared.primary, 4, true,
+	choices := reconciliationProviderChoices{}
+	firstResult, err := prepared.engine.reconcilePassAttempt(
+		context.Background(), prepared.lease, testFilter, prepared.primary, 4, &choices,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.state != reconciliationComplete || live.calls.Load() != 1 || third.calls.Load() != 0 ||
-		!slices.Equal(pinner.distrusted, []int{1}) {
-		t.Fatalf("alternate result/live/third/distrusted = %v/%d/%d/%v",
-			result.state, live.calls.Load(), third.calls.Load(), pinner.distrusted)
+	if firstResult.state != reconciliationNeedsRetry {
+		t.Fatalf("first result state = %v, want retry", firstResult.state)
+	}
+	prepared.h.upstream.Fail(
+		testkit.MethodLogs,
+		core.E(core.KindTransient, "test.reconcile.logs", errors.New("alternate provider unavailable")),
+		1,
+	)
+	_, err = prepared.engine.reconcilePassAttempt(
+		context.Background(), prepared.lease, testFilter, prepared.primary, 4, &choices,
+	)
+	if core.KindOf(err) != core.KindTransient {
+		t.Fatalf("alternate provider error = %v, want transient", err)
+	}
+	thirdResult, err := prepared.engine.reconcilePassAttempt(
+		context.Background(), prepared.lease, testFilter, prepared.primary, 4, &choices,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if thirdResult.state != reconciliationNeedsRetry || live.calls.Load() != 0 ||
+		first.calls.Load() != 3 || third.calls.Load() != 2 || len(pinner.distrusted) != 0 ||
+		!slices.Equal(pinner.pinned, []int{0, 1, 2, 1, 0, 1, 2}) {
+		t.Fatalf("third result/live/first/third/distrusted/pins = %v/%d/%d/%d/%v/%v",
+			thirdResult.state, live.calls.Load(), first.calls.Load(), third.calls.Load(),
+			pinner.distrusted, pinner.pinned)
 	}
 }
 
@@ -959,9 +1076,9 @@ WHERE chain_id = $1 AND block_hash = $2 AND log_index = $3`,
 			}
 			runReconciliationPass(t, prepared, blocks)
 		case 3, 4:
-			liar := &mutatingReconciliationClient{
+			liar := &changingReconciliationClient{
 				ChainClient: prepared.h.chain.Client(),
-				mutate: func(logs []core.Log) []core.Log {
+				change: func(logs []core.Log) []core.Log {
 					changed := append([]core.Log(nil), logs...)
 					position := random.IntN(len(changed))
 					if mode == 3 {
@@ -1111,6 +1228,51 @@ FROM chain_state WHERE chain_id = $1`, testChainID).Scan(&verified); err != nil 
 	}
 	if changes := readChanges(t, prepared.h.pool, lastChange); len(changes) != 0 {
 		t.Fatalf("single-provider replacement projected %d changes", len(changes))
+	}
+}
+
+func TestReconciliationSingleProviderOmittedLogIsInconclusive(t *testing.T) {
+	prepared := prepareReconciliation(t, 4, 4, databaseSink{}, func(h *engineHarness) *testkit.Pinner {
+		return testkit.NewPinner(h.upstream)
+	})
+	before, err := prepared.engine.readCanonicalLogs(
+		context.Background(), prepared.h.pool, testFilter, core.BlockRange{From: 1, To: 4},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	omitting := &changingReconciliationClient{
+		ChainClient: prepared.h.upstream,
+		change: func(logs []core.Log) []core.Log {
+			return append([]core.Log(nil), logs[:len(logs)-1]...)
+		},
+	}
+	replaceReconciliationPinner(t, &prepared, newReconciliationTestPinner(omitting))
+	lastChange := latestChangeID(t, prepared.h)
+	runReconciliationPass(t, prepared, 4)
+	after, err := prepared.engine.readCanonicalLogs(
+		context.Background(), prepared.h.pool, testFilter, core.BlockRange{From: 1, To: 4},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outcome string
+	var verified *uint64
+	if err := prepared.h.pool.QueryRow(context.Background(), `SELECT outcome
+FROM reconciliation_runs ORDER BY id DESC LIMIT 1`).Scan(&outcome); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepared.h.pool.QueryRow(context.Background(), `SELECT verified_number
+FROM chain_state WHERE chain_id = $1`, testChainID).Scan(&verified); err != nil {
+		t.Fatal(err)
+	}
+	if outcome != string(reconciliationInconclusive) || verified != nil ||
+		!compareReconciliationLogs(before, after).equal() {
+		t.Fatalf("omitted log outcome/verified/unchanged = %s/%v/%v, want inconclusive/nil/true",
+			outcome, verified, compareReconciliationLogs(before, after).equal())
+	}
+	if changes := readChanges(t, prepared.h.pool, lastChange); len(changes) != 0 {
+		t.Fatalf("omitted log projected %d sink changes", len(changes))
 	}
 }
 

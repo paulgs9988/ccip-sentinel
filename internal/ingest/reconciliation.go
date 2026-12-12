@@ -61,6 +61,25 @@ type reconciliationPassResult struct {
 	blockRange core.BlockRange
 }
 
+type reconciliationProviderChoices struct {
+	blockRange core.BlockRange
+	known      bool
+	attempts   int
+}
+
+func (c *reconciliationProviderChoices) next(blockRange core.BlockRange) bool {
+	if !c.known || c.blockRange != blockRange {
+		c.blockRange = blockRange
+		c.known = true
+		c.attempts = 0
+	}
+	hearLiveProvider := c.attempts%2 == 1
+	c.attempts++
+	return hearLiveProvider
+}
+
+func (c *reconciliationProviderChoices) clear() { *c = reconciliationProviderChoices{} }
+
 type reconciliationRead struct {
 	rangeWork
 	headers map[uint64]core.Hash
@@ -81,7 +100,8 @@ func (e *Engine) reconcilePass(
 	primary core.ChainClient,
 	span uint64,
 ) (bool, error) {
-	result, err := e.reconcilePassAttempt(ctx, lease, filter, primary, span, false)
+	choices := reconciliationProviderChoices{}
+	result, err := e.reconcilePassAttempt(ctx, lease, filter, primary, span, &choices)
 	return result.state != reconciliationNoWork, err
 }
 
@@ -91,7 +111,7 @@ func (e *Engine) reconcilePassAttempt(
 	filter core.LogFilter,
 	primary core.ChainClient,
 	span uint64,
-	hearLiveProvider bool,
+	providerChoices *reconciliationProviderChoices,
 ) (reconciliationPassResult, error) {
 	cursor, err := e.readCursor(ctx)
 	if err != nil {
@@ -155,9 +175,11 @@ func (e *Engine) reconcilePassAttempt(
 			return result, err
 		}
 		e.observeReconciliation(record)
+		providerChoices.clear()
 		return result, nil
 	}
 
+	hearLiveProvider := providerChoices.next(blockRange)
 	secondClient, secondRelease, secondDifferent, err := e.pinSecondReconciliationClient(
 		ctx, firstClient, primary, hearLiveProvider,
 	)
@@ -186,6 +208,7 @@ func (e *Engine) reconcilePassAttempt(
 			return result, commitErr
 		}
 		e.observeReconciliation(record)
+		providerChoices.clear()
 		return result, nil
 	}
 	if !readsAgree {
@@ -209,6 +232,7 @@ func (e *Engine) reconcilePassAttempt(
 			return result, &reconciliationRangeError{err: err, blockRange: blockRange}
 		}
 		e.observeReconciliation(record)
+		providerChoices.clear()
 		result.state = reconciliationNeedsRetry
 		return result, nil
 	}
@@ -231,6 +255,8 @@ func (e *Engine) reconcilePassAttempt(
 	e.observeReconciliation(record)
 	if record.outcome == reconciliationInconclusive {
 		result.state = reconciliationNeedsRetry
+	} else {
+		providerChoices.clear()
 	}
 	return result, nil
 }
@@ -703,8 +729,8 @@ WHERE chain_id = $1 AND stream = $2`, e.chain, "live", reason, now); err != nil 
 		}
 		evidence := []core.Evidence{
 			{Label: "range", Value: confirmed.blockRange.String()},
-			{Label: "first provider", Value: fmt.Sprintf("%T", firstProvider)},
-			{Label: "second provider", Value: fmt.Sprintf("%T", secondProvider)},
+			{Label: "first provider", Value: reconciliationProviderName(firstProvider)},
+			{Label: "second provider", Value: reconciliationProviderName(secondProvider)},
 		}
 		for _, conflict := range conflicts {
 			evidence = append(evidence, core.Evidence{
@@ -729,6 +755,13 @@ WHERE chain_id = $1 AND stream = $2`, e.chain, "live", reason, now); err != nil 
 		return e.deps.Window.SetStatus(ctx, tx, e.chain, core.ChainHalted, reason, now)
 	})
 	return record, err
+}
+
+func reconciliationProviderName(client core.ChainClient) string {
+	if named, ok := client.(core.ProviderNamer); ok {
+		return named.ProviderName()
+	}
+	return fmt.Sprintf("%T", client)
 }
 
 func (e *Engine) lockReconciliationRange(

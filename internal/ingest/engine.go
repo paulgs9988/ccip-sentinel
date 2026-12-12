@@ -455,6 +455,8 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 	reconcileRetryAttempt := 0
 	reconcileInconclusiveAttempt := 0
 	var reconcileInconclusiveRange core.BlockRange
+	// Provider choice is in memory; after a process restart the first choice is asked first again.
+	reconcileProviderChoices := reconciliationProviderChoices{}
 	var reconcileAfter time.Time
 	forceObservation := false
 	var client core.ChainClient
@@ -474,7 +476,7 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 		}
 		plannedReconcileSpan := reconcileSpan.current(now)
 		result, err := e.reconcilePassAttempt(
-			ctx, lease, filter, client, plannedReconcileSpan, reconcileInconclusiveAttempt%2 == 1,
+			ctx, lease, filter, client, plannedReconcileSpan, &reconcileProviderChoices,
 		)
 		if err != nil {
 			outcome := core.KindOf(err).String()
@@ -524,6 +526,7 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 			reconcileAfter = now.Add(e.config.ReconcileInterval)
 			reconcileInconclusiveAttempt = 0
 			reconcileInconclusiveRange = core.BlockRange{}
+			reconcileProviderChoices.clear()
 		}
 		return nil
 	}
