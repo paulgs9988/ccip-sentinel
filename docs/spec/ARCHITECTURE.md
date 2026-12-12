@@ -3018,8 +3018,9 @@ stored chain that the file no longer names is kept with `enabled` false; its dat
 from the file, unless `--accept-chain-change` is given. A changed policy changes what "final" meant for data that is
 already stored. A changed name or selector changes a unique key of the chain's row, and PostgreSQL then locks the
 row against the inserts of a running service, which no other statement does (7.3): the other processes are stopped
-first. Two stored chains cannot exchange their names or their selectors in one start; the role refuses that with a
-message that says so, and the change is made in two steps.
+first. A start cannot give a chain a name or a selector that is stored for another chain, even when that other
+chain's own name or selector changes in the same start (an exchange between two chains, or a rotation among
+several): the role refuses it with a message that names the chains, and the change is made in two steps.
 
 ## 30. Protocol metrics
 
