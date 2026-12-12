@@ -527,12 +527,15 @@ A failed cycle is retried, whatever the error, after a pause drawn evenly from `
 counts the failures in a row: full jitter as in 5.2, with bounds that are constants of the engine and not settings. So
 are the pauses of steps 1 and 2. What differs is whether the
 failure counts against the range. A failure that says nothing about the range does not count: `KindTransient`,
-`KindRateLimited` and `KindCanceled` (the database or a provider is unavailable, or the process is shutting down); if it
-persists the chain becomes `degraded` (7.7). Any other failure of the write transaction or of the sink counts,
+`KindRateLimited` and `KindCanceled` (the database or a provider is unavailable, or the process is shutting down), and
+a read the provider could not serve consistently (`KindNotFound`, `KindInconsistent`: a backend that lags behind the
+one that answered the observation, or a chain that moved between two calls), after which the cycle observes again; if
+it persists the chain becomes `degraded` (7.7). Any other failure of the write transaction or of the sink counts,
 including `KindUnknown`: it is not known to pass by itself. One transient database error counts as well: a statement
 of the write transaction that the server cancelled for running longer than `coord.TxStatementTimeout`
-(`store.IsStatementTimeout`). It says the range is more work than one transaction may do, so the span is halved (7.6)
-and, when that does not help, the stream halts like any other range that keeps failing instead of retrying for ever.
+(`store.IsStatementTimeout`). It says the range is more work than one transaction may do, so the span is halved (7.6).
+While halving can still help it does not count; once the span is a single block it counts, and the stream halts like
+any other range that keeps failing instead of retrying for ever.
 After `PoisonAttempts` consecutive counted failures on the same range the stream halts (`status = 'halted'`,
 `halt_kind = 'range_failed'`, with the reason), the chain is set to `halted` and a `chain_halted` incident opens. The
 engine never skips a range to get past an error; 7.7 says how a halted stream resumes.
@@ -561,13 +564,16 @@ out the provider. It asks for a second opinion (`PinOther`) and observes again t
 provider that is behind settles nothing, because it may simply not have seen the replacement yet: the second provider
 counts only if its head is not older than the first provider's head by more than `MaxHeadLag`, measured on block
 timestamps, and its head is at or above the recorded finalized block. One that is behind is released and the next is
-asked (`PinOther` avoiding both). A provider agrees with the record when its observation reports no reorganisation
+asked (`PinOther` avoiding both). One whose observation fails for a reason that passes (`KindTransient`,
+`KindRateLimited`) is asked again after the pause of 7.3 and is not counted as absent: a halt needs an answer, not a
+timeout. A provider agrees with the record when its observation reports no reorganisation
 beyond finality: with its head at or above the recorded finalized block, such an observation has compared that block,
 or a stored block that descends from it, with what the provider serves (6.3). What the provider's own
 `finalized` tag says plays no part, because a tag that is behind contradicts nothing.
 
-- A current second provider agrees with the recorded finalized block: the first one was wrong. `Distrust` it, keep
-  the second provider's observation, and carry on. Nothing halts. Should it be the second provider that was wrong, the
+- A current second provider agrees with the recorded finalized block: the first one was wrong. `Distrust` it and
+  carry on with the second provider. Its observation is used only if it is not stale by the rule of 7.2 step 2;
+  otherwise the engine writes nothing from it and observes again. Nothing halts. Should it be the second provider that was wrong, the
   contradiction returns as soon as it catches up, and the engine halts then; in the meantime it has stored only data
   that agrees with what it already had.
 - The second provider also contradicts the record, or no other current provider is left: the engine changes no data.
@@ -613,8 +619,9 @@ Nothing in the engine queues without bound, and every stage waits for the one af
 - All of them share the provider pool, whose token buckets and concurrency limits make a slow or rate-limited provider
   slow the readers down instead of failing them.
 - All of them share the database pool, whose size bounds concurrent transactions.
-- The range span adapts, by these rules. `good` is the span of the stream's last successful read, on whichever
-  provider.
+- The range span adapts, by these rules. `good` is the span of the stream's last successful read that the head did
+  not cut short, on whichever provider. A read that ends at the head is shorter than the span asked for and says
+  nothing about what a provider accepts; a stream without a full read has no `good` and halves.
   - A read fails with span `s` because the provider refuses the span as such (`KindRangeTooLarge`) or because the range
     holds too much (`KindResponseTooLarge`, more than `MaxLogsPerBatch` logs, a statement timeout in the write
     transaction). The ceiling becomes `good` if `good < s`, and `max(1, s/2)` otherwise, and it holds for `SpanMemory`
