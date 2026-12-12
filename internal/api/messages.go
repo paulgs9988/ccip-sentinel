@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -26,6 +27,7 @@ type chainRecord struct {
 	Name        string
 	DisplayName string
 	DataSource  core.DataSource
+	Indexed     bool
 	Policy      object
 }
 
@@ -107,8 +109,10 @@ FROM messages m
 LEFT JOIN message_sends ms ON ms.chain_id = m.send_chain_id
  AND ms.block_hash = m.send_block_hash AND ms.log_index = m.send_log_index`
 
+const messageListBase = messageSelect + ` WHERE m.state IS NOT NULL`
+
 func (s *Server) loadChains(ctx context.Context, tx pgx.Tx) (map[string]chainRecord, error) {
-	rows, err := tx.Query(ctx, `SELECT chain_id, selector::text, name, display_name, data_source,
+	rows, err := tx.Query(ctx, `SELECT chain_id, selector::text, name, display_name, data_source, enabled,
 finality_mode, finality_depth, finality_tag_offset, safe_tag FROM chains`)
 	if err != nil {
 		return nil, err
@@ -120,16 +124,18 @@ finality_mode, finality_depth, finality_tag_offset, safe_tag FROM chains`)
 		var mode string
 		var depth, offset int64
 		var safe bool
+		var enabled bool
 		if err := rows.Scan(&record.ChainID, &record.Selector, &record.Name, &record.DisplayName,
-			&record.DataSource, &mode, &depth, &offset, &safe); err != nil {
+			&record.DataSource, &enabled, &mode, &depth, &offset, &safe); err != nil {
 			return nil, err
 		}
-		config, ok := s.config.Policies[record.ChainID]
-		if !ok {
-			return nil, fmt.Errorf("chain %d has no API policy configuration", record.ChainID)
+		config, configured := s.config.Policies[record.ChainID]
+		record.Indexed = enabled && configured
+		record.Policy = object{"mode": mode, "safeTag": safe}
+		if configured {
+			record.Policy["source"] = config.Source
+			record.Policy["expectedFinalitySeconds"] = config.ExpectedFinalitySeconds
 		}
-		record.Policy = object{"mode": mode, "safeTag": safe, "source": config.Source,
-			"expectedFinalitySeconds": config.ExpectedFinalitySeconds}
 		if mode == "depth" {
 			record.Policy["depth"] = depth
 		}
@@ -153,7 +159,7 @@ const destinationFactsQuery = `WITH pairs AS (
      WHERE lc.role = 'offramp'
 )
 SELECT p.source_selector::text, p.dest_selector::text,
-       COALESCE(dc.enabled, false), COALESCE(cs.status, 'unknown'),
+       dc.chain_id, COALESCE(dc.enabled, false), COALESCE(cs.status, 'unknown'),
        cs.head_number, cs.head_time, cs.head_observed_at,
        live.next_block, live.from_block, live.from_block_time,
        COALESCE(backfills.items, '[]'::jsonb), router.ramps_read_block_time,
@@ -209,7 +215,7 @@ LEFT JOIN LATERAL (
        ) LIMIT 1
 ) quarantine ON true`
 
-func loadDestinationViews(ctx context.Context, tx pgx.Tx) (map[string]destinationInfo, error) {
+func (s *Server) loadDestinationViews(ctx context.Context, tx pgx.Tx) (map[string]destinationInfo, error) {
 	rows, err := tx.Query(ctx, destinationFactsQuery)
 	if err != nil {
 		return nil, err
@@ -219,6 +225,7 @@ func loadDestinationViews(ctx context.Context, tx pgx.Tx) (map[string]destinatio
 	for rows.Next() {
 		var (
 			source, dest                         string
+			destinationChainID                   *core.ChainID
 			indexed                              bool
 			status                               core.ChainStatus
 			headNumber, liveNext, liveFrom       *int64
@@ -228,11 +235,16 @@ func loadDestinationViews(ctx context.Context, tx pgx.Tx) (map[string]destinatio
 			unfollowed, unreadable, quarantined  bool
 			manualSeconds                        *int64
 		)
-		if err := rows.Scan(&source, &dest, &indexed, &status, &headNumber, &headTime,
+		if err := rows.Scan(&source, &dest, &destinationChainID, &indexed, &status, &headNumber, &headTime,
 			&headObserved, &liveNext, &liveFrom, &liveFromTime, &unfinishedJSON,
 			&rampsReadTime, &rampsReadAt, &unfollowed, &unreadable, &quarantined,
 			&manualSeconds); err != nil {
 			return nil, err
+		}
+		if destinationChainID == nil {
+			indexed = false
+		} else if _, configured := s.config.Policies[*destinationChainID]; !configured {
+			indexed = false
 		}
 		var stored []struct {
 			ToBlock  int64      `json:"toBlock"`
@@ -451,7 +463,7 @@ func (s *Server) listMessages(ctx context.Context, tx pgx.Tx, r *http.Request) (
 	}
 
 	// The view must be read before the messages, as required by section 25.1.
-	views, err := loadDestinationViews(ctx, tx)
+	views, err := s.loadDestinationViews(ctx, tx)
 	if err != nil {
 		return queryResult{}, internalError(err)
 	}
@@ -460,8 +472,9 @@ func (s *Server) listMessages(ctx context.Context, tx pgx.Tx, r *http.Request) (
 		return queryResult{}, internalError(err)
 	}
 
-	query := messageSelect + ` WHERE m.state IS NOT NULL`
+	query := messageListBase
 	args := []any{}
+	lookupCTEs := make([]string, 0, 2)
 	add := func(clause string, value any) {
 		args = append(args, value)
 		query += fmt.Sprintf(clause, len(args))
@@ -491,13 +504,8 @@ func (s *Server) listMessages(ctx context.Context, tx pgx.Tx, r *http.Request) (
 	if txHash != nil {
 		args = append(args, txHash)
 		position := len(args)
-		query += fmt.Sprintf(` AND (m.send_tx_hash = $%d OR m.commit_tx_hash = $%d OR m.exec_tx_hash = $%d
- OR EXISTS (SELECT 1 FROM message_sends sx WHERE sx.message_id = m.message_id AND sx.tx_hash = $%d)
- OR EXISTS (SELECT 1 FROM message_executions ex WHERE ex.message_id = m.message_id AND ex.tx_hash = $%d)
- OR EXISTS (SELECT 1 FROM commit_roots cr WHERE cr.tx_hash = $%d
-      AND cr.source_selector = m.source_selector AND cr.dest_selector = m.dest_selector
-      AND m.sequence_number BETWEEN cr.min_seq_nr AND cr.max_seq_nr))`, position, position, position,
-			position, position, position)
+		lookupCTEs = append(lookupCTEs, messageHashLookupCTE("tx_ids", position, false))
+		query += ` AND m.message_id IN (SELECT message_id FROM tx_ids)`
 	}
 	if sentAfter != nil {
 		add(` AND m.ordering_time >= $%d`, *sentAfter)
@@ -510,11 +518,8 @@ func (s *Server) listMessages(ctx context.Context, tx pgx.Tx, r *http.Request) (
 			value, _ := parseHash(filters.Query)
 			args = append(args, value)
 			position := len(args)
-			query += fmt.Sprintf(` AND (m.message_id = $%d OR m.send_tx_hash = $%d
- OR m.commit_tx_hash = $%d OR m.exec_tx_hash = $%d
- OR EXISTS (SELECT 1 FROM message_sends sx WHERE sx.message_id = m.message_id AND sx.tx_hash = $%d)
- OR EXISTS (SELECT 1 FROM message_executions ex WHERE ex.message_id = m.message_id AND ex.tx_hash = $%d))`,
-				position, position, position, position, position, position)
+			lookupCTEs = append(lookupCTEs, messageHashLookupCTE("query_ids", position, true))
+			query += ` AND m.message_id IN (SELECT message_id FROM query_ids)`
 		} else {
 			value, _ := parseAddress(filters.Query)
 			args = append(args, value)
@@ -531,6 +536,9 @@ func (s *Server) listMessages(ctx context.Context, tx pgx.Tx, r *http.Request) (
 	if computedFlag {
 		query += ` AND m.state IN ('sent', 'source_finalized', 'committed', 'failed')`
 	}
+	if len(lookupCTEs) > 0 {
+		query = `WITH ` + strings.Join(lookupCTEs, ",\n") + "\n" + query
+	}
 	sortColumn, direction, operator := "m.ordering_time", "DESC", "<"
 	if filters.Sort == "sentAt_asc" {
 		direction, operator = "ASC", ">"
@@ -538,66 +546,75 @@ func (s *Server) listMessages(ctx context.Context, tx pgx.Tx, r *http.Request) (
 	if filters.Sort == "updatedAt_desc" {
 		sortColumn = "m.updated_at"
 	}
-	if cursorTime != nil {
-		args = append(args, *cursorTime, cursorID)
-		query += fmt.Sprintf(` AND (%s, m.message_id) %s ($%d, $%d)`, sortColumn, operator, len(args)-1, len(args))
-	}
-	fetchLimit := limit + 1
-	if computedFlag {
-		fetchLimit = s.config.FlagScanLimit + 1
-	}
-	args = append(args, fetchLimit)
-	query += fmt.Sprintf(` ORDER BY %s %s, m.message_id %s LIMIT $%d`, sortColumn, direction, direction, len(args))
-	rows, err := tx.Query(ctx, query, args...)
-	if err != nil {
-		return queryResult{}, internalError(err)
-	}
-	defer rows.Close()
 	items := make([]object, 0, limit)
 	examined := 0
 	more := false
 	var lastTime time.Time
 	var lastID []byte
-	for rows.Next() {
-		record, scanErr := scanMessage(rows)
-		if scanErr != nil {
-			return queryResult{}, internalError(scanErr)
-		}
-		if len(items) == limit || (computedFlag && examined == s.config.FlagScanLimit) {
-			more = true
-			break
-		}
-		examined++
-		if sortColumn == "m.updated_at" {
-			lastTime = record.UpdatedAt
-		} else {
-			lastTime = record.OrderingTime
-		}
-		lastID = record.MessageID
-		item, assessment, buildErr := s.messageSummary(record, chains, views)
-		if buildErr != nil {
-			return queryResult{}, internalError(buildErr)
-		}
-		matched := true
-		for _, flag := range filters.Flags {
-			if flag == "reorged" {
-				continue
-			}
-			if !assessment.Has(core.MessageFlag(flag)) {
-				matched = false
+	scanTime, scanID := cursorTime, cursorID
+	for {
+		fetchLimit := limit + 1
+		if computedFlag {
+			remaining := s.config.FlagScanLimit - examined
+			if remaining <= 0 {
+				more = true
 				break
 			}
+			fetchLimit = min(fetchLimit, remaining+1)
 		}
-		if matched {
-			items = append(items, item)
-			if len(items) == limit {
-				// The cursor names this row; the extra candidate determines whether it is final.
-				continue
+		pageQuery, pageArgs := buildMessagePageQuery(query, args, sortColumn, direction, operator,
+			scanTime, scanID, fetchLimit)
+		rows, queryErr := tx.Query(ctx, pageQuery, pageArgs...)
+		if queryErr != nil {
+			return queryResult{}, internalError(queryErr)
+		}
+		read := 0
+		for rows.Next() {
+			record, scanErr := scanMessage(rows)
+			if scanErr != nil {
+				rows.Close()
+				return queryResult{}, internalError(scanErr)
+			}
+			read++
+			if len(items) == limit || computedFlag && examined == s.config.FlagScanLimit {
+				more = true
+				break
+			}
+			examined++
+			if sortColumn == "m.updated_at" {
+				lastTime = record.UpdatedAt
+			} else {
+				lastTime = record.OrderingTime
+			}
+			lastID = record.MessageID
+			scanTime, scanID = &lastTime, lastID
+			item, assessment, buildErr := s.messageSummary(record, chains, views)
+			if buildErr != nil {
+				rows.Close()
+				return queryResult{}, internalError(buildErr)
+			}
+			matched := true
+			for _, flag := range filters.Flags {
+				if flag == "reorged" {
+					continue
+				}
+				if !assessment.Has(core.MessageFlag(flag)) {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				items = append(items, item)
 			}
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return queryResult{}, internalError(err)
+		rowsErr := rows.Err()
+		rows.Close()
+		if rowsErr != nil {
+			return queryResult{}, internalError(rowsErr)
+		}
+		if more || read < fetchLimit {
+			break
+		}
 	}
 	var next any
 	if more {
@@ -607,6 +624,39 @@ func (s *Server) listMessages(ctx context.Context, tx pgx.Tx, r *http.Request) (
 		}
 	}
 	return queryResult{Status: http.StatusOK, Body: object{"items": items, "nextCursor": next}}, nil
+}
+
+func buildMessagePageQuery(base string, baseArgs []any, sortColumn, direction, operator string,
+	cursorTime *time.Time, cursorID []byte, limit int,
+) (string, []any) {
+	query := base
+	args := append([]any(nil), baseArgs...)
+	if cursorTime != nil {
+		args = append(args, *cursorTime, cursorID)
+		query += fmt.Sprintf(` AND (%s, m.message_id) %s ($%d, $%d)`,
+			sortColumn, operator, len(args)-1, len(args))
+	}
+	args = append(args, limit)
+	query += fmt.Sprintf(` ORDER BY %s %s, m.message_id %s LIMIT $%d`,
+		sortColumn, direction, direction, len(args))
+	return query, args
+}
+
+func messageHashLookupCTE(name string, position int, includeMessageID bool) string {
+	query := fmt.Sprintf(`%s(message_id) AS (
+ SELECT sx.message_id FROM message_sends sx WHERE sx.tx_hash = $%d
+ UNION
+ SELECT ex.message_id FROM message_executions ex WHERE ex.tx_hash = $%d
+ UNION
+ SELECT cm.message_id FROM commit_roots cr
+ JOIN messages cm ON cm.version = '1.6'
+  AND cm.dest_selector = cr.dest_selector AND cm.source_selector = cr.source_selector
+  AND cm.sequence_number BETWEEN cr.min_seq_nr AND cr.max_seq_nr
+ WHERE cr.tx_hash = $%d`, name, position, position, position)
+	if includeMessageID {
+		query += fmt.Sprintf("\n UNION SELECT $%d::bytea", position)
+	}
+	return query + "\n)"
 }
 
 func scanMessage(row rowScanner) (messageRecord, error) {
@@ -633,7 +683,7 @@ func (s *Server) messageSummary(record messageRecord, chains map[string]chainRec
 	laneID := record.SourceSelector + "-" + record.DestSelector
 	destination := views[laneID]
 	input := core.AssessInput{Version: record.Version, State: record.State, Reorged: record.Reorged,
-		SendObserved: record.SendChainID != nil, Ready: record.SourceReady,
+		SendObserved: completeSendPointer(record), Ready: record.SourceReady,
 		ReadyWitnessed: record.ReadyWitnessed, Destination: destination.View,
 		Thresholds:                    s.config.thresholds(laneID),
 		ManualExecutionThreshold:      destination.ManualThreshold,
@@ -684,25 +734,27 @@ func (s *Server) messageSummary(record messageRecord, chains map[string]chainRec
 		"orderingTime": timestamp(record.OrderingTime),
 		"updatedAt":    timestamp(record.UpdatedAt),
 	}
-	if record.SendChainID != nil {
+	if completeSendPointer(record) {
 		item["send"] = object{"chainSelector": record.SourceSelector,
 			"blockNumber": *record.SendBlockNumber, "blockHash": hexBytes(record.SendBlockHash),
 			"logIndex": *record.SendLogIndex, "txHash": hexBytes(record.SendTxHash),
 			"at": timestamp(*record.SentAt), "final": record.SourceFinal}
+	}
+	if completeSourceReadinessInput(record) {
 		ready, err := sourceReadiness(record, chains)
 		if err != nil {
 			return nil, assessment, err
 		}
 		item["sourceReady"] = ready
 	}
-	if record.CommitChainID != nil {
+	if completeCommitPointer(record) {
 		item["commit"] = object{"chainSelector": record.DestSelector,
 			"blockNumber": *record.CommitBlockNumber, "blockHash": hexBytes(record.CommitBlockHash),
 			"logIndex": *record.CommitLogIndex, "rootIndex": *record.CommitRootIndex,
 			"txHash": hexBytes(record.CommitTxHash), "at": timestamp(*record.CommittedAt),
 			"final": record.CommitFinal}
 	}
-	if record.ExecChainID != nil {
+	if completeExecutionPointer(record) {
 		item["execution"] = object{"chainSelector": record.DestSelector,
 			"blockNumber": *record.ExecBlockNumber, "blockHash": hexBytes(record.ExecBlockHash),
 			"logIndex": *record.ExecLogIndex, "txHash": hexBytes(record.ExecTxHash),
@@ -713,6 +765,27 @@ func (s *Server) messageSummary(record messageRecord, chains map[string]chainRec
 		}
 	}
 	return item, assessment, nil
+}
+
+func completeSendPointer(record messageRecord) bool {
+	return record.SendChainID != nil && record.SendBlockNumber != nil && len(record.SendBlockHash) == 32 &&
+		record.SendLogIndex != nil && len(record.SendTxHash) == 32 && record.SentAt != nil
+}
+
+func completeSourceReadinessInput(record messageRecord) bool {
+	return completeSendPointer(record) && record.FinalityMode != nil
+}
+
+func completeCommitPointer(record messageRecord) bool {
+	return record.CommitChainID != nil && record.CommitBlockNumber != nil && len(record.CommitBlockHash) == 32 &&
+		record.CommitLogIndex != nil && record.CommitRootIndex != nil && len(record.CommitTxHash) == 32 &&
+		record.CommittedAt != nil
+}
+
+func completeExecutionPointer(record messageRecord) bool {
+	return record.ExecChainID != nil && record.ExecBlockNumber != nil && len(record.ExecBlockHash) == 32 &&
+		record.ExecLogIndex != nil && len(record.ExecTxHash) == 32 && record.ExecTime != nil &&
+		record.ExecSuccess != nil && len(record.OffRamp) > 0
 }
 
 func sourceReadiness(record messageRecord, chains map[string]chainRecord) (object, error) {
@@ -747,7 +820,7 @@ func sourceReadiness(record messageRecord, chains map[string]chainRecord) (objec
 
 func chainReference(selector string, chains map[string]chainRecord) object {
 	chain, ok := chains[selector]
-	if !ok {
+	if !ok || !chain.Indexed {
 		return object{"selector": selector, "indexed": false, "chainId": nil,
 			"name": nil, "displayName": nil, "dataSource": nil}
 	}
@@ -773,7 +846,7 @@ func (s *Server) getMessage(ctx context.Context, tx pgx.Tx, r *http.Request) (qu
 	if err != nil {
 		return queryResult{}, badRequest(fmt.Errorf("malformed messageId"))
 	}
-	views, err := loadDestinationViews(ctx, tx)
+	views, err := s.loadDestinationViews(ctx, tx)
 	if err != nil {
 		return queryResult{}, internalError(err)
 	}

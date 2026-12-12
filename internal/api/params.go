@@ -13,7 +13,13 @@ import (
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 )
 
-var decimalIDPattern = regexp.MustCompile(`^[1-9][0-9]{0,18}$`)
+var (
+	decimalIDPattern       = regexp.MustCompile(`^[1-9][0-9]{0,18}$`)
+	positiveIntegerPattern = regexp.MustCompile(`^[1-9][0-9]*$`)
+	timestampPattern       = regexp.MustCompile(
+		`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z$`,
+	)
+)
 
 func rejectUnknownParameters(r *http.Request, allowed ...string) error {
 	for name := range r.URL.Query() {
@@ -42,6 +48,9 @@ func pageParameters(r *http.Request) (int, string, error) {
 		return 0, "", err
 	}
 	if present {
+		if !positiveIntegerPattern.MatchString(value) {
+			return 0, "", fmt.Errorf("malformed limit")
+		}
 		parsed, parseErr := strconv.Atoi(value)
 		if parseErr != nil || parsed < 1 || parsed > maximumPageLimit {
 			return 0, "", fmt.Errorf("malformed limit")
@@ -62,6 +71,9 @@ func windowParameter(r *http.Request) (int64, error) {
 	}
 	if !present {
 		return 86_400, nil
+	}
+	if !positiveIntegerPattern.MatchString(value) {
+		return 0, fmt.Errorf("malformed windowSeconds")
 	}
 	parsed, parseErr := strconv.ParseInt(value, 10, 32)
 	if parseErr != nil || parsed < 1 || parsed > maximumWindowSeconds {
@@ -138,7 +150,7 @@ func parseHexBytes(value string) ([]byte, error) {
 }
 
 func parseTimestamp(value string) (time.Time, error) {
-	if !strings.HasSuffix(value, "Z") {
+	if !timestampPattern.MatchString(value) {
 		return time.Time{}, fmt.Errorf("malformed timestamp")
 	}
 	parsed, err := time.Parse(time.RFC3339Nano, value)

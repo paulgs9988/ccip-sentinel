@@ -13,6 +13,17 @@ import (
 
 type lanePair struct{ Source, Dest string }
 
+const lanePairsQuery = `WITH pairs AS (
+    SELECT source_selector, dest_selector FROM lanes
+    UNION
+    SELECT c.selector, lc.remote_selector FROM lane_contracts lc
+      JOIN chains c ON c.chain_id = lc.chain_id WHERE lc.role = 'onramp'
+    UNION
+    SELECT lc.remote_selector, c.selector FROM lane_contracts lc
+      JOIN chains c ON c.chain_id = lc.chain_id WHERE lc.role = 'offramp'
+)
+SELECT source_selector::text, dest_selector::text FROM pairs`
+
 func (s *Server) listLanes(ctx context.Context, tx pgx.Tx, r *http.Request) (queryResult, *apiError) {
 	if err := rejectUnknownParameters(r, "windowSeconds", "limit", "cursor"); err != nil {
 		return queryResult{}, badRequest(err)
@@ -43,7 +54,7 @@ func (s *Server) listLanes(ctx context.Context, tx pgx.Tx, r *http.Request) (que
 		}
 		cursorSource, cursorDest = key[0], key[1]
 	}
-	views, err := loadDestinationViews(ctx, tx)
+	views, err := s.loadDestinationViews(ctx, tx)
 	if err != nil {
 		return queryResult{}, internalError(err)
 	}
@@ -51,16 +62,7 @@ func (s *Server) listLanes(ctx context.Context, tx pgx.Tx, r *http.Request) (que
 	if err != nil {
 		return queryResult{}, internalError(err)
 	}
-	query := `WITH pairs AS (
-    SELECT source_selector, dest_selector FROM lanes
-    UNION
-    SELECT c.selector, lc.remote_selector FROM lane_contracts lc
-      JOIN chains c ON c.chain_id = lc.chain_id WHERE lc.role = 'onramp'
-    UNION
-    SELECT lc.remote_selector, c.selector FROM lane_contracts lc
-      JOIN chains c ON c.chain_id = lc.chain_id WHERE lc.role = 'offramp'
-)
-SELECT source_selector::text, dest_selector::text FROM pairs WHERE true`
+	query := lanePairsQuery + ` WHERE true`
 	args := []any{}
 	if cursorSource != "" {
 		args = append(args, cursorSource, cursorDest)
@@ -126,16 +128,12 @@ func (s *Server) buildLane(ctx context.Context, tx pgx.Tx, pair lanePair, window
 		return nil, err
 	}
 	var messages, notExecuted, failed int64
-	err = tx.QueryRow(ctx, `SELECT count(*)::bigint,
-count(*) FILTER (WHERE state IN ('sent','source_finalized','committed','failed'))::bigint,
-count(*) FILTER (WHERE state = 'failed')::bigint
-FROM messages WHERE source_selector = $1::numeric AND dest_selector = $2::numeric
-AND ordering_time >= $3 AND ordering_time < $4`, pair.Source, pair.Dest, start, end).
-		Scan(&messages, &notExecuted, &failed)
+	countsQuery, countsArgs := buildLaneStoredCountsQuery(pair, start, end)
+	err = tx.QueryRow(ctx, countsQuery, countsArgs...).Scan(&messages, &notExecuted, &failed)
 	if err != nil {
 		return nil, err
 	}
-	delayed, err := s.flagCountLane(ctx, tx, pair, views[laneID], chains, start, &end, core.FlagDelayed)
+	flags, err := s.flagCountsLane(ctx, tx, pair, views[laneID], chains, start, &end)
 	if err != nil {
 		return nil, err
 	}
@@ -148,20 +146,28 @@ AND ordering_time >= $3 AND ordering_time < $4`, pair.Source, pair.Dest, start, 
 		"dataSource": laneDataSource(pair.Source, pair.Dest, chains), "versions": versions,
 		"onRamps": onRamps, "offRamps": offRamps,
 		"counts": object{"windowSeconds": window, "messages": messages,
-			"notExecuted": notExecuted, "failed": failed, "delayed": delayed,
+			"notExecuted": notExecuted, "failed": failed,
+			"delayed":  object{"count": flags.Delayed, "lowerBound": flags.LowerBound},
 			"endToEnd": latency}}, nil
 }
 
-func loadLaneVersions(ctx context.Context, tx pgx.Tx, pair lanePair) ([]string, error) {
-	rows, err := tx.Query(ctx, `SELECT family FROM (
- SELECT DISTINCT ctr.family FROM lane_contracts lc
+func buildLaneStoredCountsQuery(pair lanePair, start, end time.Time) (string, []any) {
+	return `SELECT count(*)::bigint,
+count(*) FILTER (WHERE state IN ('sent','source_finalized','committed','failed'))::bigint,
+count(*) FILTER (WHERE state = 'failed')::bigint
+FROM messages WHERE source_selector = $1::numeric AND dest_selector = $2::numeric
+AND ordering_time >= $3 AND ordering_time < $4`, []any{pair.Source, pair.Dest, start, end}
+}
+
+const laneVersionsQuery = `SELECT DISTINCT ctr.family FROM lane_contracts lc
  JOIN contracts ctr ON ctr.chain_id = lc.chain_id AND ctr.address = lc.address
  JOIN chains c ON c.chain_id = lc.chain_id
  WHERE ctr.family IS NOT NULL AND ((lc.role = 'onramp' AND c.selector = $1::numeric AND lc.remote_selector = $2::numeric)
  OR (lc.role = 'offramp' AND lc.remote_selector = $1::numeric AND c.selector = $2::numeric))
- UNION SELECT DISTINCT version FROM messages
- WHERE source_selector = $1::numeric AND dest_selector = $2::numeric
-) versions ORDER BY family`, pair.Source, pair.Dest)
+ ORDER BY ctr.family`
+
+func loadLaneVersions(ctx context.Context, tx pgx.Tx, pair lanePair) ([]string, error) {
+	rows, err := tx.Query(ctx, laneVersionsQuery, pair.Source, pair.Dest)
 	if err != nil {
 		return nil, err
 	}
@@ -261,12 +267,8 @@ func laneCursed(cursed, global, router *bool) string {
 
 func laneLatencySummary(ctx context.Context, tx pgx.Tx, pair lanePair, start, end time.Time) (any, error) {
 	var p50, p95 *int64
-	err := tx.QueryRow(ctx, `SELECT
-percentile_disc(0.5) WITHIN GROUP (ORDER BY GREATEST(floor(extract(epoch FROM (exec_time - sent_at))), 0)::bigint),
-percentile_disc(0.95) WITHIN GROUP (ORDER BY GREATEST(floor(extract(epoch FROM (exec_time - sent_at))), 0)::bigint)
-FROM messages WHERE source_selector = $1::numeric AND dest_selector = $2::numeric
-AND state = 'executed' AND sent_at IS NOT NULL AND exec_time >= $3 AND exec_time < $4`,
-		pair.Source, pair.Dest, start, end).Scan(&p50, &p95)
+	query, args := buildLaneLatencyQuery(pair, start, end)
+	err := tx.QueryRow(ctx, query, args...).Scan(&p50, &p95)
 	if err != nil {
 		return nil, err
 	}
@@ -276,59 +278,97 @@ AND state = 'executed' AND sent_at IS NOT NULL AND exec_time >= $3 AND exec_time
 	return object{"p50": *p50, "p95": *p95}, nil
 }
 
-func (s *Server) flagCountLane(ctx context.Context, tx pgx.Tx, pair lanePair, info destinationInfo,
-	chains map[string]chainRecord, start time.Time, end *time.Time, flag core.MessageFlag,
-) (object, error) {
-	query := messageSelect + ` WHERE m.source_selector = $1::numeric AND m.dest_selector = $2::numeric
-AND m.state IN ('sent','source_finalized','committed','failed') AND m.ordering_time >= $3`
-	args := []any{pair.Source, pair.Dest, start}
-	if end != nil {
-		args = append(args, *end)
-		query += ` AND m.ordering_time < $4`
+func buildLaneLatencyQuery(pair lanePair, start, end time.Time) (string, []any) {
+	return `SELECT
+percentile_disc(0.5) WITHIN GROUP (ORDER BY GREATEST(floor(extract(epoch FROM (exec_time - sent_at))), 0)::bigint),
+percentile_disc(0.95) WITHIN GROUP (ORDER BY GREATEST(floor(extract(epoch FROM (exec_time - sent_at))), 0)::bigint)
+FROM messages WHERE source_selector = $1::numeric AND dest_selector = $2::numeric
+AND state = 'executed' AND sent_at IS NOT NULL AND exec_time >= $3 AND exec_time < $4`,
+		[]any{pair.Source, pair.Dest, start, end}
+}
+
+type laneFlagCounts struct {
+	Delayed    int64
+	Stalled    int64
+	LowerBound bool
+}
+
+const overviewStateCountsQuery = `SELECT requested.state,
+ (SELECT count(*)::bigint FROM messages m WHERE m.state = requested.state)
+FROM unnest($1::text[]) requested(state)`
+
+func (s *Server) flagCountsLane(ctx context.Context, tx pgx.Tx, pair lanePair, info destinationInfo,
+	chains map[string]chainRecord, start time.Time, end *time.Time,
+) (laneFlagCounts, error) {
+	view := info.View
+	unknown := !view.Indexed || view.Status != core.ChainLive || view.SeenUntil.IsZero() ||
+		view.SeenAt.IsZero() || view.Incomplete || view.LiveFrom.IsZero() || view.CoverageFrom.IsZero()
+	if unknown {
+		return laneFlagCounts{LowerBound: true}, nil
 	}
-	args = append(args, s.config.FlagScanLimit+1)
-	query += fmt.Sprintf(` ORDER BY m.ordering_time, m.message_id LIMIT $%d`, len(args))
+	thresholds := s.config.thresholds(pair.Source + "-" + pair.Dest)
+	query, args := buildLaneFlagCandidateQuery(pair, view, thresholds, start, end, s.config.FlagScanLimit)
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return laneFlagCounts{}, err
 	}
 	defer rows.Close()
-	var count int64
+	counts := laneFlagCounts{LowerBound: view.CatchingUp}
 	examined := 0
-	lowerBound := false
 	views := map[string]destinationInfo{pair.Source + "-" + pair.Dest: info}
 	for rows.Next() {
-		if examined == s.config.FlagScanLimit {
-			lowerBound = true
-			break
-		}
 		record, err := scanMessage(rows)
 		if err != nil {
-			return nil, err
+			return laneFlagCounts{}, err
 		}
 		examined++
 		_, assessment, err := s.messageSummary(record, chains, views)
 		if err != nil {
-			return nil, err
+			return laneFlagCounts{}, err
 		}
-		if assessment.Reason != core.AssessAssessed {
-			lowerBound = true
+		if assessment.Has(core.FlagDelayed) {
+			counts.Delayed++
 		}
-		if assessment.Has(flag) {
-			count++
+		if assessment.Has(core.FlagStalled) {
+			counts.Stalled++
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return laneFlagCounts{}, err
 	}
-	return object{"count": count, "lowerBound": lowerBound}, nil
+	if examined >= s.config.FlagScanLimit {
+		counts.LowerBound = true
+	}
+	return counts, nil
+}
+
+func buildLaneFlagCandidateQuery(pair lanePair, view core.DestinationView, thresholds core.LaneThresholds,
+	start time.Time, end *time.Time, limit int,
+) (string, []any) {
+	query := messageSelect + ` WHERE m.source_selector = $1::numeric AND m.dest_selector = $2::numeric
+AND m.source_ready AND m.state IN ('source_finalized','committed','failed')
+AND m.source_ready_head_time <= $3 AND m.source_ready_observed_at <= $4
+AND m.sent_at >= $5`
+	args := []any{pair.Source, pair.Dest, view.SeenUntil.Add(-thresholds.DelayedAfter),
+		view.SeenAt.Add(-thresholds.DelayedAfter), view.CoverageFrom}
+	if !start.IsZero() {
+		args = append(args, start)
+		query += fmt.Sprintf(` AND m.ordering_time >= $%d`, len(args))
+	}
+	if end != nil {
+		args = append(args, *end)
+		query += fmt.Sprintf(` AND m.ordering_time < $%d`, len(args))
+	}
+	args = append(args, limit)
+	query += fmt.Sprintf(` ORDER BY m.source_ready_head_time, m.message_id LIMIT $%d`, len(args))
+	return query, args
 }
 
 func (s *Server) getStatsOverview(ctx context.Context, tx pgx.Tx, r *http.Request) (queryResult, *apiError) {
 	if err := rejectUnknownParameters(r); err != nil {
 		return queryResult{}, badRequest(err)
 	}
-	views, err := loadDestinationViews(ctx, tx)
+	views, err := s.loadDestinationViews(ctx, tx)
 	if err != nil {
 		return queryResult{}, internalError(err)
 	}
@@ -338,7 +378,7 @@ func (s *Server) getStatsOverview(ctx context.Context, tx pgx.Tx, r *http.Reques
 	}
 	states := object{"sent": int64(0), "source_finalized": int64(0), "committed": int64(0),
 		"failed": int64(0), "executed": int64(0), "orphaned": int64(0)}
-	rows, err := tx.Query(ctx, `SELECT state, count(*)::bigint FROM messages WHERE state IS NOT NULL GROUP BY state`)
+	rows, err := tx.Query(ctx, overviewStateCountsQuery, messageStates)
 	if err != nil {
 		return queryResult{}, internalError(err)
 	}
@@ -356,11 +396,8 @@ func (s *Server) getStatsOverview(ctx context.Context, tx pgx.Tx, r *http.Reques
 		return queryResult{}, internalError(err)
 	}
 	rows.Close()
-	var notExecuted int64
-	if err := tx.QueryRow(ctx, `SELECT count(*)::bigint FROM messages
-WHERE state IN ('sent','source_finalized','committed','failed')`).Scan(&notExecuted); err != nil {
-		return queryResult{}, internalError(err)
-	}
+	notExecuted := states["sent"].(int64) + states["source_finalized"].(int64) +
+		states["committed"].(int64) + states["failed"].(int64)
 	pairs, err := loadLanePairs(ctx, tx)
 	if err != nil {
 		return queryResult{}, internalError(err)
@@ -370,18 +407,14 @@ WHERE state IN ('sent','source_finalized','committed','failed')`).Scan(&notExecu
 	zero := time.Time{}
 	for _, pair := range pairs {
 		info := views[pair.Source+"-"+pair.Dest]
-		delayed, err := s.flagCountLane(ctx, tx, pair, info, chains, zero, nil, core.FlagDelayed)
+		flags, err := s.flagCountsLane(ctx, tx, pair, info, chains, zero, nil)
 		if err != nil {
 			return queryResult{}, internalError(err)
 		}
-		stalled, err := s.flagCountLane(ctx, tx, pair, info, chains, zero, nil, core.FlagStalled)
-		if err != nil {
-			return queryResult{}, internalError(err)
-		}
-		delayedTotal += delayed["count"].(int64)
-		stalledTotal += stalled["count"].(int64)
-		delayedLower = delayedLower || delayed["lowerBound"].(bool)
-		stalledLower = stalledLower || stalled["lowerBound"].(bool)
+		delayedTotal += flags.Delayed
+		stalledTotal += flags.Stalled
+		delayedLower = delayedLower || flags.LowerBound
+		stalledLower = stalledLower || flags.LowerBound
 	}
 	incidentCounts := object{"info": int64(0), "warning": int64(0), "critical": int64(0)}
 	rows, err = tx.Query(ctx, `SELECT severity, count(*)::bigint FROM incidents WHERE status = 'open' GROUP BY severity`)
@@ -423,8 +456,7 @@ FROM chains c LEFT JOIN chain_state cs ON cs.chain_id = c.chain_id GROUP BY COAL
 }
 
 func loadLanePairs(ctx context.Context, tx pgx.Tx) ([]lanePair, error) {
-	rows, err := tx.Query(ctx, `SELECT source_selector::text, dest_selector::text FROM lanes
-ORDER BY source_selector, dest_selector`)
+	rows, err := tx.Query(ctx, lanePairsQuery+` ORDER BY source_selector, dest_selector`)
 	if err != nil {
 		return nil, err
 	}
@@ -492,24 +524,54 @@ func (s *Server) getStatsLatency(ctx context.Context, tx pgx.Tx, r *http.Request
 func latencyStats(ctx context.Context, tx pgx.Tx, source, dest *core.ChainSelector, stage string,
 	start, end time.Time,
 ) (object, error) {
-	condition, anchor, sample := "", "", ""
 	provenance := core.Observed
 	var rule any
+	if stage == "source_finality" || stage == "execution_after_ready" {
+		provenance, rule = core.Inferred, core.RuleSourceReady
+	}
+	query, unwitnessedQuery, args := buildLatencyQueries(source, dest, stage, start, end)
+	values := make([]any, 0, 20)
+	count := int64(0)
+	var p50, p90, p95, p99 *int64
+	values = append(values, &count, &p50, &p90, &p95, &p99)
+	buckets := make([]int64, len(histogramBounds))
+	for i := range buckets {
+		values = append(values, &buckets[i])
+	}
+	if err := tx.QueryRow(ctx, query, args...).Scan(values...); err != nil {
+		return nil, err
+	}
+	unwitnessed := int64(0)
+	if unwitnessedQuery != "" {
+		if err := tx.QueryRow(ctx, unwitnessedQuery, args...).Scan(&unwitnessed); err != nil {
+			return nil, err
+		}
+	}
+	histogram := make([]object, 0, len(histogramBounds))
+	for i, bound := range histogramBounds {
+		histogram = append(histogram, object{"leSeconds": bound, "count": buckets[i]})
+	}
+	return object{"provenance": provenance, "rule": rule, "count": count,
+		"unwitnessedExcluded": unwitnessed,
+		"percentiles":         object{"p50": p50, "p90": p90, "p95": p95, "p99": p99},
+		"histogram":           histogram}, nil
+}
+
+func buildLatencyQueries(source, dest *core.ChainSelector, stage string, start, end time.Time) (string, string, []any) {
+	condition, anchor, sample := "", "", ""
 	switch stage {
 	case "end_to_end":
 		condition, anchor = `m.state = 'executed' AND m.sent_at IS NOT NULL`, "m.exec_time"
 		sample = `GREATEST(floor(extract(epoch FROM (m.exec_time - m.sent_at))), 0)::bigint`
 	case "source_finality":
-		condition, anchor = `m.source_ready_witnessed AND m.sent_at IS NOT NULL`, "m.source_ready_head_time"
+		condition, anchor = `m.source_ready AND m.source_ready_witnessed = true AND m.sent_at IS NOT NULL`, "m.source_ready_head_time"
 		sample = `GREATEST(floor(extract(epoch FROM (m.source_ready_head_time - m.sent_at))), 0)::bigint`
-		provenance, rule = core.Inferred, core.RuleSourceReady
 	case "commit":
 		condition, anchor = `m.committed_at IS NOT NULL AND m.sent_at IS NOT NULL`, "m.committed_at"
 		sample = `GREATEST(floor(extract(epoch FROM (m.committed_at - m.sent_at))), 0)::bigint`
 	case "execution_after_ready":
-		condition, anchor = `m.state = 'executed' AND m.source_ready_witnessed`, "m.exec_time"
+		condition, anchor = `m.state = 'executed' AND m.source_ready AND m.source_ready_witnessed = true`, "m.exec_time"
 		sample = `GREATEST(floor(extract(epoch FROM (m.exec_time - m.source_ready_head_time))), 0)::bigint`
-		provenance, rule = core.Inferred, core.RuleSourceReady
 	}
 	pairsWhere := ""
 	args := []any{start, end}
@@ -534,41 +596,20 @@ percentile_disc(0.99) WITHIN GROUP (ORDER BY value)`
 		query += fmt.Sprintf(`, count(*) FILTER (WHERE value <= %d)::bigint`, bound)
 	}
 	query += ` FROM samples`
-	values := make([]any, 0, 20)
-	count := int64(0)
-	var p50, p90, p95, p99 *int64
-	values = append(values, &count, &p50, &p90, &p95, &p99)
-	buckets := make([]int64, len(histogramBounds))
-	for i := range buckets {
-		values = append(values, &buckets[i])
-	}
-	if err := tx.QueryRow(ctx, query, args...).Scan(values...); err != nil {
-		return nil, err
-	}
-	unwitnessed := int64(0)
+	unwitnessedQuery := ""
 	if stage == "source_finality" || stage == "execution_after_ready" {
-		unwitnessedCondition := `m.source_ready AND NOT m.source_ready_witnessed`
+		unwitnessedCondition := `m.source_ready AND m.source_ready_witnessed = false`
 		unwitnessedAnchor := "m.source_ready_head_time"
 		if stage == "execution_after_ready" {
 			unwitnessedCondition += ` AND m.state = 'executed'`
 			unwitnessedAnchor = "m.exec_time"
 		}
-		unwitnessedQuery := `WITH lane_pairs AS (SELECT source_selector, dest_selector FROM lanes` + pairsWhere + `)
+		unwitnessedQuery = `WITH lane_pairs AS (SELECT source_selector, dest_selector FROM lanes` + pairsWhere + `)
 SELECT COALESCE(sum(found),0)::bigint FROM lane_pairs lp CROSS JOIN LATERAL (
  SELECT count(*)::bigint AS found FROM messages m
  WHERE m.source_selector = lp.source_selector AND m.dest_selector = lp.dest_selector
  AND ` + unwitnessedCondition + ` AND ` + unwitnessedAnchor + ` >= $1 AND ` + unwitnessedAnchor + ` < $2
 ) counts`
-		if err := tx.QueryRow(ctx, unwitnessedQuery, args...).Scan(&unwitnessed); err != nil {
-			return nil, err
-		}
 	}
-	histogram := make([]object, 0, len(histogramBounds))
-	for i, bound := range histogramBounds {
-		histogram = append(histogram, object{"leSeconds": bound, "count": buckets[i]})
-	}
-	return object{"provenance": provenance, "rule": rule, "count": count,
-		"unwitnessedExcluded": unwitnessed,
-		"percentiles":         object{"p50": p50, "p90": p90, "p95": p95, "p99": p99},
-		"histogram":           histogram}, nil
+	return query, unwitnessedQuery, args
 }

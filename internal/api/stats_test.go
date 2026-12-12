@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/paulgs9988/ccip-sentinel/internal/core"
 )
 
 func TestLaneCountsAndLatencyNearestRank(t *testing.T) {
@@ -27,7 +28,7 @@ func TestLaneCountsAndLatencyNearestRank(t *testing.T) {
 	statusAddress := append(make([]byte, 19), byte(0x71))
 	_, err := pool.Exec(context.Background(), `INSERT INTO contracts (
 chain_id, address, role, family, supported, type_and_version, origin, first_seen_at, last_seen_at
-) VALUES (1, $1, 'onramp', '2.0', true, 'OnRamp 2.0.0', 'configured', $2, $2)`,
+) VALUES (1, $1, 'onramp', '1.6', true, 'OnRamp 1.6.0', 'configured', $2, $2)`,
 		statusAddress, clock.Now())
 	if err != nil {
 		t.Fatalf("insert status ramp: %v", err)
@@ -67,6 +68,10 @@ first_seen_at, last_seen_at
 		t.Fatalf("lanes = %#v", lanes)
 	}
 	counts := items[0].(map[string]any)["counts"].(map[string]any)
+	versions := items[0].(map[string]any)["versions"].([]any)
+	if len(versions) != 1 || versions[0] != "1.6" {
+		t.Fatalf("lane versions = %#v", versions)
+	}
 	if counts["messages"] != float64(6) || counts["notExecuted"] != float64(0) || counts["failed"] != float64(0) {
 		t.Fatalf("lane counts = %#v", counts)
 	}
@@ -104,6 +109,98 @@ func TestFlagCountReportsLowerBoundAtScanLimit(t *testing.T) {
 	if delayed["count"] != float64(1) || delayed["lowerBound"] != true ||
 		stalled["count"] != float64(1) || stalled["lowerBound"] != true {
 		t.Fatalf("flag count bounds = %#v", overview)
+	}
+}
+
+func TestFlagCountsUseReadyCandidatesAndUnknownLaneView(t *testing.T) {
+	t.Run("not ready is not uncertainty", func(t *testing.T) {
+		pool, _, httpServer, clock := newMessageTestServer(t)
+		sender := append(make([]byte, 19), byte(0x74))
+		receiver := append(make([]byte, 12), sender...)
+		seedMessage(t, pool, 74, clock.Now().Add(-4*time.Hour), sender, receiver)
+		if _, err := pool.Exec(context.Background(), `UPDATE messages SET state = 'sent',
+source_ready = false, source_ready_head_time = NULL, source_ready_observed_at = NULL,
+source_ready_witnessed = false, source_final = false
+WHERE message_id = $1`, fixedBytes(74)); err != nil {
+			t.Fatalf("make message not ready: %v", err)
+		}
+		overview := getObject(t, httpServer.Client(), httpServer.URL+"/api/v1/stats/overview", http.StatusOK)
+		for _, name := range []string{"delayed", "stalled"} {
+			count := overview[name].(map[string]any)
+			if count["count"] != float64(0) || count["lowerBound"] != false {
+				t.Fatalf("%s count = %#v", name, count)
+			}
+		}
+	})
+
+	t.Run("unjudgeable empty lane is a lower bound", func(t *testing.T) {
+		_, server, httpServer, _ := newMessageTestServer(t)
+		delete(server.config.Policies, 42161)
+		overview := getObject(t, httpServer.Client(), httpServer.URL+"/api/v1/stats/overview", http.StatusOK)
+		if overview["delayed"].(map[string]any)["lowerBound"] != true ||
+			overview["stalled"].(map[string]any)["lowerBound"] != true {
+			t.Fatalf("unknown lane counts = %#v", overview)
+		}
+	})
+}
+
+func TestFlagCountIncludesLimitRowAndUsesLaneThresholds(t *testing.T) {
+	t.Run("scan limit row", func(t *testing.T) {
+		pool, server, httpServer, clock := newMessageTestServer(t)
+		server.config.FlagScanLimit = 2
+		sender := append(make([]byte, 19), byte(0x75))
+		receiver := append(make([]byte, 12), sender...)
+		for number := byte(75); number < 78; number++ {
+			seedMessage(t, pool, number, clock.Now().Add(-4*time.Hour), sender, receiver)
+		}
+		overview := getObject(t, httpServer.Client(), httpServer.URL+"/api/v1/stats/overview", http.StatusOK)
+		for _, name := range []string{"delayed", "stalled"} {
+			count := overview[name].(map[string]any)
+			if count["count"] != float64(2) || count["lowerBound"] != true {
+				t.Fatalf("%s count = %#v", name, count)
+			}
+		}
+	})
+
+	t.Run("lane override", func(t *testing.T) {
+		pool, server, httpServer, clock := newMessageTestServer(t)
+		laneID := testSourceSelector.String() + "-" + testDestSelector.String()
+		server.config.LaneThresholds[laneID] = core.LaneThresholds{
+			DelayedAfter: 5 * time.Hour, StalledAfter: 6 * time.Hour,
+		}
+		sender := append(make([]byte, 19), byte(0x78))
+		seedMessage(t, pool, 78, clock.Now().Add(-4*time.Hour), sender, append(make([]byte, 12), sender...))
+		overview := getObject(t, httpServer.Client(), httpServer.URL+"/api/v1/stats/overview", http.StatusOK)
+		if overview["delayed"].(map[string]any)["count"] != float64(0) ||
+			overview["stalled"].(map[string]any)["count"] != float64(0) {
+			t.Fatalf("lane override ignored: %#v", overview)
+		}
+	})
+}
+
+func TestLaneAndOverviewCountsAreNotInterchanged(t *testing.T) {
+	pool, _, httpServer, clock := newMessageTestServer(t)
+	sender := append(make([]byte, 19), byte(0x79))
+	receiver := append(make([]byte, 12), sender...)
+	seedMessage(t, pool, 79, clock.Now().Add(-90*time.Minute), sender, receiver)
+	seedMessage(t, pool, 80, clock.Now().Add(-90*time.Minute), sender, receiver)
+	if _, err := pool.Exec(context.Background(), `UPDATE messages SET state = 'failed',
+exec_chain_id = 42161, exec_block_number = 80, exec_block_hash = $2, exec_log_index = 0,
+exec_tx_hash = $2, exec_time = $3, exec_success = false, exec_final = true,
+offramp = $4, attempts = 1, failed_attempts = 1, first_attempt_at = $3, last_attempt_at = $3
+WHERE message_id = $1`, fixedBytes(80), fixedBytes(180), clock.Now().Add(-30*time.Minute),
+		append(make([]byte, 19), byte(0x80))); err != nil {
+		t.Fatalf("mark failed: %v", err)
+	}
+	lanes := getObject(t, httpServer.Client(), httpServer.URL+"/api/v1/lanes?windowSeconds=7200", http.StatusOK)
+	counts := lanes["items"].([]any)[0].(map[string]any)["counts"].(map[string]any)
+	if counts["notExecuted"] != float64(2) || counts["failed"] != float64(1) {
+		t.Fatalf("lane stored counts = %#v", counts)
+	}
+	overview := getObject(t, httpServer.Client(), httpServer.URL+"/api/v1/stats/overview", http.StatusOK)
+	if overview["delayed"].(map[string]any)["count"] != float64(2) ||
+		overview["stalled"].(map[string]any)["count"] != float64(0) {
+		t.Fatalf("overview flag counts = %#v", overview)
 	}
 }
 

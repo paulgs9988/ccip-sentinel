@@ -6,13 +6,18 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log/slog"
 	"net/http"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/paulgs9988/ccip-sentinel/db"
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -90,15 +95,33 @@ func (s *Server) routes() {
 	s.query("/api/v1/stats/latency", s.getStatsLatency)
 	s.query("/api/v1/alerts/rules", s.listAlertRules)
 	s.mux.Handle("GET /api/v1/stream", s.measured("/api/v1/stream", true, http.HandlerFunc(s.serveStream)))
+	s.mux.Handle("/api/v1/stream", s.methodNotAllowed("/api/v1/stream"))
+	s.mux.Handle("/api/v1/", s.measured("/api/v1/*", false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestID := prepareResponse(w)
+		writeProblem(w, r, requestID, http.StatusNotFound, "no API operation matches this path")
+	})))
+	s.mux.Handle("/api/v1", s.measured("/api/v1/*", false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestID := prepareResponse(w)
+		writeProblem(w, r, requestID, http.StatusNotFound, "no API operation matches this path")
+	})))
 	s.mux.Handle("GET /healthz", s.measured("/healthz", false, HealthHandler()))
 	s.mux.Handle("GET /readyz", s.measured("/readyz", false,
-		ReadinessHandler(s.pool, expectedSchemaVersion, s.config.QueryTimeout)))
+		ReadinessHandler(s.pool, expectedSchemaVersion(), s.config.QueryTimeout)))
 }
 
 func (s *Server) query(route string, handler queryHandler) {
 	s.mux.Handle("GET "+route, s.measured(route, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.serveQuery(w, r, handler)
 	})))
+	s.mux.Handle(route, s.methodNotAllowed(route))
+}
+
+func (s *Server) methodNotAllowed(route string) http.Handler {
+	return s.measured(route, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestID := prepareResponse(w)
+		w.Header().Set("Allow", http.MethodGet)
+		writeProblem(w, r, requestID, http.StatusMethodNotAllowed, "this operation only supports GET")
+	}))
 }
 
 type statusWriter struct {
@@ -151,14 +174,26 @@ func (s *Server) serveQuery(w http.ResponseWriter, r *http.Request, handler quer
 	requestID := prepareResponse(w)
 	ctx, cancel := context.WithTimeout(r.Context(), s.config.QueryTimeout)
 	defer cancel()
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
+		writeProblem(w, r, requestID, http.StatusInternalServerError, "the request could not be completed")
+		return
+	}
+	defer func() {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		if recovered := recover(); recovered != nil {
+			slog.Error("HTTP API handler panicked", "request_id", requestID, "panic", recovered)
+			writeProblem(w, r, requestID, http.StatusInternalServerError, "the request could not be completed")
+		}
+	}()
+	timeoutMillis := max(int64(1), s.config.QueryTimeout.Milliseconds())
+	if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout', $1, true)`,
+		strconv.FormatInt(timeoutMillis, 10)+"ms"); err != nil {
 		writeProblem(w, r, requestID, http.StatusInternalServerError, "the request could not be completed")
 		return
 	}
 	result, apiErr := handler(ctx, tx, r)
 	if apiErr != nil {
-		_ = tx.Rollback(context.WithoutCancel(ctx))
 		writeProblem(w, r, requestID, apiErr.Status, apiErr.Detail)
 		return
 	}
@@ -167,6 +202,26 @@ func (s *Server) serveQuery(w http.ResponseWriter, r *http.Request, handler quer
 		return
 	}
 	writeJSON(w, result.Status, result.Body)
+}
+
+func expectedSchemaVersion() int {
+	paths, err := fs.Glob(db.Migrations, "migrations/*.sql")
+	if err != nil {
+		return 0
+	}
+	maximum := 0
+	for _, path := range paths {
+		name := filepath.Base(path)
+		prefix, _, ok := strings.Cut(name, "_")
+		if !ok {
+			continue
+		}
+		version, parseErr := strconv.Atoi(prefix)
+		if parseErr == nil && version > maximum {
+			maximum = version
+		}
+	}
+	return maximum
 }
 
 func badRequest(err error) *apiError {

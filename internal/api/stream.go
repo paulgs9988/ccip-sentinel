@@ -3,12 +3,14 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -46,18 +48,21 @@ type streamHub struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu        sync.Mutex
-	clients   map[*streamClient]struct{}
-	selectors map[core.ChainID]string
-	incoming  chan streamEvent
-	closed    bool
+	mu          sync.Mutex
+	clients     map[*streamClient]struct{}
+	selectors   map[core.ChainID]string
+	incoming    chan streamEvent
+	listened    chan struct{}
+	listenerPID atomic.Int64
+	closed      bool
 }
 
 func newStreamHub(pool *pgxpool.Pool, clock core.Clock, config Config, metrics *metrics) *streamHub {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &streamHub{pool: pool, clock: clock, config: config, metrics: metrics,
 		ctx: ctx, cancel: cancel, clients: make(map[*streamClient]struct{}),
-		selectors: make(map[core.ChainID]string), incoming: make(chan streamEvent, 512)}
+		selectors: make(map[core.ChainID]string), incoming: make(chan streamEvent, 512),
+		listened: make(chan struct{}, 8)}
 }
 
 func (h *streamHub) start() {
@@ -75,6 +80,7 @@ func (h *streamHub) close() {
 		for client := range h.clients {
 			close(client.events)
 		}
+		h.metrics.clients.Sub(float64(len(h.clients)))
 		h.clients = make(map[*streamClient]struct{})
 	}
 	h.mu.Unlock()
@@ -104,6 +110,19 @@ func (h *streamHub) listenLoop() {
 			}
 			continue
 		}
+		var listenerPID int64
+		if err = connection.QueryRow(h.ctx, `SELECT pg_backend_pid()`).Scan(&listenerPID); err != nil {
+			connection.Release()
+			if h.clock.Sleep(h.ctx, h.config.StreamCoalesce) != nil {
+				return
+			}
+			continue
+		}
+		h.listenerPID.Store(listenerPID)
+		select {
+		case h.listened <- struct{}{}:
+		default:
+		}
 		if everConnected {
 			h.broadcast(streamEvent{Name: "resync", Data: object{}, Reason: "listener"})
 		}
@@ -117,7 +136,7 @@ func (h *streamHub) listenLoop() {
 			if err := json.Unmarshal([]byte(notification.Payload), &hint); err != nil {
 				continue
 			}
-			for _, event := range h.eventsForHint(hint) {
+			for _, event := range h.eventsForHint(h.ctx, hint) {
 				select {
 				case h.incoming <- event:
 				case <-h.ctx.Done():
@@ -126,6 +145,7 @@ func (h *streamHub) listenLoop() {
 				}
 			}
 		}
+		h.listenerPID.Store(0)
 		connection.Release()
 	}
 }
@@ -167,10 +187,17 @@ func (h *streamHub) loadSelectors(ctx context.Context) error {
 	return nil
 }
 
-func (h *streamHub) eventsForHint(hint core.Hint) []streamEvent {
+func (h *streamHub) eventsForHint(ctx context.Context, hint core.Hint) []streamEvent {
 	h.mu.Lock()
 	selector := h.selectors[hint.ChainID]
 	h.mu.Unlock()
+	if selector == "" && hint.ChainID != 0 {
+		if err := h.loadSelectors(ctx); err == nil {
+			h.mu.Lock()
+			selector = h.selectors[hint.ChainID]
+			h.mu.Unlock()
+		}
+	}
 	switch hint.Topic {
 	case core.HintChain:
 		if selector == "" {
@@ -218,14 +245,16 @@ func (h *streamHub) eventsForHint(hint core.Hint) []streamEvent {
 		}
 		lane := hint.Source + "-" + hint.Dest
 		events := make([]streamEvent, 0, len(hint.IDs)+1)
+		validIDs := 0
 		for _, id := range hint.IDs {
 			if _, err := parseHash(id); err != nil {
 				continue
 			}
 			events = append(events, streamEvent{Name: "message.updated", Topic: "messages", Key: id,
 				Data: object{"messageId": id, "laneId": lane}})
+			validIDs++
 		}
-		if hint.Count > len(hint.IDs) {
+		if hint.Count > validIDs {
 			events = append(events, streamEvent{Name: "messages.changed", Topic: "messages", Key: lane,
 				Data: object{"laneId": lane, "count": hint.Count}})
 		}
@@ -253,9 +282,7 @@ func (h *streamHub) coalesceLoop() {
 				if event.Name == "messages.changed" {
 					oldCount, _ := existing.event.Data["count"].(int)
 					newCount, _ := event.Data["count"].(int)
-					if newCount > oldCount {
-						existing.event.Data["count"] = newCount
-					}
+					existing.event.Data["count"] = oldCount + newCount
 					pending[key] = existing
 				}
 				continue
@@ -355,6 +382,9 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Connection", "keep-alive")
+	if err := s.setStreamWriteDeadline(w); err != nil {
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	if err := s.writeStreamEvent(w, streamEvent{Name: "resync", Data: object{}, Reason: "connect"}); err != nil {
 		return
@@ -370,11 +400,17 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
+			if err := s.setStreamWriteDeadline(w); err != nil {
+				return
+			}
 			if err := s.writeStreamEvent(w, event); err != nil {
 				return
 			}
 			flusher.Flush()
 		case <-heartbeat.C():
+			if err := s.setStreamWriteDeadline(w); err != nil {
+				return
+			}
 			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
 				return
 			}
@@ -382,6 +418,16 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request) {
 			heartbeat.Reset(streamHeartbeat)
 		}
 	}
+}
+
+func (s *Server) setStreamWriteDeadline(w http.ResponseWriter) error {
+	err := http.NewResponseController(w).SetWriteDeadline(
+		core.SystemClock{}.Now().Add(s.config.QueryTimeout),
+	)
+	if errors.Is(err, http.ErrNotSupported) {
+		return nil
+	}
+	return err
 }
 
 func parseTopics(r *http.Request) (map[string]struct{}, error) {

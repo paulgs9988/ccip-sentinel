@@ -10,6 +10,8 @@ import (
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 )
 
+const commitRootCandidateLimit = 20
+
 func (s *Server) loadMessageEvents(ctx context.Context, tx pgx.Tx, message messageRecord,
 	chains map[string]chainRecord,
 ) ([]object, []object, any, error) {
@@ -23,7 +25,7 @@ func (s *Server) loadMessageEvents(ctx context.Context, tx pgx.Tx, message messa
 	events = append(events, sendEvents...)
 	timeline = append(timeline, sendTimeline...)
 	sendDetails = details
-	if message.SendChainID != nil {
+	if completeSourceReadinessInput(message) {
 		ready, err := sourceReadiness(message, chains)
 		if err != nil {
 			return nil, nil, nil, err
@@ -64,10 +66,7 @@ func (s *Server) loadMessageEvents(ctx context.Context, tx pgx.Tx, message messa
 	return events, timeline, sendDetails, nil
 }
 
-func loadSendEvents(ctx context.Context, tx pgx.Tx, message messageRecord,
-	chains map[string]chainRecord,
-) ([]object, []object, any, error) {
-	rows, err := tx.Query(ctx, `SELECT ms.chain_id, ms.block_number, ms.block_hash, ms.log_index,
+const sendEventsQuery = `SELECT ms.chain_id, ms.block_number, ms.block_hash, ms.log_index,
 ms.tx_hash, ms.onramp, ms.version, ms.source_selector::text, ms.dest_selector::text,
 ms.body_decoded, ms.sequence_number, ms.sender, ms.receiver, ms.fee_token,
 ms.fee_amount::text, ms.finality_mode, ms.finality_depth, ms.finality_raw,
@@ -75,7 +74,12 @@ ms.token_transfers, ms.payload_length, ms.canonical, ms.final, ms.ready,
 ms.ready_by, ms.ready_block_number, ms.ready_head_time, ms.ready_observed_at,
 ms.ready_witnessed, ms.block_time
 FROM message_sends ms WHERE ms.message_id = $1
-ORDER BY ms.chain_id, ms.block_number, ms.log_index, ms.block_hash`, message.MessageID)
+ORDER BY ms.chain_id, ms.block_number, ms.log_index, ms.block_hash`
+
+func loadSendEvents(ctx context.Context, tx pgx.Tx, message messageRecord,
+	chains map[string]chainRecord,
+) ([]object, []object, any, error) {
+	rows, err := tx.Query(ctx, sendEventsQuery, message.MessageID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -111,7 +115,7 @@ ORDER BY ms.chain_id, ms.block_number, ms.log_index, ms.block_hash`, message.Mes
 		ref := evidenceReference(source, blockNumber, blockHash, logIndex, txHash)
 		timeline = append(timeline, timelineEntry("send", "done", core.Observed, canonical, final,
 			timestamp(blockTime), ref, nil, nil, nil, nil, "CCIPMessageSent on the source OnRamp."))
-		if message.SendChainID != nil && chainID == *message.SendChainID &&
+		if completeSendPointer(message) && chainID == *message.SendChainID &&
 			bytesEqual(blockHash, message.SendBlockHash) && logIndex == *message.SendLogIndex {
 			transfers, err := tokenTransfers(tokenJSON)
 			if err != nil {
@@ -165,27 +169,10 @@ func tokenTransfers(body []byte) ([]object, error) {
 }
 
 func loadCommitEvents(ctx context.Context, tx pgx.Tx, message messageRecord) ([]object, []object, error) {
-	if message.SequenceNumber == nil {
+	if message.Version != core.Version16 || message.SequenceNumber == nil {
 		return []object{}, []object{}, nil
 	}
-	query := `SELECT cr.chain_id, cr.block_number, cr.block_hash, cr.log_index,
-cr.root_index, cr.tx_hash, cr.offramp, cr.source_selector::text, cr.dest_selector::text,
-cr.onramp, cr.min_seq_nr, cr.max_seq_nr, cr.merkle_root, cr.blessed,
-cr.canonical, cr.final, cr.block_time
-FROM commit_roots cr
-WHERE cr.source_selector = $1::numeric AND cr.dest_selector = $2::numeric
-	  AND $3 BETWEEN cr.min_seq_nr AND cr.max_seq_nr`
-	args := []any{message.SourceSelector, message.DestSelector, *message.SequenceNumber}
-	if message.SendChainID != nil {
-		args = append(args, message.OnRamp)
-		query += fmt.Sprintf(` AND (cr.onramp = $%d OR
- (octet_length(cr.onramp) = 32 AND substring(cr.onramp FROM 13) = $%d))`, len(args), len(args))
-	}
-	if message.ExecChainID != nil {
-		args = append(args, message.OffRamp)
-		query += fmt.Sprintf(` AND cr.offramp = $%d`, len(args))
-	}
-	query += ` ORDER BY cr.chain_id, cr.block_number, cr.log_index, cr.block_hash, cr.root_index`
+	query, args := buildCommitEventsQuery(message)
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, nil, err
@@ -223,14 +210,59 @@ WHERE cr.source_selector = $1::numeric AND cr.dest_selector = $2::numeric
 	return events, timeline, nil
 }
 
-func loadExecutionEvents(ctx context.Context, tx pgx.Tx, message messageRecord) ([]object, []object, error) {
-	rows, err := tx.Query(ctx, `SELECT me.chain_id, me.block_number, me.block_hash, me.log_index,
+func buildCommitEventsQuery(message messageRecord) (string, []any) {
+	query := `WITH roots AS (
+ SELECT * FROM (
+  SELECT cr.chain_id, cr.block_number, cr.block_hash, cr.log_index,
+cr.root_index, cr.tx_hash, cr.offramp, cr.source_selector, cr.dest_selector,
+cr.onramp, cr.min_seq_nr, cr.max_seq_nr, cr.merkle_root, cr.blessed,
+cr.canonical, cr.final, cr.block_time
+  FROM commit_roots cr
+  WHERE cr.source_selector = $1::numeric AND cr.dest_selector = $2::numeric
+    AND cr.max_seq_nr >= $3 AND cr.canonical
+  ORDER BY cr.max_seq_nr LIMIT $4
+ ) canonical_roots
+ UNION ALL
+ SELECT * FROM (
+  SELECT cr.chain_id, cr.block_number, cr.block_hash, cr.log_index,
+cr.root_index, cr.tx_hash, cr.offramp, cr.source_selector, cr.dest_selector,
+cr.onramp, cr.min_seq_nr, cr.max_seq_nr, cr.merkle_root, cr.blessed,
+cr.canonical, cr.final, cr.block_time
+  FROM commit_roots cr
+  WHERE cr.source_selector = $1::numeric AND cr.dest_selector = $2::numeric
+    AND cr.max_seq_nr >= $3 AND NOT cr.canonical
+  ORDER BY cr.max_seq_nr LIMIT $4
+ ) orphaned_roots
+)
+SELECT cr.chain_id, cr.block_number, cr.block_hash, cr.log_index,
+cr.root_index, cr.tx_hash, cr.offramp, cr.source_selector::text, cr.dest_selector::text,
+cr.onramp, cr.min_seq_nr, cr.max_seq_nr, cr.merkle_root, cr.blessed,
+cr.canonical, cr.final, cr.block_time
+FROM roots cr WHERE $3 BETWEEN cr.min_seq_nr AND cr.max_seq_nr`
+	args := []any{message.SourceSelector, message.DestSelector, *message.SequenceNumber, commitRootCandidateLimit}
+	if completeSendPointer(message) {
+		args = append(args, message.OnRamp)
+		query += fmt.Sprintf(` AND (cr.onramp = $%d OR
+ (octet_length(cr.onramp) = 32 AND substring(cr.onramp FROM 13) = $%d))`, len(args), len(args))
+	}
+	if message.ExecChainID != nil {
+		args = append(args, message.OffRamp)
+		query += fmt.Sprintf(` AND cr.offramp = $%d`, len(args))
+	}
+	query += ` ORDER BY cr.chain_id, cr.block_number, cr.log_index, cr.block_hash, cr.root_index`
+	return query, args
+}
+
+const executionEventsQuery = `SELECT me.chain_id, me.block_number, me.block_hash, me.log_index,
 me.tx_hash, me.offramp, me.version, me.source_selector::text, me.dest_selector::text,
 me.sequence_number, me.success, me.return_data, me.message_hash, me.gas_used::text,
 me.enrichment, me.tx_from, me.tx_to, me.tx_selector, me.manual, me.verifiers,
 me.gas_limit_override, me.canonical, me.final, me.block_time
 FROM message_executions me WHERE me.message_id = $1
-ORDER BY me.chain_id, me.block_number, me.log_index, me.block_hash`, message.MessageID)
+ORDER BY me.chain_id, me.block_number, me.log_index, me.block_hash`
+
+func loadExecutionEvents(ctx context.Context, tx pgx.Tx, message messageRecord) ([]object, []object, error) {
+	rows, err := tx.Query(ctx, executionEventsQuery, message.MessageID)
 	if err != nil {
 		return nil, nil, err
 	}

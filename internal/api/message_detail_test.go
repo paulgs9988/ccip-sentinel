@@ -57,6 +57,17 @@ $7, 1, 20, $8, true, true, true, $2, 'live')`, commitHash, committedAt,
 	if err != nil {
 		t.Fatalf("insert commit root: %v", err)
 	}
+	_, err = pool.Exec(ctx, `INSERT INTO commit_roots (
+chain_id, block_hash, log_index, root_index, block_number, block_time, tx_hash,
+offramp, dest_selector, source_selector, onramp, min_seq_nr, max_seq_nr,
+merkle_root, blessed, canonical, orphaned_at, final, observed_at, observed_source
+) VALUES (42161, $1, 0, 0, 19, $2, $3, $4, $5::numeric, $6::numeric,
+$7, 1, 20, $8, true, false, $9, false, $9, 'live')`, fixedBytes(234),
+		committedAt.Add(-time.Minute), fixedBytes(235), offRamp, testDestSelector.String(),
+		testSourceSelector.String(), paddedOnRamp, fixedBytes(236), clock.Now())
+	if err != nil {
+		t.Fatalf("insert orphaned commit root: %v", err)
+	}
 	_, err = pool.Exec(ctx, `INSERT INTO message_executions (
 chain_id, block_hash, log_index, block_number, block_time, tx_hash, offramp,
 version, message_id, source_selector, dest_selector, sequence_number, success,
@@ -118,7 +129,7 @@ true, '{}', $8, $8, $16)`, messageID, testSourceSelector.String(),
 			noncanonical++
 		}
 	}
-	if canonical != 3 || noncanonical != 2 {
+	if canonical != 3 || noncanonical != 3 {
 		t.Fatalf("event canonical groups = %d/%d: %#v", canonical, noncanonical, events)
 	}
 	seenCommit, seenManual := false, false

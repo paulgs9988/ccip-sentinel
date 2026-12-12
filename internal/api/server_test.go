@@ -80,7 +80,7 @@ func TestEveryOperationSmoke(t *testing.T) {
 		}
 	}
 
-	response := getResponse(t, client, httpServer.URL+"/api/v1/stream?topics=messages")
+	response := getResponse(t, streamHTTPClient(t), httpServer.URL+"/api/v1/stream?topics=messages")
 	reader := bufio.NewReader(response.Body)
 	line, err := reader.ReadString('\n')
 	if err != nil {

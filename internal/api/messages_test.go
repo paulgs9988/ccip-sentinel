@@ -31,7 +31,8 @@ func TestMessagePagingFiltersAndAssessment(t *testing.T) {
 		t.Run(sortName, func(t *testing.T) {
 			seen := make(map[string]bool)
 			cursor := ""
-			for {
+			ended := false
+			for pageNumber := 0; pageNumber < 10; pageNumber++ {
 				path := "/api/v1/messages?limit=1&sort=" + sortName
 				if cursor != "" {
 					path += "&cursor=" + url.QueryEscape(cursor)
@@ -48,12 +49,13 @@ func TestMessagePagingFiltersAndAssessment(t *testing.T) {
 				seen[id] = true
 				next := page["nextCursor"]
 				if next == nil {
+					ended = true
 					break
 				}
 				cursor = next.(string)
 			}
-			if len(seen) != 3 {
-				t.Fatalf("walk returned %d messages, want 3", len(seen))
+			if !ended || len(seen) != 3 {
+				t.Fatalf("walk ended=%v and returned %d messages, want 3", ended, len(seen))
 			}
 		})
 	}
@@ -107,7 +109,8 @@ func TestMessagePagingFiltersAndAssessment(t *testing.T) {
 	}
 	stalledCursor := ""
 	stalledCount, stalledPages, emptyWithCursor := 0, 0, false
-	for {
+	stalledEnded := false
+	for pageNumber := 0; pageNumber < 10; pageNumber++ {
 		path := "/api/v1/messages?limit=2&flag=stalled"
 		if stalledCursor != "" {
 			path += "&cursor=" + url.QueryEscape(stalledCursor)
@@ -119,12 +122,14 @@ func TestMessagePagingFiltersAndAssessment(t *testing.T) {
 			emptyWithCursor = true
 		}
 		if page["nextCursor"] == nil {
+			stalledEnded = true
 			break
 		}
 		stalledCursor = page["nextCursor"].(string)
 	}
-	if stalledCount != 1 || stalledPages != 3 || !emptyWithCursor {
-		t.Fatalf("flag scan walk: count=%d pages=%d emptyWithCursor=%v", stalledCount, stalledPages, emptyWithCursor)
+	if !stalledEnded || stalledCount != 1 || stalledPages != 3 || !emptyWithCursor {
+		t.Fatalf("flag scan walk: ended=%v count=%d pages=%d emptyWithCursor=%v",
+			stalledEnded, stalledCount, stalledPages, emptyWithCursor)
 	}
 	server.config.FlagScanLimit = defaultFlagScanLimit
 

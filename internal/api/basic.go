@@ -20,7 +20,7 @@ func (s *Server) getMeta(_ context.Context, _ pgx.Tx, r *http.Request) (queryRes
 	return queryResult{Status: http.StatusOK, Body: object{
 		"name":          "ccip-sentinel",
 		"version":       s.config.Meta.Version,
-		"schemaVersion": expectedSchemaVersion,
+		"schemaVersion": expectedSchemaVersion(),
 		"commit":        s.config.Meta.Commit,
 		"builtAt":       timestamp(s.config.Meta.BuiltAt),
 		"startedAt":     timestamp(s.config.Meta.StartedAt),
@@ -122,15 +122,13 @@ func (s *Server) scanChain(row rowScanner) (object, error) {
 	if err != nil {
 		return nil, err
 	}
-	policy, ok := s.config.Policies[chainID]
-	if !ok {
-		return nil, fmt.Errorf("chain %d has no API policy configuration", chainID)
-	}
 	finality := object{
-		"mode":                    finalityMode,
-		"safeTag":                 safeTag,
-		"source":                  policy.Source,
-		"expectedFinalitySeconds": policy.ExpectedFinalitySeconds,
+		"mode":    finalityMode,
+		"safeTag": safeTag,
+	}
+	if policy, ok := s.config.Policies[chainID]; ok {
+		finality["source"] = policy.Source
+		finality["expectedFinalitySeconds"] = policy.ExpectedFinalitySeconds
 	}
 	if finalityMode == "depth" {
 		finality["depth"] = finalityDepth

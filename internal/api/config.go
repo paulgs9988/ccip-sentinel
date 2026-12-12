@@ -21,7 +21,6 @@ const (
 	defaultPageLimit        = 50
 	maximumPageLimit        = 200
 	maximumWindowSeconds    = 30 * 24 * 60 * 60
-	expectedSchemaVersion   = 2
 )
 
 // DataMode says which kinds of chains the process was configured with.
