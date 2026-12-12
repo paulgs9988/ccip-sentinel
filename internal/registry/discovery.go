@@ -200,6 +200,12 @@ func (r *Registry) readDiscovery(ctx context.Context) (discoveryResult, error) {
 			delete(pairs, key)
 			continue
 		}
+		if established, ok := fixed[extra.Address]; ok && established.role != extra.Role {
+			r.logger.Warn("configured ramp has a different established role", "chain", r.cfg.ChainName,
+				"address", extra.Address.Hex(), "configured_role", extra.Role, "established_role", established.role)
+			delete(pairs, key)
+			continue
+		}
 		contract, inspectErr := r.inspectRamp(ctx, client, at, extra.Address, extra.Role, extra.Family)
 		if inspectErr != nil {
 			return discoveryResult{}, inspectErr

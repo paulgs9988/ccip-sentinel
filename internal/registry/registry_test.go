@@ -665,6 +665,15 @@ func TestUnsupportedIncidentsAndFailedDiscovery(t *testing.T) {
 	if resolved != 3 {
 		t.Fatalf("resolved %d incidents, want 3", resolved)
 	}
+	if _, err := reg.Discover(context.Background(), lease); err != nil {
+		t.Fatal(err)
+	}
+	incidents.mu.Lock()
+	resolvedAgain := len(incidents.resolved)
+	incidents.mu.Unlock()
+	if resolvedAgain != resolved {
+		t.Fatalf("later discovery resolved %d incidents, want no more than %d", resolvedAgain, resolved)
+	}
 }
 
 type fixedView struct{ final core.Header }

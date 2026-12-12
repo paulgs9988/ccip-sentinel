@@ -1,12 +1,73 @@
 package alert
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 )
+
+type commitExpiryProbeTx struct {
+	pgx.Tx
+	evidence       []byte
+	roots          []commitCandidate
+	missingPayload []byte
+}
+
+func (tx *commitExpiryProbeTx) QueryRow(context.Context, string, ...any) pgx.Row {
+	return commitExpiryEvidenceRow{evidence: tx.evidence}
+}
+
+func (tx *commitExpiryProbeTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	switch sql {
+	case commitExpiredRootsQuery:
+		return &commitExpiryRows{roots: tx.roots, index: -1}, nil
+	case missingSequencesQuery:
+		tx.missingPayload = append([]byte(nil), args[0].([]byte)...)
+		return &commitExpiryRows{index: -1}, nil
+	default:
+		panic("unexpected commit expiry query")
+	}
+}
+
+type commitExpiryEvidenceRow struct{ evidence []byte }
+
+func (row commitExpiryEvidenceRow) Scan(dest ...any) error {
+	*dest[0].(*[]byte) = append([]byte(nil), row.evidence...)
+	return nil
+}
+
+type commitExpiryRows struct {
+	pgx.Rows
+	roots []commitCandidate
+	index int
+}
+
+func (*commitExpiryRows) Close()     {}
+func (*commitExpiryRows) Err() error { return nil }
+
+func (rows *commitExpiryRows) Next() bool {
+	rows.index++
+	return rows.index < len(rows.roots)
+}
+
+func (rows *commitExpiryRows) Scan(dest ...any) error {
+	root := rows.roots[rows.index]
+	*dest[0].(*core.ChainID) = root.chainID
+	*dest[1].(*[]byte) = root.blockHash.Bytes()
+	*dest[2].(*int) = root.logIndex
+	*dest[3].(*int) = root.rootIndex
+	*dest[4].(*time.Time) = root.blockTime
+	*dest[5].(*[]byte) = append([]byte(nil), root.offramp...)
+	*dest[6].(*int64) = int64(root.minSequence) // #nosec G115 -- test values fit in int64.
+	*dest[7].(*int64) = int64(root.maxSequence) // #nosec G115 -- test values fit in int64.
+	*dest[8].(*[]byte) = root.merkleRoot.Bytes()
+	return nil
+}
 
 func TestScenarioOnRampToUnindexedDest(t *testing.T) {
 	f := newRuleFixture(t)
@@ -362,6 +423,48 @@ func TestCommitIncidentExpiredOrClearedFromWindow(t *testing.T) {
 			t.Fatalf("result = %+v, want expired", got)
 		}
 	})
+}
+
+func TestCommitExpiryCapsSequenceSpanBeforeReadingExecutions(t *testing.T) {
+	windowFrom := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	evidence, err := json.Marshal([]core.Evidence{{Label: "windowFrom", Value: windowFrom.Format(time.RFC3339Nano)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := &commitExpiryProbeTx{
+		evidence: evidence,
+		roots: []commitCandidate{
+			{chainID: 2, blockHash: testHash(1), blockTime: windowFrom.Add(time.Hour), offramp: testAddress(1).Bytes(),
+				minSequence: 1, maxSequence: CommitSpanLimit, merkleRoot: testHash(2)},
+			{chainID: 2, blockHash: testHash(3), blockTime: windowFrom.Add(2 * time.Hour), offramp: testAddress(1).Bytes(),
+				minSequence: CommitSpanLimit + 1, maxSequence: CommitSpanLimit + 1, merkleRoot: testHash(4)},
+		},
+	}
+	rule := &commitRule{ruleBase{cfg: Config{CommitLookback: time.Hour, ScanLimit: 10}, kind: core.IncidentCommitUnexecuted}}
+	expired, err := rule.hasExpiredEvidence(context.Background(), tx, destination{
+		lane: lane{source: testSource, destID: 2},
+		view: core.DestinationView{SeenUntil: windowFrom.Add(4 * time.Hour)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !expired {
+		t.Fatal("span-limited expiry probe did not expire the incident")
+	}
+	var roots []struct {
+		Min uint64 `json:"min_seq"`
+		Max uint64 `json:"max_seq"`
+	}
+	if err := json.Unmarshal(tx.missingPayload, &roots); err != nil {
+		t.Fatal(err)
+	}
+	var span uint64
+	for _, root := range roots {
+		span += root.Max - root.Min + 1
+	}
+	if span > CommitSpanLimit || len(roots) != 1 {
+		t.Fatalf("expiry read %d sequence numbers across %d roots, cap is %d", span, len(roots), CommitSpanLimit)
+	}
 }
 
 func TestLaneStatusFeeQuoterRouterAndFindingWins(t *testing.T) {

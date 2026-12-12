@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"strings"
@@ -69,14 +70,15 @@ type Config struct {
 	ConsumerPrefix string
 	// ConsumerToken distinguishes this process run. When empty, New draws a
 	// fresh 16-hex-digit token from crypto/rand.
-	ConsumerToken     string
-	PollInterval      time.Duration
-	OutboxVisibility  time.Duration
-	DeliveryTimeout   time.Duration
-	OutboxMaxAttempts int
-	BaseBackoff       time.Duration
-	MaxBackoff        time.Duration
-	MaxResponseBytes  int64
+	ConsumerToken       string
+	PollInterval        time.Duration
+	OutboxVisibility    time.Duration
+	DeliveryTimeout     time.Duration
+	OutboxMaxAttempts   int
+	BaseBackoff         time.Duration
+	MaxBackoff          time.Duration
+	MaxResponseBytes    int64
+	consumerTokenReader io.Reader
 }
 
 // Validate checks worker timing and resource bounds.
@@ -130,7 +132,11 @@ func (c *Config) ensureConsumerToken() error {
 		return nil
 	}
 	var token [8]byte
-	if _, err := rand.Read(token[:]); err != nil {
+	reader := c.consumerTokenReader
+	if reader == nil {
+		reader = rand.Reader
+	}
+	if _, err := io.ReadFull(reader, token[:]); err != nil {
 		return fmt.Errorf("alert delivery: create consumer token: %w", err)
 	}
 	c.ConsumerToken = hex.EncodeToString(token[:])

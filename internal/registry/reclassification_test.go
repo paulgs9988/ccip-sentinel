@@ -1,9 +1,12 @@
 package registry
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -241,6 +244,87 @@ WHERE chain_id = $1 AND address = $2 AND role = 'offramp'`, seed.ChainID, ramp.B
 	}
 	if onPairs != 0 || offActive {
 		t.Fatalf("other-role naming stored onramp pairs %d, old offramp active %v", onPairs, offActive)
+	}
+}
+
+func TestConfiguredExtraCannotChangeConfirmedRampRole(t *testing.T) {
+	pool := testkit.NewDB(t)
+	seed := testkit.SeedChain(t, pool, testkit.ChainSeed{
+		ChainID: 407, Selector: 100, Name: "configured-role-change", DataSource: "simulated",
+	})
+	chain := testkit.NewChain(t, seed.ChainID, testkit.WithSeed("configured-role-change"))
+	head := chain.Mine(1)[0]
+	chain.SetFinalized(head.Number)
+	router, ramp := testAddress(116), testAddress(117)
+	removed := false
+	chain.HandleCall(router, func(_ context.Context, data []byte, _ core.BlockRef) ([]byte, error) {
+		switch selector(data) {
+		case ccip.SelectorTypeAndVersion:
+			return abiString("Router 1.0.0"), nil
+		case ccip.SelectorGetOffRamps:
+			if removed {
+				return abiOffRamps(nil), nil
+			}
+			return abiOffRamps([]ccip.OffRampRef{{SourceSelector: 200, Address: ramp}}), nil
+		case ccip.SelectorGetOnRamp:
+			return abiAddress(core.Address{}), nil
+		case ccip.SelectorGetArmProxy:
+			return nil, core.ErrCallReverted
+		}
+		return nil, core.ErrCallReverted
+	})
+	chain.HandleCall(ramp, func(_ context.Context, data []byte, _ core.BlockRef) ([]byte, error) {
+		switch selector(data) {
+		case ccip.SelectorTypeAndVersion:
+			return abiString("OffRamp 1.6.0"), nil
+		case ccip.SelectorGetStaticConfig:
+			if removed {
+				return abiStatic(seed.Selector, core.Address{}, RoleOnRamp, core.Version16), nil
+			}
+			return abiStatic(seed.Selector, core.Address{}, RoleOffRamp, core.Version16), nil
+		case ccip.SelectorGetDynamicConfig:
+			return abiWords(abiAddress(core.Address{}), abiBool(false), abiAddress(core.Address{})), nil
+		}
+		return nil, core.ErrCallReverted
+	})
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	reg, err := New(pool, testkit.NewPinner(chain.Client()), &fixedView{final: head}, &testLeaseManager{},
+		&recordingIncidents{}, &testWindow{}, testkit.NewClock(time.Date(2026, 5, 6, 0, 0, 0, 0, time.UTC)),
+		logger, ChainConfig{ChainID: seed.ChainID, ChainName: seed.Name, Selector: seed.Selector,
+			Router: router, DataSource: core.DataSimulated, Watched: []core.ChainSelector{200},
+			ExtraContracts: []ExtraContract{{Address: ramp, Role: RoleOnRamp,
+				Family: core.Version16, RemoteSelector: 200}}}, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease := core.Lease{Name: "ingest/407", Holder: "holder", Token: 1}
+	if _, err := reg.Discover(context.Background(), lease); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Confirm(context.Background(), lease); err != nil {
+		t.Fatal(err)
+	}
+	removed = true
+	logs.Reset()
+	if _, err := reg.Discover(context.Background(), lease); err != nil {
+		t.Fatal(err)
+	}
+	var onPairs int
+	var offActive bool
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM lane_contracts
+WHERE chain_id = $1 AND address = $2 AND role = 'onramp'`, seed.ChainID, ramp.Bytes()).Scan(&onPairs); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(context.Background(), `SELECT active FROM lane_contracts
+WHERE chain_id = $1 AND address = $2 AND role = 'offramp'`, seed.ChainID, ramp.Bytes()).Scan(&offActive); err != nil {
+		t.Fatal(err)
+	}
+	if onPairs != 0 || offActive {
+		t.Fatalf("configured role change stored onramp pairs %d, old offramp active %v", onPairs, offActive)
+	}
+	if !strings.Contains(logs.String(), "configured ramp has a different established role") {
+		t.Fatalf("role conflict was not logged: %s", logs.String())
 	}
 }
 

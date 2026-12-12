@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -155,6 +156,64 @@ type claimLostOutbox struct {
 func (o *claimLostOutbox) Bury(context.Context, string, int64, string) error {
 	return core.ErrClaimLost
 }
+
+type recordedRetry struct {
+	retryAt time.Time
+	reason  string
+}
+
+type outcomeRecordingOutbox struct {
+	core.Outbox
+	retries []recordedRetry
+	buried  []string
+}
+
+func (o *outcomeRecordingOutbox) Retry(_ context.Context, _ string, _ int64, retryAt time.Time, reason string) error {
+	o.retries = append(o.retries, recordedRetry{retryAt: retryAt, reason: reason})
+	return nil
+}
+
+func (o *outcomeRecordingOutbox) Bury(_ context.Context, _ string, _ int64, reason string) error {
+	o.buried = append(o.buried, reason)
+	return nil
+}
+
+type singleClaimOutbox struct {
+	core.Outbox
+	message core.OutboxMessage
+	claimed atomic.Bool
+	acked   chan struct{}
+	ackOnce sync.Once
+}
+
+func (o *singleClaimOutbox) Claim(ctx context.Context, _, _ string, _ int, _ time.Duration) ([]core.OutboxMessage, error) {
+	if o.claimed.CompareAndSwap(false, true) {
+		return []core.OutboxMessage{o.message}, nil
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (o *singleClaimOutbox) Ack(context.Context, string, ...int64) (int, error) {
+	o.ackOnce.Do(func() { close(o.acked) })
+	return 1, nil
+}
+
+type incidentLookupTracer struct {
+	started chan time.Time
+	release chan struct{}
+}
+
+func (t *incidentLookupTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "FROM incidents") {
+		deadline, _ := ctx.Deadline()
+		t.started <- deadline
+		<-t.release
+	}
+	return ctx
+}
+
+func (*incidentLookupTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 type routingObserver struct {
 	core.Outbox
@@ -433,6 +492,71 @@ func TestPoisonedMessagesAreBuriedAndUnknownFieldsAreIgnored(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertBuried(t, f.pool, alertTopic("ops"), "invalid-incident", "incident cannot be read")
+}
+
+func TestDatabaseFailuresBeforeRoutingAndSendingRetryUntilMaximumAttempts(t *testing.T) {
+	pool, err := pgxpool.New(context.Background(), "postgres://sentinel:sentinel@127.0.0.1:55432/sentinel?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.Close()
+	clock := testkit.NewClock(deliveryTestStart)
+	channel := Channel{Name: "ops", Type: ChannelLog}
+	for _, test := range []struct {
+		name    string
+		payload any
+		reason  string
+		invoke  func(*Service, *outcomeRecordingOutbox, core.OutboxMessage) error
+	}{
+		{
+			name: "routing", payload: core.IncidentEvent{IncidentID: 1, Transition: core.IncidentOpened, Severity: core.SeverityInfo},
+			reason: "routing database operation failed",
+			invoke: func(service *Service, outbox *outcomeRecordingOutbox, message core.OutboxMessage) error {
+				return service.route(context.Background(), "router", message)
+			},
+		},
+		{
+			name: "sending", payload: alertEvent{IncidentID: 1, Transition: core.IncidentOpened,
+				Severity: core.SeverityInfo, TransitionAt: deliveryTestStart},
+			reason: "delivery database operation failed",
+			invoke: func(service *Service, outbox *outcomeRecordingOutbox, message core.OutboxMessage) error {
+				return service.send(context.Background(), "sender", channel, message)
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			outbox := &outcomeRecordingOutbox{}
+			service, err := New(pool, outbox, []Channel{channel}, testConfig(), clock,
+				newTestRandom(), nil, prometheus.NewRegistry())
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, err := json.Marshal(test.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			message := core.OutboxMessage{ID: 1, Attempts: 1, Payload: payload}
+			if err := test.invoke(service, outbox, message); err != nil {
+				t.Fatal(err)
+			}
+			if len(outbox.retries) != 1 || len(outbox.buried) != 0 {
+				t.Fatalf("first failure recorded retries %d burials %d", len(outbox.retries), len(outbox.buried))
+			}
+			retry := outbox.retries[0]
+			maximum := clock.Now().Add(2 * testConfig().BaseBackoff)
+			if retry.retryAt.Before(clock.Now()) || retry.retryAt.After(maximum) || retry.reason != test.reason {
+				t.Fatalf("retry = (%s, %q), want within [%s, %s] with %q",
+					retry.retryAt, retry.reason, clock.Now(), maximum, test.reason)
+			}
+			message.Attempts = testConfig().OutboxMaxAttempts
+			if err := test.invoke(service, outbox, message); err != nil {
+				t.Fatal(err)
+			}
+			if len(outbox.retries) != 1 || len(outbox.buried) != 1 || outbox.buried[0] != test.reason {
+				t.Fatalf("maximum failure recorded retries %d burials %v", len(outbox.retries), outbox.buried)
+			}
+		})
+	}
 }
 
 func TestClaimBeyondMaximumAttemptsIsBuriedWithoutWork(t *testing.T) {
@@ -1031,14 +1155,21 @@ func TestSecretRedactsEverySupportedRepresentation(t *testing.T) {
 }
 
 func TestDefaultConstantsAndPerRunConsumerTokens(t *testing.T) {
-	pool := testkit.NewDB(t)
+	pool, err := pgxpool.New(context.Background(), "postgres://sentinel:sentinel@127.0.0.1:55432/sentinel?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
 	clock := testkit.NewClock(deliveryTestStart)
-	outbox := coord.NewOutbox(pool, clock, nil)
+	outbox := &outcomeRecordingOutbox{}
 	config := Config{
 		ConsumerPrefix:    "default-test",
 		OutboxVisibility:  time.Minute,
 		DeliveryTimeout:   10 * time.Second,
 		OutboxMaxAttempts: 3,
+		consumerTokenReader: bytes.NewReader(append(
+			bytes.Repeat([]byte{0x01}, 8), bytes.Repeat([]byte{0x02}, 8)...,
+		)),
 	}
 	if err := config.Validate(); err != nil {
 		t.Fatalf("zero constant overrides should validate: %v", err)
@@ -1055,9 +1186,75 @@ func TestDefaultConstantsAndPerRunConsumerTokens(t *testing.T) {
 		first.config.MaxBackoff != MaxBackoff || first.config.MaxResponseBytes != MaxResponseBytes {
 		t.Fatalf("constant defaults were not applied: %+v", first.config)
 	}
-	if len(first.config.ConsumerToken) != 16 || len(second.config.ConsumerToken) != 16 ||
-		first.consumerName("router") == second.consumerName("router") {
-		t.Fatalf("independent workers did not receive distinct 16-digit tokens")
+	if first.consumerName("router") != "default-test/0101010101010101/router" ||
+		second.consumerName("router") != "default-test/0202020202020202/router" {
+		t.Fatalf("consumer names = %q and %q", first.consumerName("router"), second.consumerName("router"))
+	}
+}
+
+func TestClaimDeadlineCoversIncidentLookupAndRequest(t *testing.T) {
+	setupPool, databaseURL := testkit.NewDBURL(t)
+	clock := testkit.NewClock(deliveryTestStart)
+	setupOutbox := coord.NewOutbox(setupPool, clock, nil)
+	setup := &fixture{
+		pool: setupPool, clock: clock, outbox: setupOutbox,
+		incidents: incidentstore.NewStore(setupPool, setupOutbox, nil),
+	}
+	id := openIncident(t, setup, incidentValue("claim-deadline", core.SeverityInfo, core.DataLive, clock.Now()))
+
+	tracer := &incidentLookupTracer{started: make(chan time.Time), release: make(chan struct{})}
+	poolConfig, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poolConfig.ConnConfig.Tracer = tracer
+	pool, err := pgxpool.NewWithConfig(context.Background(), poolConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	payload, err := json.Marshal(alertEvent{
+		IncidentID: id, Transition: core.IncidentOpened, Severity: core.SeverityInfo, TransitionAt: clock.Now(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outbox := &singleClaimOutbox{
+		message: core.OutboxMessage{ID: 1, Topic: alertTopic("ops"), Key: "claim-deadline", Attempts: 1, Payload: payload},
+		acked:   make(chan struct{}),
+	}
+	config := testConfig()
+	config.DeliveryTimeout = 2 * time.Second
+	config.OutboxVisibility = 10 * time.Second
+	service, err := New(pool, outbox, []Channel{{Name: "ops", Type: ChannelWebhook, URL: Secret("http://127.0.0.1:1")}},
+		config, clock, newTestRandom(), nil, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestDeadline := make(chan time.Time, 1)
+	service.client.Transport = roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		deadline, _ := request.Context().Deadline()
+		requestDeadline <- deadline
+		return &http.Response{StatusCode: http.StatusNoContent, Header: make(http.Header), Body: http.NoBody}, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- service.runSender(ctx, service.channels[0]) }()
+	lookupDeadline := <-tracer.started
+	if lookupDeadline.IsZero() {
+		cancel()
+		close(tracer.release)
+		t.Fatal("incident lookup did not inherit the claim deadline")
+	}
+	close(tracer.release)
+	if got := <-requestDeadline; !got.Equal(lookupDeadline) {
+		cancel()
+		t.Fatalf("request deadline = %s, want lookup deadline %s", got, lookupDeadline)
+	}
+	<-outbox.acked
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("sender returned %v, want cancellation", err)
 	}
 }
 
