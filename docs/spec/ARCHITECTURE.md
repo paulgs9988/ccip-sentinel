@@ -1681,10 +1681,13 @@ names. They are treated as discovered and confirmed, except that steps 4 and 5 o
 
 A chain's log filter is the addresses of all supported ramps with a confirmed pair, active or not, with the five
 topics of 20.1. Discovery never removes an address: an execution can still arrive on an OffRamp after the Router
-stopped naming it. Nor does it take back a classification. Once a pair of a ramp is confirmed, the ramp stays
-supported, with the family and the static configuration it was confirmed with, whatever it answers later; a later
-answer that would classify it otherwise is logged. What a later discovery does refresh on such a ramp is what can
-change by design, its dynamic configuration (step 6 of 21.1, and 21.3).
+stopped naming it. Nor does it take back a classification. Once a pair of a supported ramp is confirmed, the ramp
+stays supported, with the family and the static configuration it was confirmed with, whatever it answers later; a
+later answer that would classify it otherwise is logged. What a later discovery does refresh on such a ramp is what
+can change by design, its dynamic configuration (step 6 of 21.1, and 21.3). Only a supported classification is kept
+in this way. A contract that was found unsupported is judged again at every discovery, confirmed pair or not, and
+its row follows the answer: when it is found supported the row says so, the ramp joins the filter once a pair of
+it is confirmed, and its incident resolves (21.1) because the stored row changed, not because one read said so.
 
 When the set changes, the chain's engine run ends and the next one starts with the new filter (7.5), which back-fills
 the history of the new addresses. While the set is empty the chain has no engine: its status stays `unknown`, with
