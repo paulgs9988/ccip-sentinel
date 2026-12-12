@@ -2922,7 +2922,7 @@ ahead of the tables by the work of failed transactions. The tables are the recor
 | `sentinel_messages_pending` | gauge | `source`, `dest`, `state` (`sent`, `source_finalized`, `committed`, `failed`) | Messages in that state now, read from the database on each scrape. |
 | `sentinel_message_execution_latency_seconds` | histogram | `source`, `dest`, `version` | `exec_time - sent_at` of a message that a live batch moved to `executed` and whose send is known. |
 | `sentinel_message_finality_latency_seconds` | histogram | `chain` | `source_ready_head_time - sent_at` of a message whose readiness was witnessed (22.3), when it is recorded. |
-| `sentinel_messages_executed_before_ready_total` | counter | `source`, `dest` | Messages recorded as executed while not recorded ready (23.2), once per message. |
+| `sentinel_messages_executed_before_ready_total` | counter | `source`, `dest` | Messages whose first execution is stored while their send is stored and not recorded ready (23.2). A message whose send the service has not seen is not counted: nothing is known about its readiness. An execution that a reorganisation removes and brings back is counted again. |
 | `sentinel_lifecycle_enrichment_total` | counter | `chain`, `outcome` (`ok`, `retry`, `gave_up`) | Attempts to fetch the transaction of an execution (section 27). |
 | `sentinel_registry_discoveries_total` | counter | `chain`, `outcome` (`ok`, `error`) | Discovery runs (21.1). |
 | `sentinel_registry_contracts` | gauge | `chain`, `role`, `supported` | Contracts on record. |
