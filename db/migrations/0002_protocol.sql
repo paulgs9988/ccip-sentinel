@@ -358,6 +358,12 @@ CREATE INDEX commit_roots_cover ON commit_roots (dest_selector, source_selector,
 CREATE INDEX commit_roots_tx ON commit_roots (tx_hash);
 CREATE INDEX commit_roots_not_final ON commit_roots (chain_id, block_number) WHERE canonical AND NOT final;
 CREATE INDEX commit_roots_time ON commit_roots (chain_id, block_time) WHERE canonical;
+-- The canonical roots of one lane, oldest first: the candidates of the rule
+-- that looks for committed messages nobody executed. Without the source
+-- selector in the key, a destination with many sources reads the roots of
+-- every one of them to find those of one.
+CREATE INDEX commit_roots_lane_time ON commit_roots
+    (chain_id, source_selector, block_time, block_hash, log_index, root_index) WHERE canonical;
 CREATE INDEX commit_roots_orphaned ON commit_roots (orphaned_at) WHERE NOT canonical;
 
 -- ---------------------------------------------------------------------------
