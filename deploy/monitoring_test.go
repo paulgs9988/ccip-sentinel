@@ -39,10 +39,16 @@ type templateVariable struct {
 
 type panel struct {
 	Title       string   `json:"title"`
+	Type        string   `json:"type"`
 	Description string   `json:"description"`
 	GridPos     *gridPos `json:"gridPos"`
 	Targets     []target `json:"targets"`
 	Panels      []panel  `json:"panels"`
+	FieldConfig struct {
+		Defaults struct {
+			Unit string `json:"unit"`
+		} `json:"defaults"`
+	} `json:"fieldConfig"`
 }
 
 type gridPos struct {
@@ -92,6 +98,7 @@ type labelClause struct {
 	operator string
 	labels   []string
 	start    int
+	end      int
 	argStart int
 	argEnd   int
 }
@@ -119,6 +126,9 @@ var databaseReadGauges = map[string]bool{
 	"sentinel_incidents_open":                    true,
 	"sentinel_outbox_pending":                    true,
 	"sentinel_outbox_oldest_pending_age_seconds": true,
+	"sentinel_registry_contracts":                true,
+	"sentinel_registry_unconfirmed_pairs":        true,
+	"sentinel_registry_ramps_read_age_seconds":   true,
 }
 
 func TestMonitoringContracts(t *testing.T) {
@@ -190,42 +200,228 @@ func TestMonitoringContracts(t *testing.T) {
 	}
 }
 
-func TestMonitoringValidatorRejectsBrokenFiles(t *testing.T) {
-	contracts := map[string]metricContract{
-		"sentinel_rpc_retries_total":                 {typ: "counter", labels: labelSet("chain", "method")},
-		"sentinel_ccip_events_total":                 {typ: "counter", labels: labelSet("chain", "event", "version")},
-		"sentinel_rpc_rate_limit_wait_seconds":       {typ: "histogram", labels: labelSet("chain", "provider")},
-		"sentinel_chain_head_block":                  {typ: "gauge", labels: labelSet("chain")},
-		"sentinel_outbox_pending":                    {typ: "gauge", labels: labelSet("topic")},
-		"sentinel_outbox_oldest_pending_age_seconds": {typ: "gauge", labels: labelSet("topic")},
+type textReplacement struct {
+	old string
+	new string
+}
+
+type brokenVariant struct {
+	name         string
+	file         string
+	replacements []textReplacement
+	wantReason   string
+}
+
+func TestMonitoringBrokenVariantTable(t *testing.T) {
+	contracts, err := readMetricContracts(filepath.Join("..", "docs", "spec", "ARCHITECTURE.md"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	tests := []struct {
-		name string
-		expr string
-	}{
-		{"misspelled metric", `rate(sentinel_rpc_retry_total{chain="x"}[5m])`},
-		{"raw counter", `sentinel_rpc_retries_total`},
-		{"histogram drops le", `histogram_quantile(0.5, sum by (chain, provider) (rate(sentinel_rpc_rate_limit_wait_seconds_bucket[5m])))`},
-		{"unknown aggregation label", `sum by (chain, provider) (rate(sentinel_rpc_retries_total[5m]))`},
-		{"second raw counter occurrence", `sum(rate(sentinel_ccip_events_total[5m])) / sentinel_ccip_events_total`},
-		{"database gauge summed", `sum by (topic) (sentinel_outbox_pending)`},
-		{"unbalanced expression and unknown label", `sum by (chian) (up{job="sentinel"} == 0`},
+	baseline := loadMonitoringContents(t)
+	variants := []brokenVariant{
+		{
+			name: "dashboard expression misspells metric", file: "grafana/dashboards/providers.json",
+			replacements: []textReplacement{{
+				old: `sum by (chain, method) (rate(sentinel_rpc_retries_total{chain=~\"$chain\"}[5m]))`,
+				new: `sum by (chain, method) (rate(sentinel_rpc_retry_total{chain=~\"$chain\"}[5m]))`,
+			}}, wantReason: "unknown metric sentinel_rpc_retry_total",
+		},
+		{
+			name: "dashboard reads counter raw", file: "grafana/dashboards/providers.json",
+			replacements: []textReplacement{{
+				old: `sum by (chain, method) (rate(sentinel_rpc_retries_total{chain=~\"$chain\"}[5m]))`,
+				new: `sentinel_rpc_retries_total{chain=~\"$chain\"}`,
+			}}, wantReason: "counter sentinel_rpc_retries_total must be queried through rate or increase",
+		},
+		{
+			name: "panel description misspells metric", file: "grafana/dashboards/providers.json",
+			replacements: []textReplacement{{old: "rate(sentinel_rpc_retries_total[5m]) is", new: "rate(sentinel_rpc_retry_total[5m]) is"}},
+			wantReason:   "text names unknown metric sentinel_rpc_retry_total",
+		},
+		{
+			name: "histogram aggregation drops le", file: "grafana/dashboards/providers.json",
+			replacements: []textReplacement{{
+				old: "sum by (le, chain, provider) (rate(sentinel_rpc_rate_limit_wait_seconds_bucket",
+				new: "sum by (chain, provider) (rate(sentinel_rpc_rate_limit_wait_seconds_bucket",
+			}}, wantReason: "aggregation must keep le",
+		},
+		{
+			name: "alert rule YAML indentation is invalid", file: "prometheus/rules/sentinel.yml",
+			replacements: []textReplacement{{old: "        for: 2m", new: "       for: 2m"}},
+			wantReason:   "parse rules YAML",
+		},
+		{
+			name: "aggregation uses unknown label", file: "grafana/dashboards/providers.json",
+			replacements: []textReplacement{{old: "sum by (chain, method) (rate(sentinel_rpc_retries_total", new: "sum by (chain, provider) (rate(sentinel_rpc_retries_total"}},
+			wantReason:   "by clause uses label provider absent from its metrics",
+		},
+		{
+			name: "second counter occurrence is raw", file: "grafana/dashboards/messages-latency.json",
+			replacements: []textReplacement{{
+				old: `sum by (chain, event, version) (rate(sentinel_ccip_events_total{chain=~\"$chain\"}[5m]))`,
+				new: `sum by (chain, event, version) (rate(sentinel_ccip_events_total{chain=~\"$chain\"}[5m])) / sentinel_ccip_events_total`,
+			}}, wantReason: "counter sentinel_ccip_events_total must be queried through rate or increase",
+		},
+		{
+			name: "chain lease checks each process", file: "prometheus/rules/sentinel.yml",
+			replacements: []textReplacement{{
+				old: `max by (name) (sentinel_lease_held{name=~"ingest/.+"}) == 0`,
+				new: `sentinel_lease_held{name=~"ingest/.+"} == 0`,
+			}}, wantReason: "chain lease alert must aggregate lease holders with max by (name)",
+		},
+		{
+			name: "service head-stall alert is duplicated", file: "prometheus/rules/sentinel.yml",
+			replacements: []textReplacement{{
+				old: "      - alert: SentinelChainLeaseMissing\n",
+				new: "      - alert: SentinelChainHeadNotMoving\n        expr: changes(sentinel_chain_head_block[10m]) == 0\n        for: 5m\n        labels:\n          severity: warning\n        annotations:\n          summary: Recorded chain head is not moving\n          description: Duplicates service head-stall evaluation.\n      - alert: SentinelChainLeaseMissing\n",
+			}}, wantReason: `unexpected alert rule "SentinelChainHeadNotMoving"`,
+		},
+		{
+			name: "outbox alert misses never-delivered topic", file: "prometheus/rules/sentinel.yml",
+			replacements: []textReplacement{{
+				old: `max by (topic) (sentinel_outbox_pending) > 0 and max by (topic) (sentinel_outbox_oldest_pending_age_seconds) > 600 unless on(topic) sum by (topic) (increase(sentinel_outbox_delivered_total[10m])) > 0`,
+				new: `delta(sentinel_outbox_pending[10m]) > 0 and on(topic) increase(sentinel_outbox_delivered_total[10m]) == 0`,
+			}}, wantReason: "outbox alert must use oldest pending age and unless topic deliveries",
+		},
+		{
+			name: "provider join copies label from many side", file: "grafana/dashboards/providers.json",
+			replacements: []textReplacement{{old: "on(chain) group_right sentinel_rpc_provider_head_block", new: "on(chain) group_right(provider) sentinel_rpc_provider_head_block"}},
+			wantReason:   "group_right label provider already exists on the many side",
+		},
+		{
+			name: "stored head join leaves process series unaggregated", file: "grafana/dashboards/overview.json",
+			replacements: []textReplacement{{
+				old: `on(chain) max by (chain) (sentinel_chain_head_block{chain=~\"$chain\"})`,
+				new: `on(chain) sentinel_chain_head_block{chain=~\"$chain\"}`,
+			}}, wantReason: "both sides of on(chain) must aggregate per-process series by exactly those labels",
+		},
+		{
+			name: "evaluator results include stale process", file: "grafana/dashboards/coordination-alerts-api.json",
+			replacements: []textReplacement{{
+				old: `sentinel_alert_keys and on(instance) sentinel_lease_held{name=\"alerts/evaluator\"} == 1`,
+				new: `sentinel_alert_keys`,
+			}}, wantReason: "evaluator key results must be limited to the process holding alerts/evaluator",
+		},
+		{
+			name: "seconds timestamp uses date unit without conversion", file: "grafana/dashboards/chains-ingestion.json",
+			replacements: []textReplacement{{
+				old: "\"expr\": \"time() - max by (chain) (sentinel_chain_head_timestamp_seconds{chain=~\\\"$chain\\\"})\",\n          \"legendFormat\": \"{{chain}}\"\n        }\n      ],\n      \"fieldConfig\": {\n        \"defaults\": {\n          \"unit\": \"s\"",
+				new: "\"expr\": \"sentinel_chain_head_timestamp_seconds{chain=~\\\"$chain\\\"}\",\n          \"legendFormat\": \"{{chain}}\"\n        }\n      ],\n      \"fieldConfig\": {\n        \"defaults\": {\n          \"unit\": \"dateTimeAsIso\"",
+			}}, wantReason: "a seconds timestamp shown as a date must be multiplied by 1000",
+		},
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			if err := validateExpression(test.expr, contracts); err == nil {
-				t.Fatalf("validateExpression(%q) unexpectedly succeeded", test.expr)
+
+	for _, variant := range variants {
+		t.Run(variant.name, func(t *testing.T) {
+			mutated := cloneContents(baseline)
+			content := string(mutated[variant.file])
+			for _, replacement := range variant.replacements {
+				if !strings.Contains(content, replacement.old) {
+					t.Fatalf("text to replace not found in %s: %s", variant.file, replacement.old)
+				}
+				content = strings.Replace(content, replacement.old, replacement.new, 1)
+			}
+			mutated[variant.file] = []byte(content)
+			err := validateMonitoringContents(mutated, contracts)
+			if err == nil {
+				t.Fatal("broken variant unexpectedly passed")
+			}
+			if !strings.Contains(err.Error(), variant.wantReason) {
+				t.Fatalf("error %q does not contain reason %q", err, variant.wantReason)
 			}
 		})
 	}
-	if err := validateMetricMentions("sentinel_rpc_retry_total is a retry counter", contracts); err == nil {
-		t.Fatal("misspelled metric in description unexpectedly succeeded")
+}
+
+func loadMonitoringContents(t *testing.T) map[string][]byte {
+	t.Helper()
+	paths, err := filepath.Glob("grafana/dashboards/*.json")
+	if err != nil {
+		t.Fatal(err)
 	}
-	invalidYAML := []byte("groups:\n  - name: bad\n    rules:\n      - alert: Bad\n        expr: up == 0\n       for: 1m\n")
+	paths = append(paths, "prometheus/rules/sentinel.yml")
+	contents := make(map[string][]byte, len(paths))
+	for _, path := range paths {
+		// Paths are fixed repository monitoring assets, never user input.
+		// #nosec G304
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		contents[path] = data
+	}
+	return contents
+}
+
+func cloneContents(source map[string][]byte) map[string][]byte {
+	clone := make(map[string][]byte, len(source))
+	for path, data := range source {
+		clone[path] = append([]byte(nil), data...)
+	}
+	return clone
+}
+
+func validateMonitoringContents(contents map[string][]byte, contracts map[string]metricContract) error {
+	var dashboards []dashboard
+	var expressions []expressionSource
+	for path, data := range contents {
+		if !strings.HasSuffix(path, ".json") {
+			continue
+		}
+		var dash dashboard
+		if err := json.Unmarshal(data, &dash); err != nil {
+			return fmt.Errorf("parse dashboard JSON %s: %w", path, err)
+		}
+		dashboards = append(dashboards, dash)
+		var assetErr error
+		walkPanels(dash.Panels, func(item panel) {
+			if assetErr == nil {
+				assetErr = validateMetricMentions(item.Description, contracts)
+			}
+			if assetErr == nil {
+				assetErr = validatePanelUnits(item, contracts)
+			}
+			for _, target := range item.Targets {
+				if target.Expr != "" {
+					expressions = append(expressions, expressionSource{name: dash.Title + " / " + item.Title, expr: target.Expr})
+				}
+			}
+		})
+		if assetErr != nil {
+			return fmt.Errorf("dashboard %s: %w", path, assetErr)
+		}
+	}
 	var rules ruleFile
-	if yaml.Unmarshal(invalidYAML, &rules) == nil {
-		t.Fatal("invalid alert-rule YAML unexpectedly succeeded")
+	if err := yaml.Unmarshal(contents["prometheus/rules/sentinel.yml"], &rules); err != nil {
+		return fmt.Errorf("parse rules YAML: %w", err)
 	}
+	if err := validateRules(rules); err != nil {
+		return err
+	}
+	for _, group := range rules.Groups {
+		for _, rule := range group.Rules {
+			expressions = append(expressions, expressionSource{name: "rule " + rule.Alert, expr: rule.Expr})
+		}
+	}
+	for _, source := range expressions {
+		if err := validateExpression(source.expr, contracts); err != nil {
+			return fmt.Errorf("%s: %w", source.name, err)
+		}
+	}
+	for _, dash := range dashboards {
+		var legendErr error
+		walkPanels(dash.Panels, func(item panel) {
+			for _, target := range item.Targets {
+				if legendErr == nil {
+					legendErr = validateLegend(target, contracts)
+				}
+			}
+		})
+		if legendErr != nil {
+			return fmt.Errorf("dashboard %s: %w", dash.Title, legendErr)
+		}
+	}
+	return validateDashboards(dashboards, contracts)
 }
 
 func TestMonitoringValidatorRejectsDashboardMistakes(t *testing.T) {
@@ -345,14 +541,6 @@ func removeParenthesized(value string) string {
 	return result.String()
 }
 
-func labelSet(labels ...string) map[string]bool {
-	result := make(map[string]bool, len(labels))
-	for _, label := range labels {
-		result[label] = true
-	}
-	return result
-}
-
 func readDashboards(dir string, contracts map[string]metricContract) ([]dashboard, []expressionSource, error) {
 	paths, err := filepath.Glob(filepath.Join(dir, "*.json"))
 	if err != nil {
@@ -430,7 +618,197 @@ func validateDashboards(dashboards []dashboard, contracts map[string]metricContr
 			return fmt.Errorf("dashboard %q must have a chain variable and simulated-data banner", dash.Title)
 		}
 	}
+	return validateDashboardSemantics(dashboards, contracts)
+}
+
+func validateDashboardSemantics(dashboards []dashboard, contracts map[string]metricContract) error {
+	panels := make(map[string]panel)
+	for _, dash := range dashboards {
+		walkPanels(dash.Panels, func(item panel) { panels[dash.UID+"/"+item.Title] = item })
+	}
+	checks := []struct {
+		key      string
+		validate func(panel) error
+	}{
+		{"sentinel-providers/Provider head lag", validateProviderHeadLag},
+		{"sentinel-overview/Stored head distance", validateStoredHeadDistance},
+		{"sentinel-overview/Final block distance", validateFinalBlockDistance},
+		{"sentinel-coordination-alerts-api/Evaluator key results", validateEvaluatorOwnership},
+		{"sentinel-chains-ingestion/Batches", validateBatchesPanel},
+		{"sentinel-chains-ingestion/Batch stage duration", validateBatchStagesPanel},
+		{"sentinel-chains-ingestion/Reorganisations", validateReorganisationsPanel},
+		{"sentinel-chains-ingestion/Observations", validateObservationsPanel},
+		{"sentinel-chains-ingestion/Halted chains", validateHaltedPanel},
+	}
+	for _, check := range checks {
+		item, ok := panels[check.key]
+		if !ok {
+			return fmt.Errorf("required panel %q is missing", check.key)
+		}
+		if err := check.validate(item); err != nil {
+			return fmt.Errorf("panel %q: %w", check.key, err)
+		}
+	}
+	for key, item := range panels {
+		if err := validatePanelUnits(item, contracts); err != nil {
+			return fmt.Errorf("panel %q: %w", key, err)
+		}
+	}
 	return nil
+}
+
+func validateProviderHeadLag(item panel) error {
+	if len(item.Targets) != 1 {
+		return errors.New("provider head lag must have one query")
+	}
+	expr := item.Targets[0].Expr
+	if !strings.Contains(expr, "group_right ") || strings.Contains(expr, "group_right(") {
+		return errors.New("provider head lag must use bare group_right so provider stays on the many side")
+	}
+	return nil
+}
+
+func validateStoredHeadDistance(item panel) error {
+	if len(item.Targets) != 1 {
+		return errors.New("stored head distance must have one query")
+	}
+	expr := item.Targets[0].Expr
+	if !hasExactAggregation(expr, "max", []string{"chain"}, "sentinel_rpc_provider_head_block") ||
+		!hasExactAggregation(expr, "max", []string{"chain"}, "sentinel_chain_head_block") {
+		return errors.New("both sides of stored head distance must use max by (chain)")
+	}
+	return nil
+}
+
+func validateFinalBlockDistance(item panel) error {
+	if len(item.Targets) != 1 {
+		return errors.New("final block distance must have one query")
+	}
+	expr := item.Targets[0].Expr
+	if !hasExactAggregation(expr, "max", []string{"chain"}, "sentinel_chain_head_block") ||
+		!hasExactAggregation(expr, "max", []string{"chain"}, "sentinel_chain_finalized_block") {
+		return errors.New("both sides of final block distance must use max by (chain)")
+	}
+	return nil
+}
+
+func validateEvaluatorOwnership(item panel) error {
+	if len(item.Targets) != 1 {
+		return errors.New("evaluator key results must have one query")
+	}
+	expr := item.Targets[0].Expr
+	if !strings.Contains(expr, "sentinel_alert_keys") || !strings.Contains(expr, "and on(instance)") ||
+		!strings.Contains(expr, `sentinel_lease_held{name="alerts/evaluator"} == 1`) {
+		return errors.New("evaluator key results must be limited to the process holding alerts/evaluator")
+	}
+	return nil
+}
+
+func validateBatchesPanel(item panel) error {
+	if item.Title != "Batches" || len(item.Targets) == 0 || !strings.Contains(item.Targets[0].Expr, "sentinel_ingest_batches_total") {
+		return errors.New("ingestion work panel must be titled Batches and use sentinel_ingest_batches_total")
+	}
+	return nil
+}
+
+func validateBatchStagesPanel(item panel) error {
+	if len(item.Targets) == 0 {
+		return errors.New("batch stage duration has no queries")
+	}
+	for _, target := range item.Targets {
+		if !hasExactAggregation(target.Expr, "sum", []string{"le", "chain", "stage"}, "sentinel_ingest_batch_duration_seconds_bucket") ||
+			strings.Contains(target.Expr, `stage="write"`) || strings.Contains(target.Expr, `stage="fetch"`) {
+			return errors.New("batch duration must retain stage so fetch and write are both covered")
+		}
+	}
+	return nil
+}
+
+func validateReorganisationsPanel(item panel) error {
+	if item.FieldConfig.Defaults.Unit != "short" || len(item.Targets) != 2 {
+		return errors.New("reorganisations must be hourly counts with unit short")
+	}
+	for _, target := range item.Targets {
+		if !strings.Contains(target.Expr, "increase(") || !strings.Contains(target.Expr, "[1h]") {
+			return errors.New("reorganisations must use increase over one hour")
+		}
+	}
+	return nil
+}
+
+func validateHaltedPanel(item panel) error {
+	if item.Type != "state-timeline" || len(item.Targets) != 1 || !strings.Contains(item.Targets[0].Expr, `status="halted"`) {
+		return errors.New("halted chains must have a separate state-timeline panel")
+	}
+	return nil
+}
+
+func validateObservationsPanel(item panel) error {
+	if item.FieldConfig.Defaults.Unit != "ops" || len(item.Targets) != 1 ||
+		!strings.Contains(item.Targets[0].Expr, "sentinel_chain_observations_total") ||
+		strings.Contains(item.Targets[0].Expr, "sentinel_chain_status") {
+		return errors.New("observations must show only observation rates; halt state has its own panel")
+	}
+	return nil
+}
+
+func validatePanelUnits(item panel, contracts map[string]metricContract) error {
+	unit := item.FieldConfig.Defaults.Unit
+	for _, target := range item.Targets {
+		for _, name := range metricNameRE.FindAllString(target.Expr, -1) {
+			base, ok := contractMetric(name, contracts)
+			if !ok || !strings.HasSuffix(base, "_seconds") {
+				continue
+			}
+			if base == "sentinel_chain_head_timestamp_seconds" {
+				if strings.HasPrefix(unit, "dateTime") {
+					if !strings.Contains(target.Expr, "* 1000") {
+						return errors.New("a seconds timestamp shown as a date must be multiplied by 1000")
+					}
+				} else if unit != "s" || !strings.Contains(target.Expr, "time() -") {
+					return errors.New("chain head timestamp must be an age in seconds or milliseconds for a date unit")
+				}
+				continue
+			}
+			if unit != "s" {
+				return fmt.Errorf("metric %s must use seconds unit", base)
+			}
+		}
+	}
+	return nil
+}
+
+func hasExactAggregation(expr, operator string, labels []string, metric string) bool {
+	clauses, err := parseLabelClauses(expr)
+	if err != nil {
+		return false
+	}
+	for _, clause := range clauses {
+		if clause.operator == operator && clause.kind == "by" && sameLabels(clause.labels, labels) &&
+			clause.argStart >= 0 && strings.Contains(expr[clause.argStart:clause.argEnd], metric) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameLabels(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	counts := make(map[string]int, len(left))
+	for _, label := range left {
+		counts[label]++
+	}
+	for _, label := range right {
+		counts[label]--
+	}
+	for _, count := range counts {
+		if count != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func datasourcePresent(value any) bool {
@@ -502,6 +880,13 @@ func validateRules(rules ruleFile) error {
 	if len(rules.Groups) == 0 {
 		return errors.New("rule file has no groups")
 	}
+	required := map[string]bool{
+		"SentinelTargetDown":                   false,
+		"SentinelChainLeaseMissing":            false,
+		"SentinelEvaluatorLeaseMissing":        false,
+		"SentinelOutboxGrowingWithoutDelivery": false,
+		"SentinelEvaluatorNotRunning":          false,
+	}
 	for _, group := range rules.Groups {
 		if group.Name == "" || len(group.Rules) == 0 {
 			return errors.New("rule group must have a name and rules")
@@ -510,6 +895,62 @@ func validateRules(rules ruleFile) error {
 			if rule.Alert == "" || rule.Expr == "" || rule.For == "" || rule.Labels["severity"] == "" || rule.Annotations["summary"] == "" {
 				return fmt.Errorf("rule %q must have alert, expr, for, severity, and summary", rule.Alert)
 			}
+			if _, ok := required[rule.Alert]; !ok {
+				return fmt.Errorf("unexpected alert rule %q", rule.Alert)
+			}
+			if required[rule.Alert] {
+				return fmt.Errorf("alert rule %q is duplicated", rule.Alert)
+			}
+			required[rule.Alert] = true
+			if err := validateRuleSemantics(rule); err != nil {
+				return fmt.Errorf("rule %q: %w", rule.Alert, err)
+			}
+		}
+	}
+	for name, found := range required {
+		if !found {
+			return fmt.Errorf("required alert rule %q is missing", name)
+		}
+	}
+	return nil
+}
+
+func validateRuleSemantics(rule alertRule) error {
+	switch rule.Alert {
+	case "SentinelTargetDown":
+		if !strings.Contains(rule.Expr, "up{") {
+			return errors.New("target-down alert must be built on up")
+		}
+		if !strings.Contains(rule.Annotations["summary"], "$labels.instance") {
+			return errors.New("target-down summary must name $labels.instance")
+		}
+	case "SentinelChainLeaseMissing":
+		if !hasExactAggregation(rule.Expr, "max", []string{"name"}, "sentinel_lease_held") {
+			return errors.New("chain lease alert must aggregate lease holders with max by (name)")
+		}
+		if !strings.Contains(rule.Expr, `name=~"ingest/.+"`) || !strings.Contains(rule.Annotations["summary"], "$labels.name") {
+			return errors.New("chain lease alert must select ingest leases and name $labels.name")
+		}
+	case "SentinelEvaluatorLeaseMissing":
+		if !hasExactAggregation(rule.Expr, "max", []string{"name"}, "sentinel_lease_held") || !strings.Contains(rule.Expr, `name="alerts/evaluator"`) {
+			return errors.New("evaluator lease alert must aggregate alerts/evaluator holders with max by (name)")
+		}
+	case "SentinelOutboxGrowingWithoutDelivery":
+		if !strings.Contains(rule.Expr, "unless") ||
+			!hasExactAggregation(rule.Expr, "max", []string{"topic"}, "sentinel_outbox_pending") ||
+			!hasExactAggregation(rule.Expr, "max", []string{"topic"}, "sentinel_outbox_oldest_pending_age_seconds") ||
+			!hasExactAggregation(rule.Expr, "sum", []string{"topic"}, "sentinel_outbox_delivered_total") {
+			return errors.New("outbox alert must use oldest pending age and unless topic deliveries")
+		}
+		if !strings.Contains(rule.Annotations["summary"], "$labels.topic") {
+			return errors.New("outbox summary must name $labels.topic")
+		}
+	case "SentinelEvaluatorNotRunning":
+		if !strings.Contains(rule.Expr, "sentinel_alert_evaluations_total") || !strings.Contains(rule.Expr, "increase(") || !strings.Contains(rule.Expr, "sum(") || !strings.Contains(rule.Expr, "up{") {
+			return errors.New("evaluator alert must sum evaluation increases while the target is up")
+		}
+		if !strings.Contains(rule.Annotations["description"], "no alert rule is enabled") {
+			return errors.New("evaluator alert description must state behavior when no rule is enabled")
 		}
 	}
 	return nil
@@ -617,6 +1058,12 @@ func validateExpression(expr string, contracts map[string]metricContract) error 
 	if err := validateClauseLabels(expr, clauses, contracts); err != nil {
 		return err
 	}
+	if err := validateGroupMatching(expr, clauses, contracts); err != nil {
+		return err
+	}
+	if err := validateOnMatching(expr, clauses, contracts); err != nil {
+		return err
+	}
 
 	for _, location := range metricNameRE.FindAllStringIndex(expr, -1) {
 		name := expr[location[0]:location[1]]
@@ -642,6 +1089,9 @@ func validateExpression(expr string, contracts map[string]metricContract) error 
 			}
 			if databaseReadGauges[base] && (insideFunctionAt(expr, location[0], "sum") || summedByAggregation(location[0], clauses)) {
 				return fmt.Errorf("database-read gauge %s must not be summed across processes", base)
+			}
+			if databaseReadGauges[base] && !aggregatedByOperatorAt(location[0], "max", clauses) {
+				return fmt.Errorf("database-read gauge %s must use max by across processes", base)
 			}
 		case "histogram":
 			if name != base+"_bucket" {
@@ -705,7 +1155,7 @@ func parseLabelClauses(expr string) ([]labelClause, error) {
 	for _, location := range clauseRE.FindAllStringSubmatchIndex(expr, -1) {
 		kind := expr[location[2]:location[3]]
 		labels := splitLabels(expr[location[4]:location[5]])
-		clause := labelClause{kind: kind, operator: precedingWord(expr, location[0]), labels: labels, start: location[0], argStart: -1, argEnd: -1}
+		clause := labelClause{kind: kind, operator: precedingWord(expr, location[0]), labels: labels, start: location[0], end: location[1], argStart: -1, argEnd: -1}
 		if kind == "by" || kind == "without" {
 			open := skipSpace(expr, location[1])
 			if open >= len(expr) || expr[open] != '(' {
@@ -769,6 +1219,94 @@ func validateClauseLabels(expr string, clauses []labelClause, contracts map[stri
 	return nil
 }
 
+func validateGroupMatching(expr string, clauses []labelClause, contracts map[string]metricContract) error {
+	for index, clause := range clauses {
+		if clause.kind != "group_left" && clause.kind != "group_right" {
+			continue
+		}
+		onLabels := make(map[string]bool)
+		for prior := index - 1; prior >= 0; prior-- {
+			if clauses[prior].kind == "on" {
+				for _, label := range clauses[prior].labels {
+					onLabels[label] = true
+				}
+				break
+			}
+		}
+		manySide := expr[clause.end:]
+		oneSide := expr[:clause.start]
+		if clause.kind == "group_left" {
+			manySide = expr[:clause.start]
+			oneSide = expr[clause.end:]
+		}
+		manyLabels := expressionLabels(manySide, contracts)
+		oneLabels := expressionLabels(oneSide, contracts)
+		for _, label := range clause.labels {
+			if onLabels[label] {
+				return fmt.Errorf("%s label %s must not also be in on", clause.kind, label)
+			}
+			if manyLabels[label] {
+				return fmt.Errorf("%s label %s already exists on the many side", clause.kind, label)
+			}
+			if !oneLabels[label] {
+				return fmt.Errorf("%s label %s does not exist on the one side", clause.kind, label)
+			}
+		}
+	}
+	return nil
+}
+
+func validateOnMatching(expr string, clauses []labelClause, contracts map[string]metricContract) error {
+	for index, clause := range clauses {
+		if clause.kind != "on" || len(clause.labels) == 0 || sameLabels(clause.labels, []string{"instance"}) {
+			continue
+		}
+		if index+1 < len(clauses) && (clauses[index+1].kind == "group_left" || clauses[index+1].kind == "group_right") {
+			continue
+		}
+		after := strings.TrimSpace(expr[clause.end:])
+		if strings.HasPrefix(after, "group_left ") || strings.HasPrefix(after, "group_right ") {
+			continue
+		}
+		left := expr[:clause.start]
+		right := expr[clause.end:]
+		if !allMetricsAggregatedBy(left, clause.labels, contracts) || !allMetricsAggregatedBy(right, clause.labels, contracts) {
+			return fmt.Errorf("both sides of on(%s) must aggregate per-process series by exactly those labels", strings.Join(clause.labels, ","))
+		}
+	}
+	return nil
+}
+
+func allMetricsAggregatedBy(expr string, labels []string, contracts map[string]metricContract) bool {
+	clauses, err := parseLabelClauses(expr)
+	if err != nil {
+		return false
+	}
+	found := false
+	for _, location := range metricNameRE.FindAllStringIndex(expr, -1) {
+		name := expr[location[0]:location[1]]
+		if name == "up" {
+			continue
+		}
+		if _, ok := contractMetric(name, contracts); !ok {
+			return false
+		}
+		found = true
+		aggregated := false
+		for _, aggregate := range clauses {
+			if aggregate.kind == "by" && aggregate.operator != "" && sameLabels(aggregate.labels, labels) &&
+				aggregate.argStart < location[0] && location[0] < aggregate.argEnd {
+				aggregated = true
+				break
+			}
+		}
+		if !aggregated {
+			return false
+		}
+	}
+	return found
+}
+
 func histogramKeepsLE(metricAt int, clauses []labelClause) bool {
 	for _, clause := range clauses {
 		if clause.kind == "by" && clause.argStart < metricAt && metricAt < clause.argEnd {
@@ -783,8 +1321,12 @@ func histogramKeepsLE(metricAt int, clauses []labelClause) bool {
 }
 
 func summedByAggregation(metricAt int, clauses []labelClause) bool {
+	return aggregatedByOperatorAt(metricAt, "sum", clauses)
+}
+
+func aggregatedByOperatorAt(metricAt int, operator string, clauses []labelClause) bool {
 	for _, clause := range clauses {
-		if clause.operator == "sum" && clause.argStart < metricAt && metricAt < clause.argEnd {
+		if clause.operator == operator && clause.kind == "by" && clause.argStart < metricAt && metricAt < clause.argEnd {
 			return true
 		}
 	}

@@ -319,7 +319,7 @@
       "description": "sentinel_registry_contracts is the current number of discovered contracts by chain, role, and whether Sentinel supports them.",
       "targets": [
         {
-          "expr": "sum by (chain, role, supported) (sentinel_registry_contracts{chain=~\"$chain\"})",
+          "expr": "max by (chain, role, supported) (sentinel_registry_contracts{chain=~\"$chain\"})",
           "legendFormat": "{{chain}} {{role}} supported={{supported}}"
         }
       ],
@@ -343,7 +343,7 @@
       "description": "sentinel_registry_ramps_read_age_seconds is the age of known OffRamps; sentinel_registry_unconfirmed_pairs is the current number of pairs awaiting confirmation.",
       "targets": [
         {
-          "expr": "sentinel_registry_ramps_read_age_seconds{chain=~\"$chain\"}",
+          "expr": "max by (chain) (sentinel_registry_ramps_read_age_seconds{chain=~\"$chain\"})",
           "legendFormat": "{{chain}} age"
         }
       ],
@@ -367,7 +367,7 @@
       "description": "sentinel_registry_unconfirmed_pairs is the current number of discovered pairs awaiting confirmation on each chain.",
       "targets": [
         {
-          "expr": "sentinel_registry_unconfirmed_pairs{chain=~\"$chain\"}",
+          "expr": "max by (chain) (sentinel_registry_unconfirmed_pairs{chain=~\"$chain\"})",
           "legendFormat": "{{chain}}"
         }
       ],
