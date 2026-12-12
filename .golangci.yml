@@ -33,6 +33,7 @@ linters:
           files:
             - "!**/*_test.go"
             - "!**/internal/testkit/**"
+            - "!**/test/**"
           deny:
             - pkg: github.com/paulgs9988/ccip-sentinel/internal/testkit
               desc: test helpers must not enter production binaries
