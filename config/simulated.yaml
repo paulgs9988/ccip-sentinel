@@ -1,0 +1,37 @@
+database:
+  urlEnv: SENTINEL_DATABASE_URL
+http:
+  listen: 0.0.0.0:8080
+log: { level: info, format: json }
+
+chains:
+  - name: local-a
+    chainId: 31337
+    selector: "3379446385462418246"
+    networkType: local
+    dataSource: simulated
+    finality: { mode: tag }
+    router: "0x5fbdb2315678afecb367f032d93f642f64180aa3"
+    pollInterval: 500ms
+    liveLagBlocks: 20
+    headStallAfter: 0s
+    expectedFinality: 10s
+    providers: [ { name: anvil, url: http://127.0.0.1:8545 } ]
+  - name: local-b
+    chainId: 31338
+    selector: "3379446385462418247"
+    networkType: local
+    dataSource: simulated
+    finality: { mode: tag }
+    router: "0x5fbdb2315678afecb367f032d93f642f64180aa3"
+    pollInterval: 500ms
+    liveLagBlocks: 20
+    headStallAfter: 0s
+    expectedFinality: 10s
+    providers: [ { name: anvil, url: http://127.0.0.1:8546 } ]
+
+alert:
+  delayedAfter: 15m
+  stalledAfter: 2h
+  channels:
+    - { name: log, type: log, dataSources: [simulated] }
