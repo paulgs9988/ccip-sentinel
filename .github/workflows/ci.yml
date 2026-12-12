@@ -21,8 +21,10 @@ jobs:
           POSTGRES_USER: sentinel
           POSTGRES_PASSWORD: sentinel
           POSTGRES_DB: sentinel
+        # The runner chooses the host port. A fixed one inside the range the
+        # kernel hands out for outgoing connections is sometimes already taken.
         ports:
-          - 55432:5432
+          - 5432/tcp
         options: >-
           --health-cmd "pg_isready -U sentinel -d sentinel"
           --health-interval 5s
@@ -39,6 +41,8 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Verify
+        env:
+          SENTINEL_TEST_DATABASE_URL: postgres://sentinel:sentinel@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/sentinel?sslmode=disable
         run: make verify
 
   web:
