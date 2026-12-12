@@ -4,17 +4,301 @@
   "description": "Behavior of the JSON-RPC providers from which Sentinel reads configured chains.",
   "schemaVersion": 41,
   "refresh": "30s",
-  "templating": {"list": [{"name": "chain", "label": "Chain", "type": "query", "query": "label_values(sentinel_rpc_requests_total, chain)", "includeAll": true, "multi": true}]},
+  "templating": {
+    "list": [
+      {
+        "name": "chain",
+        "label": "Chain",
+        "type": "query",
+        "query": "label_values(sentinel_chain_head_block, chain)",
+        "definition": "label_values(sentinel_chain_head_block, chain)",
+        "datasource": "Prometheus",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true
+      }
+    ]
+  },
   "panels": [
-    {"id": 1, "title": "Requests by method and outcome", "type": "timeseries", "description": "rate(sentinel_rpc_requests_total[5m]) is the JSON-RPC request rate by chain, provider, method, and outcome.", "targets": [{"expr": "sum by (chain, provider, method, outcome) (rate(sentinel_rpc_requests_total{chain=~\"$chain\"}[5m]))", "legendFormat": "{{chain}} {{provider}} {{method}} {{outcome}}"}], "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []}},
-    {"id": 2, "title": "Request latency percentiles", "type": "timeseries", "description": "histogram_quantile over sentinel_rpc_request_duration_seconds shows p50, p95, and p99 request latency read by Sentinel.", "targets": [{"expr": "histogram_quantile(0.50, sum by (le, chain, provider, method) (rate(sentinel_rpc_request_duration_seconds_bucket{chain=~\"$chain\"}[5m])))", "legendFormat": "{{chain}} {{provider}} {{method}} p50"}, {"expr": "histogram_quantile(0.95, sum by (le, chain, provider, method) (rate(sentinel_rpc_request_duration_seconds_bucket{chain=~\"$chain\"}[5m])))", "legendFormat": "{{chain}} {{provider}} {{method}} p95"}, {"expr": "histogram_quantile(0.99, sum by (le, chain, provider, method) (rate(sentinel_rpc_request_duration_seconds_bucket{chain=~\"$chain\"}[5m])))", "legendFormat": "{{chain}} {{provider}} {{method}} p99"}], "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []}},
-    {"id": 3, "title": "Retries", "type": "timeseries", "description": "rate(sentinel_rpc_retries_total[5m]) is the retry rate by chain and JSON-RPC method.", "targets": [{"expr": "sum by (chain, method) (rate(sentinel_rpc_retries_total{chain=~\"$chain\"}[5m]))", "legendFormat": "{{chain}} {{method}}"}], "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []}},
-    {"id": 4, "title": "Circuit state", "type": "state-timeline", "description": "sentinel_rpc_circuit_state is 0 closed, 1 half-open, or 2 open for each provider circuit.", "targets": [{"expr": "sentinel_rpc_circuit_state{chain=~\"$chain\"}", "legendFormat": "{{chain}} {{provider}}"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}},
-    {"id": 5, "title": "Circuit transitions", "type": "timeseries", "description": "rate(sentinel_rpc_circuit_transitions_total[5m]) is the circuit transition rate by destination state.", "targets": [{"expr": "sum by (chain, provider, to) (rate(sentinel_rpc_circuit_transitions_total{chain=~\"$chain\"}[5m]))", "legendFormat": "{{chain}} {{provider}} → {{to}}"}], "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []}},
-    {"id": 6, "title": "Rate-limit wait percentiles", "type": "timeseries", "description": "histogram_quantile over sentinel_rpc_rate_limit_wait_seconds shows p50, p95, and p99 provider token-bucket wait time.", "targets": [{"expr": "histogram_quantile(0.50, sum by (le, chain, provider) (rate(sentinel_rpc_rate_limit_wait_seconds_bucket{chain=~\"$chain\"}[5m])))", "legendFormat": "{{chain}} {{provider}} p50"}, {"expr": "histogram_quantile(0.95, sum by (le, chain, provider) (rate(sentinel_rpc_rate_limit_wait_seconds_bucket{chain=~\"$chain\"}[5m])))", "legendFormat": "{{chain}} {{provider}} p95"}, {"expr": "histogram_quantile(0.99, sum by (le, chain, provider) (rate(sentinel_rpc_rate_limit_wait_seconds_bucket{chain=~\"$chain\"}[5m])))", "legendFormat": "{{chain}} {{provider}} p99"}], "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []}},
-    {"id": 7, "title": "Provider head", "type": "timeseries", "description": "sentinel_rpc_provider_head_block is the latest block each provider reported to Sentinel.", "targets": [{"expr": "sentinel_rpc_provider_head_block{chain=~\"$chain\"}", "legendFormat": "{{chain}} {{provider}}"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}},
-    {"id": 8, "title": "Provider head lag", "type": "timeseries", "description": "The maximum sentinel_rpc_provider_head_block minus each provider's sentinel_rpc_provider_head_block shows its lag behind the highest provider head Sentinel read.", "targets": [{"expr": "max by (chain) (sentinel_rpc_provider_head_block{chain=~\"$chain\"}) - on(chain) group_right(provider) sentinel_rpc_provider_head_block{chain=~\"$chain\"}", "legendFormat": "{{chain}} {{provider}}"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}},
-    {"id": 9, "title": "Provider healthy", "type": "state-timeline", "description": "sentinel_rpc_provider_healthy is 1 when Sentinel currently considers a provider healthy and 0 otherwise.", "targets": [{"expr": "sentinel_rpc_provider_healthy{chain=~\"$chain\"}", "legendFormat": "{{chain}} {{provider}}"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}},
-    {"id": 10, "title": "Method cooldowns", "type": "state-timeline", "description": "sentinel_rpc_method_unavailable is 1 while a JSON-RPC method is unavailable on a provider during its cooldown.", "targets": [{"expr": "sentinel_rpc_method_unavailable{chain=~\"$chain\"}", "legendFormat": "{{chain}} {{provider}} {{method}}"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}}
+    {
+      "id": 100,
+      "title": "Simulated data in view",
+      "type": "stat",
+      "description": "sentinel_chain_info names each enabled chain whose data_source is simulated; no result means no simulated chain is currently reported.",
+      "targets": [
+        {
+          "expr": "max by (chain, data_source) (sentinel_chain_info{data_source=\"simulated\",chain=~\"$chain\"})",
+          "legendFormat": "{{chain}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 3
+      }
+    },
+    {
+      "id": 1,
+      "title": "Requests by method and outcome",
+      "type": "timeseries",
+      "description": "rate(sentinel_rpc_requests_total[5m]) is the JSON-RPC request rate by chain, provider, method, and outcome.",
+      "targets": [
+        {
+          "expr": "sum by (chain, provider, method, outcome) (rate(sentinel_rpc_requests_total{chain=~\"$chain\"}[5m]))",
+          "legendFormat": "{{chain}} {{provider}} {{method}} {{outcome}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 3,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "id": 2,
+      "title": "Request latency percentiles",
+      "type": "timeseries",
+      "description": "histogram_quantile over sentinel_rpc_request_duration_seconds shows p50, p95, and p99 request latency read by Sentinel.",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, chain, provider, method) (rate(sentinel_rpc_request_duration_seconds_bucket{chain=~\"$chain\"}[5m])))",
+          "legendFormat": "{{chain}} {{provider}} {{method}} p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, chain, provider, method) (rate(sentinel_rpc_request_duration_seconds_bucket{chain=~\"$chain\"}[5m])))",
+          "legendFormat": "{{chain}} {{provider}} {{method}} p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, chain, provider, method) (rate(sentinel_rpc_request_duration_seconds_bucket{chain=~\"$chain\"}[5m])))",
+          "legendFormat": "{{chain}} {{provider}} {{method}} p99"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 3,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "id": 3,
+      "title": "Retries",
+      "type": "timeseries",
+      "description": "rate(sentinel_rpc_retries_total[5m]) is the retry rate by chain and JSON-RPC method.",
+      "targets": [
+        {
+          "expr": "sum by (chain, method) (rate(sentinel_rpc_retries_total{chain=~\"$chain\"}[5m]))",
+          "legendFormat": "{{chain}} {{method}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 11,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "id": 4,
+      "title": "Circuit state",
+      "type": "state-timeline",
+      "description": "sentinel_rpc_circuit_state is 0 closed, 1 half-open, or 2 open for each provider circuit.",
+      "targets": [
+        {
+          "expr": "sentinel_rpc_circuit_state{chain=~\"$chain\"}",
+          "legendFormat": "{{chain}} {{provider}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 11,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "id": 5,
+      "title": "Circuit transitions",
+      "type": "timeseries",
+      "description": "rate(sentinel_rpc_circuit_transitions_total[5m]) is the circuit transition rate by destination state.",
+      "targets": [
+        {
+          "expr": "sum by (chain, provider, to) (rate(sentinel_rpc_circuit_transitions_total{chain=~\"$chain\"}[5m]))",
+          "legendFormat": "{{chain}} {{provider}} → {{to}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 19,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "id": 6,
+      "title": "Rate-limit wait percentiles",
+      "type": "timeseries",
+      "description": "histogram_quantile over sentinel_rpc_rate_limit_wait_seconds shows p50, p95, and p99 provider token-bucket wait time.",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, chain, provider) (rate(sentinel_rpc_rate_limit_wait_seconds_bucket{chain=~\"$chain\"}[5m])))",
+          "legendFormat": "{{chain}} {{provider}} p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, chain, provider) (rate(sentinel_rpc_rate_limit_wait_seconds_bucket{chain=~\"$chain\"}[5m])))",
+          "legendFormat": "{{chain}} {{provider}} p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, chain, provider) (rate(sentinel_rpc_rate_limit_wait_seconds_bucket{chain=~\"$chain\"}[5m])))",
+          "legendFormat": "{{chain}} {{provider}} p99"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 19,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "id": 7,
+      "title": "Provider head",
+      "type": "timeseries",
+      "description": "sentinel_rpc_provider_head_block is the latest block each provider reported to Sentinel.",
+      "targets": [
+        {
+          "expr": "sentinel_rpc_provider_head_block{chain=~\"$chain\"}",
+          "legendFormat": "{{chain}} {{provider}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 27,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "id": 8,
+      "title": "Provider head lag",
+      "type": "timeseries",
+      "description": "The maximum sentinel_rpc_provider_head_block minus each provider's sentinel_rpc_provider_head_block shows its lag behind the highest provider head Sentinel read.",
+      "targets": [
+        {
+          "expr": "max by (chain) (sentinel_rpc_provider_head_block{chain=~\"$chain\"}) - on(chain) group_right sentinel_rpc_provider_head_block{chain=~\"$chain\"}",
+          "legendFormat": "{{chain}} {{provider}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 27,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "id": 9,
+      "title": "Provider healthy",
+      "type": "state-timeline",
+      "description": "sentinel_rpc_provider_healthy is 1 when Sentinel currently considers a provider healthy and 0 otherwise.",
+      "targets": [
+        {
+          "expr": "sentinel_rpc_provider_healthy{chain=~\"$chain\"}",
+          "legendFormat": "{{chain}} {{provider}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 35,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "id": 10,
+      "title": "Method cooldowns",
+      "type": "state-timeline",
+      "description": "sentinel_rpc_method_unavailable is 1 while a JSON-RPC method is unavailable on a provider during its cooldown.",
+      "targets": [
+        {
+          "expr": "sentinel_rpc_method_unavailable{chain=~\"$chain\"}",
+          "legendFormat": "{{chain}} {{provider}} {{method}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 35,
+        "w": 12,
+        "h": 8
+      }
+    }
   ]
 }

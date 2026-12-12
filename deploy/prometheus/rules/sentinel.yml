@@ -7,45 +7,37 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: Sentinel cannot be scraped
+          summary: Sentinel target {{ $labels.instance }} cannot be scraped
           description: Prometheus has observed the Sentinel target down or every scrape failing for 2 minutes. Check the Sentinel process and its /metrics endpoint first. The 2-minute duration is a local-stack choice.
-      - alert: SentinelChainHeadNotMoving
-        expr: changes(sentinel_chain_head_block[10m]) == 0 and on() up{job="sentinel"} == 1
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: Recorded chain head is not moving
-          description: The recorded head in sentinel_chain_head_block has not changed for 10 minutes while Sentinel is up. Check provider health and the chain's expected block production first. The 10-minute window and 5-minute duration are local-stack choices.
       - alert: SentinelChainLeaseMissing
-        expr: sentinel_lease_held{name=~"ingest/.+"} == 0
+        expr: max by (name) (sentinel_lease_held{name=~"ingest/.+"}) == 0
         for: 1m
         labels:
           severity: critical
         annotations:
-          summary: A chain ingestion lease is not held
-          description: sentinel_lease_held reports no holder for an ingest chain lease. Check database connectivity and lease renewal errors first. The 1-minute duration is a local-stack choice.
+          summary: Chain ingestion lease {{ $labels.name }} is not held
+          description: No process reports sentinel_lease_held for {{ $labels.name }}. Check database connectivity and lease renewal errors first. If every process is down this series is absent and SentinelTargetDown reports it instead. The 1-minute duration is a local-stack choice.
       - alert: SentinelEvaluatorLeaseMissing
-        expr: sentinel_lease_held{name="alerts/evaluator"} == 0
+        expr: max by (name) (sentinel_lease_held{name="alerts/evaluator"}) == 0
         for: 1m
         labels:
           severity: critical
         annotations:
           summary: The alert evaluator lease is not held
-          description: sentinel_lease_held reports no holder for alerts/evaluator. Check database connectivity and the evaluator process first. The 1-minute duration is a local-stack choice.
+          description: No process reports sentinel_lease_held for alerts/evaluator. Check database connectivity and the evaluator process first. If every process is down this series is absent and SentinelTargetDown reports it instead. The 1-minute duration is a local-stack choice.
       - alert: SentinelOutboxGrowingWithoutDelivery
-        expr: delta(sentinel_outbox_pending[10m]) > 0 and on(topic) increase(sentinel_outbox_delivered_total[10m]) == 0
+        expr: max by (topic) (sentinel_outbox_pending) > 0 and max by (topic) (sentinel_outbox_oldest_pending_age_seconds) > 600 unless on(topic) sum by (topic) (increase(sentinel_outbox_delivered_total[10m])) > 0
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: Outbox is growing without deliveries
-          description: sentinel_outbox_pending grew over 10 minutes while sentinel_outbox_delivered_total did not increase for the same topic. Check delivery worker and channel connectivity first. The 10-minute window and 5-minute duration are local-stack choices.
+          summary: Outbox topic {{ $labels.topic }} is not delivering
+          description: sentinel_outbox_pending is nonzero and sentinel_outbox_oldest_pending_age_seconds exceeds 600 seconds for {{ $labels.topic }}, with no sentinel_outbox_delivered_total increase in 10 minutes. Check the delivery worker and channel connectivity first. The 600-second age, 10-minute delivery window, and 5-minute duration are local-stack choices.
       - alert: SentinelEvaluatorNotRunning
-        expr: (sum(increase(sentinel_alert_evaluations_total[10m])) == 0 or absent(sentinel_alert_evaluations_total)) and on() up{job="sentinel"} == 1
+        expr: (sum(increase(sentinel_alert_evaluations_total[10m])) == 0 or absent(increase(sentinel_alert_evaluations_total[10m]))) and on() up{job="sentinel"} == 1
         for: 5m
         labels:
           severity: critical
         annotations:
           summary: Alert evaluator has not run
-          description: sentinel_alert_evaluations_total has not increased for 10 minutes while Sentinel is up. Check the alerts/evaluator lease and evaluator errors first. The 10-minute window and 5-minute duration are local-stack choices.
+          description: sentinel_alert_evaluations_total has not increased for 10 minutes while Sentinel is up. This also fires when no alert rule is enabled. Check the alerts/evaluator lease, configured rules, and evaluator errors first. The 10-minute window and 5-minute duration are local-stack choices.
