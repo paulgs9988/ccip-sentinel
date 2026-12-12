@@ -538,11 +538,17 @@ changes nothing. This is how at-least-once reading becomes exactly-once state.
 A failed cycle is retried, whatever the error, after a pause drawn evenly from `[0, min(10s, 200ms * 2^n)]`, where n
 counts the failures in a row: full jitter as in 5.2, with bounds that are constants of the engine and not settings. So
 are the pauses of steps 1 and 2. What differs is whether the
-failure counts against the range. A failure that says nothing about the range does not count: `KindTransient`,
+failure counts against the range. Only the range's own work can count: reading it (7.2 steps 5 and 6), the write
+transaction and the sink. A failure of anything else in a cycle (the pin, the observation, a second opinion, a
+transaction that records only a position or an incident) is retried after the pause and never counts, whatever its
+kind; when observations keep failing the chain becomes `degraded` (7.7). Of the range's own work, a failure that says
+nothing about the range does not count: `KindTransient`,
 `KindRateLimited` and `KindCanceled` (the database or a provider is unavailable, or the process is shutting down), and
 a read the provider could not serve consistently (`KindNotFound`, `KindInconsistent`: a backend that lags behind the
 one that answered the observation, or a chain that moved between two calls), after which the cycle observes again; if
-it persists the chain becomes `degraded` (7.7). Any other failure of the write transaction or of the sink counts,
+it persists the chain becomes `degraded` (7.7). Those two kinds excuse a provider's answer and nothing else: from the
+write transaction or the sink they count. What a provider refuses as a span or as a method is the business of 7.2
+step 5 and of 7.6. Any other failure of the read, of the write transaction or of the sink counts,
 including `KindUnknown`: it is not known to pass by itself. One transient database error counts as well: a statement
 of the write transaction that the server cancelled for running longer than `coord.TxStatementTimeout`
 (`store.IsStatementTimeout`). It says the range is more work than one transaction may do, so the span is halved (7.6).
@@ -578,7 +584,10 @@ counts only if its head is not older than the first provider's head by more than
 timestamps, and its head is at or above the recorded finalized block. One that is behind is released and the next is
 asked (`PinOther` avoiding both). One whose observation fails for a reason that passes (`KindTransient`,
 `KindRateLimited`) is asked again after the pause of 7.3 and is not counted as absent: a halt needs an answer, not a
-timeout. A provider agrees with the record when its observation reports no reorganisation
+timeout. The engine does not wait for that answer inside one cycle for ever: after `SecondOpinionAttempts` (3, a
+constant of the engine) such failures in a row it releases its pins and starts the loop again, having changed
+nothing. For 7.7 the observation of that cycle did not succeed, so a chain that stays in this state becomes
+`degraded`. A provider agrees with the record when its observation reports no reorganisation
 beyond finality: with its head at or above the recorded finalized block, such an observation has compared that block,
 or a stored block that descends from it, with what the provider serves (6.3). What the provider's own
 `finalized` tag says plays no part, because a tag that is behind contradicts nothing.
@@ -662,8 +671,10 @@ the first position is recorded and while the chain's first contract discovery ha
 A stream halts for one of two reasons, and they end differently.
 
 - **A range that keeps failing** (`range_failed`, 7.3). The engine tries the range again every `HaltedRetryInterval`.
-  The first success makes the stream active again and resolves the incident. Deploying a fix, or the disappearance of
-  whatever made the range fail, is all the recovery needs.
+  The first success makes the stream active again and resolves the incident. A success is a range written by the
+  transaction of 7.3. A position recorded while there is nothing to read is not one, and neither is a rollback: both
+  leave the halt as it is, and after a rollback the range to try begins where the rollback put the cursor. Deploying
+  a fix, or the disappearance of whatever made the range fail, is all the recovery needs.
 - **A finality violation** (`finality_violation`, 7.4). Nothing is retried. The stream stays halted until an operator
   runs `sentinel chain resume --chain <name>`, which is the record that someone looked. On its own the command
   re-activates the stream, which is enough when the cause was a provider that has since been removed or repaired. With
