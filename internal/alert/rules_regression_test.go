@@ -91,6 +91,15 @@ func TestMessageVisibilityUnknownConditions(t *testing.T) {
 		{"void_ramps_read_record", func(t *testing.T, f ruleFixture) {
 			mustExec(t, f.pool, `UPDATE contracts SET ramps_read_block_number = NULL, ramps_read_block_time = NULL, ramps_read_at = NULL WHERE chain_id = 2 AND role = 'router'`)
 		}},
+		{"reorg_voided_ramps_read_record", func(t *testing.T, f ruleFixture) {
+			mustExec(t, f.pool, `
+INSERT INTO reorgs (
+ chain_id, detected_at, ancestor_number, ancestor_hash, old_tip_number,
+ old_tip_hash, new_head_number, new_head_hash, depth, blocks_orphaned,
+ logs_orphaned, beyond_finality
+) VALUES (2, $1, 999, $2, 1000, $3, 1001, $4, 1, 1, 0, false)`,
+				f.at, testHash(44).Bytes(), testHash(45).Bytes(), testHash(46).Bytes())
+		}},
 		{"unreadable_offramp", func(t *testing.T, f ruleFixture) {
 			mustExec(t, f.pool, `INSERT INTO contracts (chain_id,address,role,family,supported,unsupported_reason,origin,first_seen_at,last_seen_at)
 VALUES (2,$1,'offramp','2.0',false,'unreadable','discovered',$2,$2)`, testAddress(43).Bytes(), f.at)
@@ -187,6 +196,15 @@ func TestFailedCoverageLookbackOrderLowerBoundAndExpiry(t *testing.T) {
 }
 
 func TestCommitBudgetCoverageCanonicalLowerBoundAndExpiry(t *testing.T) {
+	t.Run("coverage_time_is_exclusive", func(t *testing.T) {
+		f := newRuleFixture(t)
+		insertRoot(t, f.pool, 89, f.seen.Add(-10*time.Hour), 89, 89)
+		got := resultFor(t, evaluateRule(t, f.pool,
+			&commitRule{ruleBase{cfg: f.cfg, kind: core.IncidentCommitUnexecuted}}, f.at), laneKey(testSource, testDest))
+		if got.State != ResultClear {
+			t.Fatalf("result = %+v, want clear", got)
+		}
+	})
 	t.Run("budget_inclusive_coverage_strict_and_execution_canonical", func(t *testing.T) {
 		f := newRuleFixture(t)
 		insertRoot(t, f.pool, 90, f.seen.Add(-f.cfg.CommitExecutionBudget), 90, 90)
@@ -249,6 +267,103 @@ func TestCommitBudgetCoverageCanonicalLowerBoundAndExpiry(t *testing.T) {
 	})
 }
 
+func TestCommitSpanLimit(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		extraRoot bool
+		wantCount string
+		wantLower bool
+	}{
+		{name: "sum_exactly_at_limit", wantCount: "1048576"},
+		{name: "next_root_exceeds_limit", extraRoot: true, wantCount: "at least 1048576", wantLower: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newRuleFixture(t)
+			insertMaxSpanRoots(t, f, int(CommitSpanLimit/4096))
+			if tt.extraRoot {
+				insertRoot(t, f.pool, 10_000, f.seen.Add(-90*time.Minute), CommitSpanLimit+1, CommitSpanLimit+1)
+			}
+			got := resultFor(t, evaluateRule(t, f.pool,
+				&commitRule{ruleBase{cfg: f.cfg, kind: core.IncidentCommitUnexecuted}}, f.at), laneKey(testSource, testDest))
+			if got.State != ResultFinding || !evidenceHas(got.Incident.Evidence, "count", tt.wantCount) {
+				t.Fatalf("result = %+v", got)
+			}
+			if tt.wantLower != (got.Incident.Summary[:8] == "at least") {
+				t.Fatalf("summary = %q, lower bound want %t", got.Incident.Summary, tt.wantLower)
+			}
+		})
+	}
+}
+
+func TestCommitIncidentExpiredOrClearedFromWindow(t *testing.T) {
+	t.Run("incomplete_evidence_all_executed_clears", func(t *testing.T) {
+		f := newRuleFixture(t)
+		f.cfg.EvidenceLimit = 1
+		insertRoot(t, f.pool, 110, f.seen.Add(-2*time.Hour), 10, 10)
+		insertRoot(t, f.pool, 111, f.seen.Add(-90*time.Minute), 11, 11)
+		rule, finding := commitFinding(t, f)
+		persistCommitFinding(t, f, finding)
+		insertExecution(t, f.pool, 110, executionSeed{sequence: 10})
+		insertExecution(t, f.pool, 111, executionSeed{sequence: 11})
+		got := resultFor(t, evaluateRule(t, f.pool, rule, f.at), laneKey(testSource, testDest))
+		if got.State != ResultClear || got.Expired {
+			t.Fatalf("result = %+v, want cleared", got)
+		}
+	})
+
+	t.Run("root_left_window_still_missing_expires", func(t *testing.T) {
+		f := newRuleFixture(t)
+		f.cfg.CommitLookback = 3 * time.Hour
+		insertRoot(t, f.pool, 112, f.seen.Add(-2*time.Hour), 12, 12)
+		rule, finding := commitFinding(t, f)
+		persistCommitFinding(t, f, finding)
+		later := advanceDestination(t, f, 2*time.Hour)
+		got := resultFor(t, evaluateRule(t, f.pool, rule, later.Add(time.Minute)), laneKey(testSource, testDest))
+		if got.State != ResultClear || !got.Expired {
+			t.Fatalf("result = %+v, want expired", got)
+		}
+	})
+
+	t.Run("root_left_window_then_reverted_clears", func(t *testing.T) {
+		f := newRuleFixture(t)
+		f.cfg.CommitLookback = 3 * time.Hour
+		insertRoot(t, f.pool, 113, f.seen.Add(-2*time.Hour), 13, 13)
+		rule, finding := commitFinding(t, f)
+		persistCommitFinding(t, f, finding)
+		mustExec(t, f.pool, `UPDATE commit_roots SET canonical = false, orphaned_at = $1, final = false WHERE log_index = 113`, f.at)
+		later := advanceDestination(t, f, 2*time.Hour)
+		got := resultFor(t, evaluateRule(t, f.pool, rule, later.Add(time.Minute)), laneKey(testSource, testDest))
+		if got.State != ResultClear || got.Expired {
+			t.Fatalf("result = %+v, want cleared", got)
+		}
+	})
+
+	t.Run("missing_window_from_expires", func(t *testing.T) {
+		f := newRuleFixture(t)
+		insertOpenIncident(t, f.pool, core.IncidentCommitUnexecuted, laneKey(testSource, testDest))
+		rule := &commitRule{ruleBase{cfg: f.cfg, kind: core.IncidentCommitUnexecuted}}
+		got := resultFor(t, evaluateRule(t, f.pool, rule, f.at), laneKey(testSource, testDest))
+		if got.State != ResultClear || !got.Expired {
+			t.Fatalf("result = %+v, want expired", got)
+		}
+	})
+
+	t.Run("aged_root_limit_reached_expires", func(t *testing.T) {
+		f := newRuleFixture(t)
+		f.cfg.CommitLookback = 3 * time.Hour
+		f.cfg.ScanLimit = 1
+		insertRoot(t, f.pool, 114, f.seen.Add(-2*time.Hour), 14, 14)
+		rule, finding := commitFinding(t, f)
+		persistCommitFinding(t, f, finding)
+		insertExecution(t, f.pool, 114, executionSeed{sequence: 14})
+		later := advanceDestination(t, f, 2*time.Hour)
+		got := resultFor(t, evaluateRule(t, f.pool, rule, later.Add(time.Minute)), laneKey(testSource, testDest))
+		if got.State != ResultClear || !got.Expired {
+			t.Fatalf("result = %+v, want expired", got)
+		}
+	})
+}
+
 func TestLaneStatusFeeQuoterRouterAndFindingWins(t *testing.T) {
 	f := newRuleFixture(t)
 	setLaneStatus(t, f, true, true, false)
@@ -305,4 +420,73 @@ func TestDisabledSourceDoesNotLabelLane(t *testing.T) {
 	if got.Incident.DataSource != core.DataLive {
 		t.Fatalf("data source = %s, want live", got.Incident.DataSource)
 	}
+}
+
+func TestSimulatedSourceLabelsLiveDestinationLane(t *testing.T) {
+	f := newRuleFixture(t)
+	mustExec(t, f.pool, `UPDATE chains SET data_source = 'simulated' WHERE chain_id = 1`)
+	mustExec(t, f.pool, `UPDATE chains SET data_source = 'live' WHERE chain_id = 2`)
+	insertMessage(t, f.pool, messageSeed{id: 101, version: core.Version20, state: core.StateSourceFinalized,
+		sentAt: f.seen.Add(-3 * time.Hour), readyHead: f.seen.Add(-2 * time.Hour), readyAt: f.at.Add(-2 * time.Hour)})
+	got := resultFor(t, evaluateRule(t, f.pool,
+		&delayedRule{ruleBase{cfg: f.cfg, kind: core.IncidentMessagesDelayed}}, f.at), laneKey(testSource, testDest))
+	if got.State != ResultFinding || got.Incident.DataSource != core.DataSimulated {
+		t.Fatalf("result = %+v, want simulated finding", got)
+	}
+}
+
+func commitFinding(t *testing.T, f ruleFixture) (*commitRule, Result) {
+	t.Helper()
+	rule := &commitRule{ruleBase{cfg: f.cfg, kind: core.IncidentCommitUnexecuted}}
+	finding := resultFor(t, evaluateRule(t, f.pool, rule, f.at), laneKey(testSource, testDest))
+	if finding.State != ResultFinding || !evidenceHasLabel(finding.Incident.Evidence, "windowFrom") {
+		t.Fatalf("finding = %+v, want windowFrom evidence", finding)
+	}
+	return rule, finding
+}
+
+func persistCommitFinding(t *testing.T, f ruleFixture, finding Result) {
+	t.Helper()
+	encoded, err := json.Marshal(finding.Incident.Evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertOpenIncident(t, f.pool, core.IncidentCommitUnexecuted, laneKey(testSource, testDest))
+	mustExec(t, f.pool, `UPDATE incidents SET evidence = $1 WHERE kind = $2 AND dedup_key = $3`,
+		encoded, core.IncidentCommitUnexecuted, laneKey(testSource, testDest))
+}
+
+func evidenceHasLabel(evidence []core.Evidence, label string) bool {
+	for _, item := range evidence {
+		if item.Label == label {
+			return true
+		}
+	}
+	return false
+}
+
+func advanceDestination(t *testing.T, f ruleFixture, by time.Duration) time.Time {
+	t.Helper()
+	later := f.seen.Add(by)
+	mustExec(t, f.pool, `UPDATE chain_state SET head_time = $1, head_observed_at = $2 WHERE chain_id = 2`, later, later.Add(time.Minute))
+	mustExec(t, f.pool, `UPDATE contracts SET ramps_read_block_time = $1, ramps_read_at = $2 WHERE chain_id = 2 AND role = 'router'`, later, later.Add(time.Minute))
+	return later
+}
+
+func insertMaxSpanRoots(t *testing.T, f ruleFixture, count int) {
+	t.Helper()
+	mustExec(t, f.pool, `
+INSERT INTO commit_roots (
+ chain_id, block_hash, log_index, root_index, block_number, block_time, tx_hash,
+ offramp, dest_selector, source_selector, onramp, min_seq_nr, max_seq_nr,
+ merkle_root, blessed, canonical, final, observed_at, observed_source
+)
+SELECT 2, decode(lpad(to_hex(2000000 + gs), 64, '0'), 'hex'), gs, 0, 700,
+       $1, decode(lpad(to_hex(2100000 + gs), 64, '0'), 'hex'), $2,
+       $3::numeric, $4::numeric, $5, 1 + ((gs - 1) * 4096), gs * 4096,
+       decode(lpad(to_hex(2200000 + gs), 64, '0'), 'hex'), true, true, true,
+       $6, 'live'
+FROM generate_series(1, $7::integer) gs`,
+		f.seen.Add(-2*time.Hour), testAddress(1).Bytes(), testDest.String(), testSource.String(),
+		testAddress(3).Bytes(), f.at, count)
 }

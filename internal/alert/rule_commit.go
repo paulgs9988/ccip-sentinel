@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -35,6 +34,9 @@ type missingRoot struct {
 	count int
 }
 
+// CommitSpanLimit bounds the sequence-number work for one lane evaluation.
+const CommitSpanLimit uint64 = 1 << 20
+
 const (
 	commitCandidatesQuery = `
 SELECT chain_id, block_hash, log_index, root_index, block_time, offramp,
@@ -47,17 +49,14 @@ WHERE chain_id = $1 AND source_selector = $2::numeric AND canonical
 ORDER BY block_time, block_hash, log_index, root_index
 LIMIT $6`
 	commitExpiredRootsQuery = `
-SELECT root.chain_id, root.block_hash, root.log_index, root.root_index,
-       root.block_time, root.offramp, root.min_seq_nr, root.max_seq_nr,
-       root.merkle_root
-FROM jsonb_to_recordset($1::jsonb) AS ref(block_hash text, log_index integer, root_index integer)
-JOIN commit_roots root
-  ON root.chain_id = $2
- AND root.block_hash = decode(ref.block_hash, 'hex')
- AND root.log_index = ref.log_index
- AND root.root_index = ref.root_index
-WHERE root.source_selector = $3::numeric AND root.canonical
-ORDER BY root.block_time, root.block_hash, root.log_index, root.root_index`
+SELECT chain_id, block_hash, log_index, root_index, block_time, offramp,
+       min_seq_nr, max_seq_nr, merkle_root
+FROM commit_roots root
+WHERE chain_id = $1 AND source_selector = $2::numeric AND canonical
+  AND block_time >= $3
+  AND block_time < $4
+ORDER BY root.block_time, root.block_hash, root.log_index, root.root_index
+LIMIT $5`
 	missingSequencesQuery = `
 WITH roots AS (
     SELECT ordinal, decode(offramp, 'hex') AS offramp, min_seq, max_seq
@@ -121,6 +120,7 @@ func (r *commitRule) Evaluate(ctx context.Context, tx pgx.Tx, at time.Time) ([]R
 		if err != nil {
 			return nil, err
 		}
+		roots, limitReached = limitCommitRoots(roots, limitReached)
 		missing, err := missingSequences(ctx, tx, item.source, roots)
 		if err != nil {
 			return nil, err
@@ -131,15 +131,15 @@ func (r *commitRule) Evaluate(ctx context.Context, tx pgx.Tx, at time.Time) ([]R
 		}
 		if total > 0 {
 			evidence := messageEvidence(total, limitReached, missing[0].root.blockTime, nil)
+			evidence = append(evidence, core.Evidence{
+				Label: "windowFrom",
+				Value: dest.view.SeenUntil.Add(-r.cfg.CommitLookback).UTC().Format(time.RFC3339Nano),
+			})
 			for _, root := range missing[:min(len(missing), r.cfg.EvidenceLimit)] {
 				evidence = append(evidence,
 					core.Evidence{Label: "root", Value: root.root.merkleRoot.Hex()},
-					core.Evidence{Label: "rootRef", Value: rootReference(root.root)},
 					core.Evidence{Label: "firstMissingSequence", Value: strconv.FormatUint(root.first, 10)},
 				)
-			}
-			if !limitReached && len(missing) <= r.cfg.EvidenceLimit {
-				evidence = append(evidence, core.Evidence{Label: "rootSetComplete", Value: "true"})
 			}
 			summary := fmt.Sprintf("%d committed sequence numbers have no execution attempt", total)
 			if limitReached {
@@ -156,18 +156,26 @@ func (r *commitRule) Evaluate(ctx context.Context, tx pgx.Tx, at time.Time) ([]R
 		}
 		result := Result{Key: item.key(), State: ResultClear}
 		if _, wasOpen := open[item.key()]; wasOpen {
-			var known bool
-			result.Expired, known, err = r.hasExpiredEvidence(ctx, tx, dest)
+			result.Expired, err = r.hasExpiredEvidence(ctx, tx, dest)
 			if err != nil {
 				return nil, err
-			}
-			if !known {
-				result.State = ResultUnknown
 			}
 		}
 		results = append(results, result)
 	}
 	return appendMissingOpen(results, open), nil
+}
+
+func limitCommitRoots(roots []commitCandidate, scanLimitReached bool) ([]commitCandidate, bool) {
+	var span uint64
+	for i, root := range roots {
+		rootSpan := root.maxSequence - root.minSequence + 1
+		if rootSpan > CommitSpanLimit-span {
+			return roots[:i], true
+		}
+		span += rootSpan
+	}
+	return roots, scanLimitReached
 }
 
 func (r *commitRule) candidates(
@@ -273,74 +281,42 @@ func missingSequences(
 	return result, store.Classify(rows.Err())
 }
 
-func (r *commitRule) hasExpiredEvidence(ctx context.Context, tx pgx.Tx, dest destination) (bool, bool, error) {
+func (r *commitRule) hasExpiredEvidence(ctx context.Context, tx pgx.Tx, dest destination) (bool, error) {
 	var encoded []byte
 	if err := tx.QueryRow(ctx, `
 SELECT evidence FROM incidents
 WHERE kind = $1 AND dedup_key = $2 AND status = 'open'`, r.kind, dest.lane.key()).Scan(&encoded); err != nil {
-		return false, false, store.Classify(err)
+		return false, store.Classify(err)
 	}
 	var evidence []core.Evidence
 	if err := json.Unmarshal(encoded, &evidence); err != nil {
-		return false, false, fmt.Errorf("decode incident evidence: %w", err)
+		return false, fmt.Errorf("decode incident evidence: %w", err)
 	}
-	type rootRef struct {
-		BlockHash string `json:"block_hash"`
-		LogIndex  int    `json:"log_index"`
-		RootIndex int    `json:"root_index"`
-	}
-	var refs []rootRef
-	complete := false
+	var windowFrom time.Time
 	for _, item := range evidence {
-		switch item.Label {
-		case "rootRef":
-			parts := strings.Split(item.Value, ":")
-			if len(parts) != 3 {
-				return false, false, nil
-			}
-			logIndex, logOK := parseEvidenceInt(parts[1])
-			rootIndex, rootOK := parseEvidenceInt(parts[2])
-			if !logOK || !rootOK {
-				return false, false, nil
-			}
-			refs = append(refs, rootRef{BlockHash: strings.TrimPrefix(parts[0], "0x"), LogIndex: logIndex, RootIndex: rootIndex})
-		case "rootSetComplete":
-			complete = item.Value == "true"
+		if item.Label == "windowFrom" {
+			windowFrom, _ = time.Parse(time.RFC3339Nano, item.Value)
+			break
 		}
 	}
-	if len(refs) == 0 {
-		return false, false, nil
+	if windowFrom.IsZero() {
+		return true, nil
 	}
-	refJSON, err := json.Marshal(refs)
+	presentWindowFrom := dest.view.SeenUntil.Add(-r.cfg.CommitLookback)
+	rows, err := tx.Query(ctx, commitExpiredRootsQuery,
+		dest.lane.destID, dest.lane.source.String(), windowFrom, presentWindowFrom, r.cfg.ScanLimit)
 	if err != nil {
-		return false, false, fmt.Errorf("encode incident root evidence: %w", err)
+		return false, store.Classify(err)
 	}
-	rows, err := tx.Query(ctx, commitExpiredRootsQuery, refJSON, dest.lane.destID, dest.lane.source.String())
+	roots, err := scanCommitCandidates(rows, r.cfg.ScanLimit)
 	if err != nil {
-		return false, false, store.Classify(err)
+		return false, err
 	}
-	roots, err := scanCommitCandidates(rows, len(refs))
-	if err != nil {
-		return false, false, err
-	}
+	limitReached := len(roots) == r.cfg.ScanLimit
+	roots, limitReached = limitCommitRoots(roots, limitReached)
 	missing, err := missingSequences(ctx, tx, dest.lane.source, roots)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
-	if len(missing) > 0 {
-		// Only roots named by the incident are probed, so work is bounded by
-		// EvidenceLimit. A still-missing named root that no longer appears in
-		// the current lookback aged out; it cannot be reported as cleared.
-		return true, true, nil
-	}
-	return false, complete, nil
-}
-
-func rootReference(root commitCandidate) string {
-	return root.blockHash.Hex() + ":" + strconv.Itoa(root.logIndex) + ":" + strconv.Itoa(root.rootIndex)
-}
-
-func parseEvidenceInt(value string) (int, bool) {
-	parsed, err := strconv.Atoi(value)
-	return parsed, err == nil
+	return len(missing) > 0 || limitReached, nil
 }
