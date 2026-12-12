@@ -45,9 +45,10 @@ const (
 )
 
 type attemptResult struct {
-	result     deliveryResult
-	reason     string
-	retryAfter time.Duration
+	result      deliveryResult
+	reason      string
+	retryAfter  time.Duration
+	interrupted bool
 }
 
 // Service runs the incident router and one sender for each channel.
@@ -81,7 +82,11 @@ func New(
 	if pool == nil || outbox == nil || clock == nil || random == nil {
 		return nil, fmt.Errorf("alert delivery: pool, outbox, clock and random source are required")
 	}
+	config = config.withDefaults()
 	if err := config.Validate(); err != nil {
+		return nil, err
+	}
+	if err := config.ensureConsumerToken(); err != nil {
 		return nil, err
 	}
 	if err := validateChannels(channels); err != nil {
@@ -160,7 +165,7 @@ func (s *Service) Run(ctx context.Context) error {
 }
 
 func (s *Service) runRouter(ctx context.Context) error {
-	consumer := s.config.ConsumerPrefix + "/router"
+	consumer := s.consumerName("router")
 	for {
 		messages, err := s.outbox.Claim(ctx, consumer, incidentTopic, 1, s.config.OutboxVisibility)
 		if err != nil {
@@ -179,7 +184,10 @@ func (s *Service) runRouter(ctx context.Context) error {
 			}
 			continue
 		}
-		if err := s.route(ctx, consumer, messages[0]); err != nil {
+		attemptContext, cancel := context.WithTimeout(ctx, s.config.DeliveryTimeout)
+		err = s.routeClaimed(ctx, attemptContext, consumer, messages[0])
+		cancel()
+		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -192,21 +200,49 @@ func (s *Service) runRouter(ctx context.Context) error {
 }
 
 func (s *Service) route(ctx context.Context, consumer string, message core.OutboxMessage) error {
-	var event core.IncidentEvent
-	if err := decodeStrict(message.Payload, &event); err != nil {
-		return fmt.Errorf("route incident: invalid event")
+	attemptContext, cancel := context.WithTimeout(ctx, s.config.DeliveryTimeout)
+	defer cancel()
+	return s.routeClaimed(ctx, attemptContext, consumer, message)
+}
+
+func (s *Service) routeClaimed(
+	ctx context.Context,
+	attemptContext context.Context,
+	consumer string,
+	message core.OutboxMessage,
+) error {
+	if message.Attempts > s.config.OutboxMaxAttempts {
+		return s.recordOutcome(ctx, consumer, "", message, attemptResult{
+			result: resultPermanent, reason: "outbox maximum attempts exceeded",
+		})
 	}
-	if !validIncidentEvent(event) {
-		return fmt.Errorf("route incident: invalid event")
+	result := s.routeAttempt(attemptContext, message)
+	attemptEnded := attemptContext.Err()
+	if result.interrupted && ctx.Err() != nil {
+		return abandonClaim()
+	}
+	if result.interrupted && errors.Is(attemptEnded, context.DeadlineExceeded) {
+		result = attemptResult{result: resultRetry, reason: "routing timed out"}
+	}
+	return s.recordOutcome(ctx, consumer, "", message, result)
+}
+
+func (s *Service) routeAttempt(ctx context.Context, message core.OutboxMessage) attemptResult {
+	var event core.IncidentEvent
+	if err := decodePayload(message.Payload, &event); err != nil || !validIncidentEvent(event) {
+		return attemptResult{result: resultPermanent, reason: "invalid incident event"}
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("route incident: begin transaction: %w", err)
+		return attemptResult{result: resultRetry, reason: "routing database operation failed", interrupted: ctx.Err() != nil}
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer func() { _ = tx.Rollback(ctx) }()
 	incident, err := readIncident(ctx, tx, event.IncidentID)
 	if err != nil {
-		return err
+		if errors.Is(err, errIncidentNotFound) || errors.Is(err, errIncidentInvalid) {
+			return attemptResult{result: resultPermanent, reason: "incident cannot be read"}
+		}
+		return attemptResult{result: resultRetry, reason: "routing database operation failed", interrupted: ctx.Err() != nil}
 	}
 	routed := alertEvent{
 		IncidentID:   event.IncidentID,
@@ -214,26 +250,29 @@ func (s *Service) route(ctx context.Context, consumer string, message core.Outbo
 		Severity:     event.Severity,
 		TransitionAt: message.CreatedAt,
 	}
+	filterSeverity := event.Severity
+	if event.Transition == core.IncidentResolved {
+		filterSeverity = incident.Severity
+		if incident.peakSeverity != "" {
+			filterSeverity = incident.peakSeverity
+		}
+	}
 	for _, channel := range s.channels {
-		if !channel.Filter.accepts(incident.Kind, event.Severity, incident.DataSource) {
+		if !channel.Filter.accepts(incident.Kind, filterSeverity, incident.DataSource) {
 			continue
 		}
 		if err := s.outbox.Enqueue(ctx, tx, alertTopic(channel.Name), message.Key, routed); err != nil {
-			return fmt.Errorf("route incident: enqueue channel %q: %w", channel.Name, err)
+			return attemptResult{result: resultRetry, reason: "routing database operation failed", interrupted: ctx.Err() != nil}
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("route incident: commit: %w", err)
+		return attemptResult{result: resultRetry, reason: "routing database operation failed", interrupted: ctx.Err() != nil}
 	}
-	_, err = s.outbox.Ack(ctx, consumer, message.ID)
-	if err != nil {
-		return fmt.Errorf("route incident: acknowledge: %w", err)
-	}
-	return nil
+	return attemptResult{result: resultOK}
 }
 
 func (s *Service) runSender(ctx context.Context, channel Channel) error {
-	consumer := s.config.ConsumerPrefix + "/sender/" + channel.Name
+	consumer := s.consumerName("sender/" + channel.Name)
 	for {
 		messages, err := s.outbox.Claim(ctx, consumer, alertTopic(channel.Name), 1, s.config.OutboxVisibility)
 		if err != nil {
@@ -252,7 +291,10 @@ func (s *Service) runSender(ctx context.Context, channel Channel) error {
 			}
 			continue
 		}
-		if err := s.send(ctx, consumer, channel, messages[0]); err != nil {
+		attemptContext, cancel := context.WithTimeout(ctx, s.config.DeliveryTimeout)
+		err = s.sendClaimed(ctx, attemptContext, consumer, channel, messages[0])
+		cancel()
+		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -265,63 +307,100 @@ func (s *Service) runSender(ctx context.Context, channel Channel) error {
 }
 
 func (s *Service) send(ctx context.Context, consumer string, channel Channel, message core.OutboxMessage) error {
+	attemptContext, cancel := context.WithTimeout(ctx, s.config.DeliveryTimeout)
+	defer cancel()
+	return s.sendClaimed(ctx, attemptContext, consumer, channel, message)
+}
+
+func (s *Service) sendClaimed(
+	ctx context.Context,
+	attemptContext context.Context,
+	consumer string,
+	channel Channel,
+	message core.OutboxMessage,
+) error {
+	if message.Attempts > s.config.OutboxMaxAttempts {
+		return s.recordOutcome(ctx, consumer, channel.Name, message, attemptResult{
+			result: resultPermanent, reason: "outbox maximum attempts exceeded",
+		})
+	}
+	started := s.clock.Now()
+	result := s.sendAttempt(attemptContext, channel, message)
+	attemptEnded := attemptContext.Err()
+	if result.interrupted && ctx.Err() != nil {
+		return abandonClaim()
+	}
+	if result.interrupted && errors.Is(attemptEnded, context.DeadlineExceeded) {
+		result = attemptResult{result: resultRetry, reason: "delivery timed out"}
+	}
+	s.duration.WithLabelValues(channel.Name).Observe(s.clock.Now().Sub(started).Seconds())
+	return s.recordOutcome(ctx, consumer, channel.Name, message, result)
+}
+
+func (s *Service) sendAttempt(ctx context.Context, channel Channel, message core.OutboxMessage) attemptResult {
 	var event alertEvent
-	if err := decodeStrict(message.Payload, &event); err != nil || !validAlertEvent(event) {
-		return s.bury(ctx, consumer, channel.Name, message, "invalid alert event")
+	if err := decodePayload(message.Payload, &event); err != nil || !validAlertEvent(event) {
+		return attemptResult{result: resultPermanent, reason: "invalid alert event"}
 	}
 	incident, err := readIncident(ctx, s.pool, event.IncidentID)
 	if err != nil {
-		return err
+		if errors.Is(err, errIncidentNotFound) || errors.Is(err, errIncidentInvalid) {
+			return attemptResult{result: resultPermanent, reason: "incident cannot be read"}
+		}
+		return attemptResult{result: resultRetry, reason: "delivery database operation failed", interrupted: ctx.Err() != nil}
 	}
 	notification := newNotification(event, incident)
-	started := s.clock.Now()
-	result := s.deliver(ctx, channel, message, notification)
-	if result.result == resultAbandoned {
-		return nil
-	}
-	s.duration.WithLabelValues(channel.Name).Observe(s.clock.Now().Sub(started).Seconds())
+	return s.deliver(ctx, channel, message, notification)
+}
+
+func (s *Service) recordOutcome(
+	ctx context.Context,
+	consumer string,
+	channel string,
+	message core.OutboxMessage,
+	result attemptResult,
+) error {
+	recordContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.config.DeliveryTimeout)
+	defer cancel()
+	var err error
+	outcome := ""
 	switch result.result {
 	case resultOK:
-		if _, err := s.outbox.Ack(ctx, consumer, message.ID); err != nil {
-			return err
-		}
-		s.deliveries.WithLabelValues(channel.Name, "ok").Inc()
-		return nil
+		_, err = s.outbox.Ack(recordContext, consumer, message.ID)
+		outcome = "ok"
 	case resultPermanent:
-		if err := s.outbox.Bury(ctx, consumer, message.ID, result.reason); err != nil {
-			return err
-		}
-		s.deliveries.WithLabelValues(channel.Name, "buried").Inc()
-		return nil
+		err = s.outbox.Bury(recordContext, consumer, message.ID, result.reason)
+		outcome = "buried"
 	case resultRetry:
 		if message.Attempts >= s.config.OutboxMaxAttempts {
-			if err := s.outbox.Bury(ctx, consumer, message.ID, result.reason); err != nil {
-				return err
-			}
-			s.deliveries.WithLabelValues(channel.Name, "buried").Inc()
-			return nil
+			err = s.outbox.Bury(recordContext, consumer, message.ID, result.reason)
+			outcome = "buried"
+			break
 		}
 		delay := s.backoff(message.Attempts)
 		if result.retryAfter > delay {
 			delay = result.retryAfter
 		}
-		if err := s.outbox.Retry(ctx, consumer, message.ID, s.clock.Now().Add(delay), result.reason); err != nil {
-			return err
-		}
-		s.deliveries.WithLabelValues(channel.Name, "retry").Inc()
-		return nil
+		err = s.outbox.Retry(recordContext, consumer, message.ID, s.clock.Now().Add(delay), result.reason)
+		outcome = "retry"
 	case resultAbandoned:
 		return nil
 	default:
 		return fmt.Errorf("alert delivery: unknown result")
 	}
-}
-
-func (s *Service) bury(ctx context.Context, consumer, channel string, message core.OutboxMessage, reason string) error {
-	if err := s.outbox.Bury(ctx, consumer, message.ID, reason); err != nil {
+	if errors.Is(err, core.ErrClaimLost) {
+		s.logger.DebugContext(ctx, "alert delivery claim lost", "channel", channel)
+		return nil
+	}
+	if err != nil && recordContext.Err() != nil {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	s.deliveries.WithLabelValues(channel, "buried").Inc()
+	if channel != "" {
+		s.deliveries.WithLabelValues(channel, outcome).Inc()
+	}
 	return nil
 }
 
@@ -334,9 +413,7 @@ func (s *Service) deliver(ctx context.Context, channel Channel, message core.Out
 	if err != nil {
 		return attemptResult{result: resultPermanent, reason: "notification encoding failed"}
 	}
-	requestContext, cancel := context.WithTimeout(ctx, s.config.DeliveryTimeout)
-	defer cancel()
-	request, err := http.NewRequestWithContext(requestContext, http.MethodPost, channel.URL.value(), bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, channel.URL.value(), bytes.NewReader(body))
 	if err != nil {
 		return attemptResult{result: resultPermanent, reason: "webhook request is invalid"}
 	}
@@ -350,29 +427,29 @@ func (s *Service) deliver(ctx context.Context, channel Channel, message core.Out
 	response, err := s.client.Do(request)
 	if err != nil {
 		if ctx.Err() != nil {
-			return attemptResult{result: resultAbandoned}
+			return attemptResult{result: resultRetry, reason: "webhook request timed out", interrupted: true}
 		}
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(requestContext.Err(), context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) {
 			return attemptResult{result: resultRetry, reason: "webhook request timed out"}
 		}
 		return attemptResult{result: resultRetry, reason: "webhook connection failed"}
 	}
 	defer func() { _ = response.Body.Close() }()
-	if _, err := io.Copy(io.Discard, io.LimitReader(response.Body, s.config.MaxResponseBytes+1)); err != nil {
-		return attemptResult{result: resultRetry, reason: "webhook response read failed"}
-	}
-	if response.StatusCode >= 200 && response.StatusCode < 300 {
-		return attemptResult{result: resultOK}
-	}
-	reason := "HTTP " + strconv.Itoa(response.StatusCode)
-	if response.StatusCode == http.StatusRequestTimeout || response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
-		return attemptResult{
+	var result attemptResult
+	switch {
+	case response.StatusCode >= 200 && response.StatusCode < 300:
+		result = attemptResult{result: resultOK}
+	case response.StatusCode == http.StatusRequestTimeout || response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500:
+		result = attemptResult{
 			result:     resultRetry,
-			reason:     reason,
-			retryAfter: parseRetryAfter(response.Header.Get("Retry-After"), s.clock.Now()),
+			reason:     "HTTP " + strconv.Itoa(response.StatusCode),
+			retryAfter: parseRetryAfter(response.Header.Get("Retry-After"), s.clock.Now(), s.config.MaxBackoff),
 		}
+	default:
+		result = attemptResult{result: resultPermanent, reason: "HTTP " + strconv.Itoa(response.StatusCode)}
 	}
-	return attemptResult{result: resultPermanent, reason: reason}
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, s.config.MaxResponseBytes))
+	return result
 }
 
 func (s *Service) logNotification(ctx context.Context, notification Notification) {
@@ -396,7 +473,7 @@ func (s *Service) logNotification(ctx context.Context, notification Notification
 
 func (s *Service) backoff(attempt int) time.Duration {
 	maximum := s.config.BaseBackoff
-	for current := 1; current < attempt && maximum < s.config.MaxBackoff; current++ {
+	for current := 0; current < attempt && maximum < s.config.MaxBackoff; current++ {
 		if maximum > s.config.MaxBackoff/2 {
 			maximum = s.config.MaxBackoff
 		} else {
@@ -407,19 +484,27 @@ func (s *Service) backoff(attempt int) time.Duration {
 		maximum = s.config.MaxBackoff
 	}
 	s.randMu.Lock()
-	delay := time.Duration(s.random.Int64N(int64(maximum)))
+	var delay time.Duration
+	if maximum == time.Duration(1<<63-1) {
+		delay = time.Duration(s.random.Uint64() >> 1)
+	} else {
+		delay = time.Duration(s.random.Int64N(int64(maximum) + 1))
+	}
 	s.randMu.Unlock()
 	return delay
 }
 
-func parseRetryAfter(value string, now time.Time) time.Duration {
+func parseRetryAfter(value string, now time.Time, maximum time.Duration) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0
 	}
 	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
-		if seconds <= 0 || seconds > int64(^uint64(0)>>1)/int64(time.Second) {
+		if seconds <= 0 {
 			return 0
+		}
+		if seconds > int64(maximum/time.Second) {
+			return maximum
 		}
 		return time.Duration(seconds) * time.Second
 	}
@@ -427,12 +512,11 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 	if err != nil || !when.After(now) {
 		return 0
 	}
-	return when.Sub(now)
+	return min(when.Sub(now), maximum)
 }
 
-func decodeStrict(data []byte, value any) error {
+func decodePayload(data []byte, value any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(value); err != nil {
 		return err
 	}
@@ -455,3 +539,9 @@ func validTransition(transition core.IncidentTransition) bool {
 }
 
 func alertTopic(channel string) string { return "alert/" + channel }
+
+func (s *Service) consumerName(worker string) string {
+	return s.config.ConsumerPrefix + "/" + s.config.ConsumerToken + "/" + worker
+}
+
+func abandonClaim() error { return nil }

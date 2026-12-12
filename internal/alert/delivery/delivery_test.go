@@ -64,6 +64,7 @@ func newFixture(t *testing.T, channels []Channel, logger *slog.Logger) *fixture 
 func testConfig() Config {
 	return Config{
 		ConsumerPrefix:    "delivery-test",
+		ConsumerToken:     "0011223344556677",
 		PollInterval:      time.Second,
 		OutboxVisibility:  time.Minute,
 		DeliveryTimeout:   10 * time.Second,
@@ -135,6 +136,53 @@ type skippedAckOutbox struct {
 	skip atomic.Bool
 }
 
+type outcomeContextOutbox struct {
+	core.Outbox
+	active   bool
+	deadline bool
+}
+
+func (o *outcomeContextOutbox) Ack(ctx context.Context, consumer string, ids ...int64) (int, error) {
+	o.active = ctx.Err() == nil
+	_, o.deadline = ctx.Deadline()
+	return o.Outbox.Ack(ctx, consumer, ids...)
+}
+
+type claimLostOutbox struct {
+	core.Outbox
+}
+
+func (o *claimLostOutbox) Bury(context.Context, string, int64, string) error {
+	return core.ErrClaimLost
+}
+
+type routingObserver struct {
+	core.Outbox
+	pool         *pgxpool.Pool
+	firstTx      pgx.Tx
+	sharedTx     bool
+	visibleAtAck int
+}
+
+func (o *routingObserver) Enqueue(ctx context.Context, tx pgx.Tx, topic, key string, payload any) error {
+	if strings.HasPrefix(topic, "alert/") {
+		if o.firstTx == nil {
+			o.firstTx = tx
+			o.sharedTx = true
+		} else if tx != o.firstTx {
+			o.sharedTx = false
+		}
+	}
+	return o.Outbox.Enqueue(ctx, tx, topic, key, payload)
+}
+
+func (o *routingObserver) Ack(ctx context.Context, consumer string, ids ...int64) (int, error) {
+	if err := o.pool.QueryRow(ctx, `SELECT count(*) FROM outbox WHERE topic LIKE 'alert/%'`).Scan(&o.visibleAtAck); err != nil {
+		return 0, err
+	}
+	return o.Outbox.Ack(ctx, consumer, ids...)
+}
+
 func (o *skippedAckOutbox) Ack(ctx context.Context, consumer string, ids ...int64) (int, error) {
 	if o.skip.CompareAndSwap(true, false) {
 		return 0, nil
@@ -168,6 +216,118 @@ func TestRoutingIsAtomicIdempotentAndFiltered(t *testing.T) {
 	assertAlertTopics(t, f.pool, []string{"alert/kind", "alert/severity"})
 }
 
+func TestRoutingCommitsAllChannelsBeforeAcknowledging(t *testing.T) {
+	channels := []Channel{{Name: "one", Type: ChannelLog}, {Name: "two", Type: ChannelLog}}
+	f := newFixture(t, channels, nil)
+	openIncident(t, f, incidentValue("atomic-route", core.SeverityWarning, core.DataLive, f.clock.Now()))
+	observer := &routingObserver{Outbox: f.outbox, pool: f.pool}
+	f.service.outbox = observer
+	message := claimOne(t, f.outbox, "atomic-router", incidentTopic)
+	if err := f.service.route(context.Background(), "atomic-router", message); err != nil {
+		t.Fatal(err)
+	}
+	if !observer.sharedTx {
+		t.Fatalf("channel messages did not share one transaction")
+	}
+	if observer.visibleAtAck != len(channels) {
+		t.Fatalf("Ack saw %d committed channel messages, want %d", observer.visibleAtAck, len(channels))
+	}
+}
+
+func TestRoutingUsesTransitionSeverityAndMessageTime(t *testing.T) {
+	channel := Channel{Name: "critical", Type: ChannelLog, Filter: Filter{MinSeverity: core.SeverityCritical}}
+	f := newFixture(t, []Channel{channel}, nil)
+	id := openIncident(t, f, incidentValue("transition-filter", core.SeverityCritical, core.DataLive, f.clock.Now()))
+	discardClaim(t, f.outbox, "transition-setup", incidentTopic)
+	messageTime := f.clock.Now().Add(-time.Hour)
+	event := core.IncidentEvent{IncidentID: id, Transition: core.IncidentEscalated, Severity: core.SeverityWarning}
+	enqueueRaw(t, f, incidentTopic, "transition-filter", event)
+	if _, err := f.pool.Exec(context.Background(), `UPDATE outbox SET created_at = $1 WHERE topic = $2 AND dedup_key = $3`, messageTime, incidentTopic, "transition-filter"); err != nil {
+		t.Fatal(err)
+	}
+	message := claimOne(t, f.outbox, "transition-router", incidentTopic)
+	if err := f.service.route(context.Background(), "transition-router", message); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM outbox WHERE topic = 'alert/critical'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("current incident severity routed a lower-severity transition")
+	}
+
+	channel.Filter.MinSeverity = core.SeverityWarning
+	f.service.channels[0] = channel
+	enqueueRaw(t, f, incidentTopic, "transition-time", core.IncidentEvent{
+		IncidentID: id, Transition: core.IncidentEscalated, Severity: core.SeverityWarning,
+	})
+	if _, err := f.pool.Exec(context.Background(), `UPDATE outbox SET created_at = $1 WHERE topic = $2 AND dedup_key = $3`, messageTime, incidentTopic, "transition-time"); err != nil {
+		t.Fatal(err)
+	}
+	message = claimOne(t, f.outbox, "transition-router", incidentTopic)
+	if err := f.service.route(context.Background(), "transition-router", message); err != nil {
+		t.Fatal(err)
+	}
+	var payload []byte
+	if err := f.pool.QueryRow(context.Background(), `SELECT payload FROM outbox WHERE topic = 'alert/critical' AND dedup_key = 'transition-time'`).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	var routed alertEvent
+	if err := json.Unmarshal(payload, &routed); err != nil {
+		t.Fatal(err)
+	}
+	if !routed.TransitionAt.Equal(messageTime) {
+		t.Fatalf("transitionAt = %s, want source message time %s", routed.TransitionAt, messageTime)
+	}
+}
+
+func TestResolvedRoutesByPeakSeverity(t *testing.T) {
+	channels := []Channel{
+		{Name: "critical", Type: ChannelLog, Filter: Filter{MinSeverity: core.SeverityCritical}},
+		{Name: "different-kind", Type: ChannelLog, Filter: Filter{MinSeverity: core.SeverityCritical, Kinds: []core.IncidentKind{core.IncidentHeadStalled}}},
+	}
+	f := newFixture(t, channels, nil)
+	value := incidentValue("peak-route", core.SeverityCritical, core.DataLive, f.clock.Now())
+	openIncident(t, f, value)
+	f.clock.Advance(time.Minute)
+	value.Severity = core.SeverityWarning
+	value.At = f.clock.Now()
+	openIncident(t, f, value)
+	f.clock.Advance(time.Minute)
+	resolveIncident(t, f, value.Kind, value.Key, core.ResolutionCleared, f.clock.Now())
+
+	for range 2 {
+		message := claimOne(t, f.outbox, "peak-router", incidentTopic)
+		if err := f.service.route(context.Background(), "peak-router", message); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var keys []string
+	rows, err := f.pool.Query(context.Background(), `SELECT dedup_key FROM outbox WHERE topic = 'alert/critical' ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, key)
+	}
+	if len(keys) != 2 || !strings.HasSuffix(keys[0], "/opened") || !strings.HasSuffix(keys[1], "/resolved") {
+		t.Fatalf("critical channel keys = %v", keys)
+	}
+	var excluded int
+	if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM outbox WHERE topic = 'alert/different-kind'`).Scan(&excluded); err != nil {
+		t.Fatal(err)
+	}
+	if excluded != 0 {
+		t.Fatalf("channel which never accepted the incident received %d messages", excluded)
+	}
+}
+
 func TestEachRoutingFilterAcceptsItsBoundary(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -190,6 +350,139 @@ func TestEachRoutingFilterAcceptsItsBoundary(t *testing.T) {
 				t.Fatalf("accepts = %v, want %v", got, test.want)
 			}
 		})
+	}
+}
+
+func TestPoisonedMessagesAreBuriedAndUnknownFieldsAreIgnored(t *testing.T) {
+	f := newFixture(t, []Channel{{Name: "ops", Type: ChannelLog}}, nil)
+	id := openIncident(t, f, incidentValue("payloads", core.SeverityInfo, core.DataLive, f.clock.Now()))
+	discardClaim(t, f.outbox, "poison-setup", incidentTopic)
+
+	enqueueRaw(t, f, incidentTopic, "invalid-route", json.RawMessage(`{"incidentId":"nope"}`))
+	message := claimOne(t, f.outbox, "poison-router", incidentTopic)
+	if err := f.service.route(context.Background(), "poison-router", message); err != nil {
+		t.Fatal(err)
+	}
+	assertBuried(t, f.pool, incidentTopic, "invalid-route", "invalid incident event")
+
+	enqueueRaw(t, f, incidentTopic, "missing-route", core.IncidentEvent{
+		IncidentID: 999999, Transition: core.IncidentOpened, Severity: core.SeverityInfo,
+	})
+	message = claimOne(t, f.outbox, "poison-router", incidentTopic)
+	if err := f.service.route(context.Background(), "poison-router", message); err != nil {
+		t.Fatal(err)
+	}
+	assertBuried(t, f.pool, incidentTopic, "missing-route", "incident cannot be read")
+
+	unknown := json.RawMessage(fmt.Sprintf(`{"incidentId":%d,"transition":"opened","severity":"info","future":true}`, id))
+	enqueueRaw(t, f, incidentTopic, "unknown-route", unknown)
+	message = claimOne(t, f.outbox, "poison-router", incidentTopic)
+	if err := f.service.route(context.Background(), "poison-router", message); err != nil {
+		t.Fatal(err)
+	}
+	var routed int
+	if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM outbox WHERE topic = 'alert/ops' AND dedup_key = 'unknown-route'`).Scan(&routed); err != nil {
+		t.Fatal(err)
+	}
+	if routed != 1 {
+		t.Fatalf("message with an unknown field routed %d channel messages", routed)
+	}
+	discardClaim(t, f.outbox, "poison-routed-setup", alertTopic("ops"))
+
+	enqueueRaw(t, f, alertTopic("ops"), "invalid-send", json.RawMessage(`{"incidentId":"nope"}`))
+	message = claimOne(t, f.outbox, "poison-sender", alertTopic("ops"))
+	if err := f.service.send(context.Background(), "poison-sender", f.service.channels[0], message); err != nil {
+		t.Fatal(err)
+	}
+	assertBuried(t, f.pool, alertTopic("ops"), "invalid-send", "invalid alert event")
+
+	enqueueRaw(t, f, alertTopic("ops"), "missing-send", alertEvent{
+		IncidentID: 999999, Transition: core.IncidentOpened, Severity: core.SeverityInfo, TransitionAt: f.clock.Now(),
+	})
+	message = claimOne(t, f.outbox, "poison-sender", alertTopic("ops"))
+	if err := f.service.send(context.Background(), "poison-sender", f.service.channels[0], message); err != nil {
+		t.Fatal(err)
+	}
+	assertBuried(t, f.pool, alertTopic("ops"), "missing-send", "incident cannot be read")
+
+	unknownAlert := json.RawMessage(fmt.Sprintf(
+		`{"incidentId":%d,"transition":"opened","severity":"info","transitionAt":%q,"future":true}`,
+		id, formatTime(f.clock.Now()),
+	))
+	enqueueRaw(t, f, alertTopic("ops"), "unknown-send", unknownAlert)
+	message = claimOne(t, f.outbox, "poison-sender", alertTopic("ops"))
+	if err := f.service.send(context.Background(), "poison-sender", f.service.channels[0], message); err != nil {
+		t.Fatal(err)
+	}
+	var delivered bool
+	if err := f.pool.QueryRow(context.Background(), `SELECT delivered_at IS NOT NULL FROM outbox WHERE topic = 'alert/ops' AND dedup_key = 'unknown-send'`).Scan(&delivered); err != nil {
+		t.Fatal(err)
+	}
+	if !delivered {
+		t.Fatalf("sender did not ignore an unknown payload field")
+	}
+
+	if _, err := f.pool.Exec(context.Background(), `UPDATE incidents SET evidence = '{}'::jsonb WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	enqueueRaw(t, f, alertTopic("ops"), "invalid-incident", alertEvent{
+		IncidentID: id, Transition: core.IncidentOpened, Severity: core.SeverityInfo, TransitionAt: f.clock.Now(),
+	})
+	message = claimOne(t, f.outbox, "poison-sender", alertTopic("ops"))
+	if err := f.service.send(context.Background(), "poison-sender", f.service.channels[0], message); err != nil {
+		t.Fatal(err)
+	}
+	assertBuried(t, f.pool, alertTopic("ops"), "invalid-incident", "incident cannot be read")
+}
+
+func TestClaimBeyondMaximumAttemptsIsBuriedWithoutWork(t *testing.T) {
+	var logOutput bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logOutput, nil))
+	f := newFixture(t, []Channel{{Name: "ops", Type: ChannelLog}}, logger)
+	id := openIncident(t, f, incidentValue("over-attempts", core.SeverityInfo, core.DataLive, f.clock.Now()))
+	discardClaim(t, f.outbox, "over-setup", incidentTopic)
+	enqueueRaw(t, f, incidentTopic, "over-route", core.IncidentEvent{
+		IncidentID: id, Transition: core.IncidentOpened, Severity: core.SeverityInfo,
+	})
+	enqueueRaw(t, f, alertTopic("ops"), "over-send", alertEvent{
+		IncidentID: id, Transition: core.IncidentOpened, Severity: core.SeverityInfo, TransitionAt: f.clock.Now(),
+	})
+	if _, err := f.pool.Exec(context.Background(), `UPDATE outbox SET attempts = $1 WHERE dedup_key IN ('over-route', 'over-send')`, f.service.config.OutboxMaxAttempts); err != nil {
+		t.Fatal(err)
+	}
+	routeMessage := claimOne(t, f.outbox, "over-router", incidentTopic)
+	if err := f.service.route(context.Background(), "over-router", routeMessage); err != nil {
+		t.Fatal(err)
+	}
+	sendMessage := claimOne(t, f.outbox, "over-sender", alertTopic("ops"))
+	if err := f.service.send(context.Background(), "over-sender", f.service.channels[0], sendMessage); err != nil {
+		t.Fatal(err)
+	}
+	assertBuried(t, f.pool, incidentTopic, "over-route", "outbox maximum attempts exceeded")
+	assertBuried(t, f.pool, alertTopic("ops"), "over-send", "outbox maximum attempts exceeded")
+	if strings.TrimSpace(logOutput.String()) != "" {
+		t.Fatalf("over-attempt message performed channel work")
+	}
+}
+
+func assertBuried(t *testing.T, pool *pgxpool.Pool, topic, key, reason string) {
+	t.Helper()
+	var buried bool
+	var lastError string
+	if err := pool.QueryRow(context.Background(), `
+SELECT buried_at IS NOT NULL, last_error FROM outbox WHERE topic = $1 AND dedup_key = $2`, topic, key).Scan(&buried, &lastError); err != nil {
+		t.Fatal(err)
+	}
+	if !buried || lastError != reason {
+		t.Fatalf("%s/%s buried=%v error=%q, want buried with %q", topic, key, buried, lastError, reason)
+	}
+}
+
+func discardClaim(t *testing.T, outbox core.Outbox, consumer, topic string) {
+	t.Helper()
+	message := claimOne(t, outbox, consumer, topic)
+	if _, err := outbox.Ack(context.Background(), consumer, message.ID); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -293,10 +586,15 @@ func strconvForTest(value int) string { return strconv.Itoa(value) }
 
 func enqueueAlert(t *testing.T, f *fixture, key string, event alertEvent) {
 	t.Helper()
+	enqueueRaw(t, f, alertTopic("ops"), key, event)
+}
+
+func enqueueRaw(t *testing.T, f *fixture, topic, key string, payload any) {
+	t.Helper()
 	if err := store.InTx(context.Background(), f.pool, func(tx pgx.Tx) error {
-		return f.outbox.Enqueue(context.Background(), tx, alertTopic("ops"), key, event)
+		return f.outbox.Enqueue(context.Background(), tx, topic, key, payload)
 	}); err != nil {
-		t.Fatalf("enqueue alert: %v", err)
+		t.Fatalf("enqueue %s: %v", topic, err)
 	}
 }
 
@@ -321,7 +619,7 @@ func assertPublishedNotification(
 		t.Fatalf("notification has additional properties: %s", body)
 	}
 	var notification Notification
-	if err := decodeStrict(body, &notification); err != nil {
+	if err := decodePayload(body, &notification); err != nil {
 		t.Fatalf("decode notification: %v", err)
 	}
 	if notification.Version != 1 || notification.Transition != transition || notification.DataSource != source {
@@ -410,6 +708,114 @@ func TestWebhookOutcomeRulesAndRedirects(t *testing.T) {
 	}
 }
 
+type brokenResponseBody struct {
+	sent bool
+}
+
+func (body *brokenResponseBody) Read(buffer []byte) (int, error) {
+	if body.sent {
+		return 0, io.ErrUnexpectedEOF
+	}
+	body.sent = true
+	return copy(buffer, "short"), nil
+}
+
+func (*brokenResponseBody) Close() error { return nil }
+
+type countingResponseBody struct {
+	read int64
+}
+
+func (body *countingResponseBody) Read(buffer []byte) (int, error) {
+	for index := range buffer {
+		buffer[index] = 'x'
+	}
+	body.read += int64(len(buffer))
+	return len(buffer), nil
+}
+
+func (*countingResponseBody) Close() error { return nil }
+
+func TestWebhookStatusAloneDecidesOutcomeAndBodyReadIsBounded(t *testing.T) {
+	f := newFixture(t, []Channel{{Name: "ops", Type: ChannelWebhook, URL: Secret("http://127.0.0.1:1")}}, nil)
+	channel := f.service.channels[0]
+	message := core.OutboxMessage{Topic: alertTopic("ops"), Key: "status"}
+	notification := sampleNotification()
+	for _, test := range []struct {
+		status int
+		want   deliveryResult
+	}{
+		{status: http.StatusOK, want: resultOK},
+		{status: http.StatusBadRequest, want: resultPermanent},
+	} {
+		f.service.client.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: test.status,
+				Header:     make(http.Header),
+				Body:       &brokenResponseBody{},
+			}, nil
+		})
+		if got := f.service.deliver(context.Background(), channel, message, notification); got.result != test.want {
+			t.Fatalf("status %d with broken body result = %v, want %v", test.status, got.result, test.want)
+		}
+	}
+
+	body := &countingResponseBody{}
+	f.service.client.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body}, nil
+	})
+	if got := f.service.deliver(context.Background(), channel, message, notification); got.result != resultOK {
+		t.Fatalf("bounded response result = %v", got.result)
+	}
+	if body.read != f.service.config.MaxResponseBytes {
+		t.Fatalf("response body bytes read = %d, want bound %d", body.read, f.service.config.MaxResponseBytes)
+	}
+}
+
+func TestNonResolvedNotificationAlwaysHasNullResolution(t *testing.T) {
+	resolution := core.ResolutionCleared
+	incident := sampleNotification().Incident
+	incident.Resolution = &resolution
+	for _, transition := range []core.IncidentTransition{core.IncidentOpened, core.IncidentEscalated} {
+		notification := newNotification(alertEvent{
+			IncidentID: 1, Transition: transition, Severity: core.SeverityWarning, TransitionAt: deliveryTestStart,
+		}, incident)
+		if notification.Resolution != nil {
+			t.Fatalf("%s notification resolution = %q", transition, *notification.Resolution)
+		}
+	}
+}
+
+func TestRetryAfterIsCappedInBothForms(t *testing.T) {
+	maximum := 30 * time.Second
+	for _, value := range []string{"999999999", "9223372036854775807"} {
+		if got := parseRetryAfter(value, deliveryTestStart, maximum); got != maximum {
+			t.Fatalf("large seconds Retry-After %q = %s, want %s", value, got, maximum)
+		}
+	}
+	farFuture := deliveryTestStart.Add(365 * 24 * time.Hour).Format(http.TimeFormat)
+	if got := parseRetryAfter(farFuture, deliveryTestStart, maximum); got != maximum {
+		t.Fatalf("far-future date Retry-After = %s, want %s", got, maximum)
+	}
+}
+
+func TestBackoffUsesInclusiveSpecifiedBound(t *testing.T) {
+	f := newFixture(t, nil, nil)
+	f.service.config.BaseBackoff = time.Nanosecond
+	f.service.config.MaxBackoff = 10 * time.Nanosecond
+	seenMaximum := false
+	for range 100 {
+		delay := f.service.backoff(1)
+		if delay < 0 || delay > 2*time.Nanosecond {
+			t.Fatalf("attempt-one backoff = %s", delay)
+		}
+		seenMaximum = seenMaximum || delay == 2*time.Nanosecond
+	}
+	if !seenMaximum {
+		t.Fatalf("inclusive backoff never produced its upper bound")
+	}
+}
+
 func strconvParseTest(value string) (int, error) {
 	var result int
 	_, err := fmtSscanTest(value, &result)
@@ -460,13 +866,13 @@ func TestRetrySchedulingRetryAfterAndBurial(t *testing.T) {
 	event := alertEvent{IncidentID: id, Transition: core.IncidentOpened, Severity: core.SeverityWarning, TransitionAt: f.clock.Now()}
 	enqueueAlert(t, f, "retry", event)
 	message := claimOne(t, f.outbox, "retry-sender", alertTopic("ops"))
-	expectedRandom := newTestRandom().Int64N(int64(testConfig().BaseBackoff))
+	expectedRandom := newTestRandom().Int64N(int64(2*testConfig().BaseBackoff) + 1)
 	if err := f.service.send(context.Background(), "retry-sender", channel, message); err != nil {
 		t.Fatal(err)
 	}
 	assertOutboxState(t, f.pool, "retry", false, f.clock.Now().Add(time.Duration(expectedRandom)), "HTTP 500")
 
-	f.clock.Advance(testConfig().BaseBackoff)
+	f.clock.Advance(time.Duration(expectedRandom))
 	seconds := "12"
 	retryAfter.Store(&seconds)
 	message = claimOne(t, f.outbox, "retry-sender", alertTopic("ops"))
@@ -624,6 +1030,37 @@ func TestSecretRedactsEverySupportedRepresentation(t *testing.T) {
 	}
 }
 
+func TestDefaultConstantsAndPerRunConsumerTokens(t *testing.T) {
+	pool := testkit.NewDB(t)
+	clock := testkit.NewClock(deliveryTestStart)
+	outbox := coord.NewOutbox(pool, clock, nil)
+	config := Config{
+		ConsumerPrefix:    "default-test",
+		OutboxVisibility:  time.Minute,
+		DeliveryTimeout:   10 * time.Second,
+		OutboxMaxAttempts: 3,
+	}
+	if err := config.Validate(); err != nil {
+		t.Fatalf("zero constant overrides should validate: %v", err)
+	}
+	first, err := New(pool, outbox, nil, config, clock, newTestRandom(), nil, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := New(pool, outbox, nil, config, clock, newTestRandom(), nil, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.config.PollInterval != PollInterval || first.config.BaseBackoff != BaseBackoff ||
+		first.config.MaxBackoff != MaxBackoff || first.config.MaxResponseBytes != MaxResponseBytes {
+		t.Fatalf("constant defaults were not applied: %+v", first.config)
+	}
+	if len(first.config.ConsumerToken) != 16 || len(second.config.ConsumerToken) != 16 ||
+		first.consumerName("router") == second.consumerName("router") {
+		t.Fatalf("independent workers did not receive distinct 16-digit tokens")
+	}
+}
+
 func TestLogChannelWritesOneStructuredLineAtSeverity(t *testing.T) {
 	var output bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&output, nil))
@@ -683,6 +1120,84 @@ func TestClaimsDoNotOverlapAndCanceledDeliveryRemainsVisibleLater(t *testing.T) 
 	other = []core.OutboxMessage{claimOne(t, f.outbox, "sender-two", alertTopic("ops"))}
 	if other[0].Key != "claim" {
 		t.Fatalf("reclaimed key = %q", other[0].Key)
+	}
+}
+
+type cancelOnCloseBody struct {
+	cancel context.CancelFunc
+}
+
+func (*cancelOnCloseBody) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (body *cancelOnCloseBody) Close() error {
+	body.cancel()
+	return nil
+}
+
+func TestCompletedDeliveryRecordsOutcomeAfterShutdown(t *testing.T) {
+	f := newFixture(t, []Channel{{Name: "ops", Type: ChannelWebhook, URL: Secret("http://127.0.0.1:1")}}, nil)
+	id := openIncident(t, f, incidentValue("outcome-context", core.SeverityInfo, core.DataLive, f.clock.Now()))
+	enqueueAlert(t, f, "outcome-context", alertEvent{
+		IncidentID: id, Transition: core.IncidentOpened, Severity: core.SeverityInfo, TransitionAt: f.clock.Now(),
+	})
+	message := claimOne(t, f.outbox, "outcome-sender", alertTopic("ops"))
+	ctx, cancel := context.WithCancel(context.Background())
+	observer := &outcomeContextOutbox{Outbox: f.outbox}
+	f.service.outbox = observer
+	f.service.client.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusNoContent,
+			Header:     make(http.Header),
+			Body:       &cancelOnCloseBody{cancel: cancel},
+		}, nil
+	})
+	if err := f.service.send(ctx, "outcome-sender", f.service.channels[0], message); err != nil {
+		t.Fatal(err)
+	}
+	if !observer.active || !observer.deadline {
+		t.Fatalf("outcome context active=%v deadline=%v", observer.active, observer.deadline)
+	}
+	var delivered bool
+	if err := f.pool.QueryRow(context.Background(), `SELECT delivered_at IS NOT NULL FROM outbox WHERE topic = 'alert/ops' AND dedup_key = 'outcome-context'`).Scan(&delivered); err != nil {
+		t.Fatal(err)
+	}
+	if !delivered {
+		t.Fatalf("completed delivery was not acknowledged after shutdown")
+	}
+}
+
+func TestAttemptDeadlineRetriesAndClaimLossIsNotAnError(t *testing.T) {
+	f := newFixture(t, []Channel{{Name: "ops", Type: ChannelWebhook, URL: Secret("http://127.0.0.1:1")}}, nil)
+	f.service.config.DeliveryTimeout = 20 * time.Millisecond
+	id := openIncident(t, f, incidentValue("attempt-timeout", core.SeverityInfo, core.DataLive, f.clock.Now()))
+	enqueueAlert(t, f, "attempt-timeout", alertEvent{
+		IncidentID: id, Transition: core.IncidentOpened, Severity: core.SeverityInfo, TransitionAt: f.clock.Now(),
+	})
+	message := claimOne(t, f.outbox, "timeout-sender", alertTopic("ops"))
+	deadlineSeen := false
+	f.service.client.Transport = roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		_, deadlineSeen = request.Context().Deadline()
+		<-request.Context().Done()
+		return nil, request.Context().Err()
+	})
+	if err := f.service.send(context.Background(), "timeout-sender", f.service.channels[0], message); err != nil {
+		t.Fatal(err)
+	}
+	if !deadlineSeen {
+		t.Fatalf("request did not inherit the claim-scoped attempt deadline")
+	}
+	assertOutboxState(t, f.pool, "attempt-timeout", false, time.Time{}, "delivery timed out")
+
+	var logs bytes.Buffer
+	f.service.logger = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	f.service.outbox = &claimLostOutbox{Outbox: f.outbox}
+	if err := f.service.recordOutcome(context.Background(), "lost", "ops", core.OutboxMessage{ID: 999}, attemptResult{
+		result: resultPermanent, reason: "permanent",
+	}); err != nil {
+		t.Fatalf("claim loss returned an error: %v", err)
+	}
+	if !strings.Contains(logs.String(), "claim lost") || strings.Contains(logs.String(), "database operation failed") {
+		t.Fatalf("claim loss log = %s", logs.String())
 	}
 }
 

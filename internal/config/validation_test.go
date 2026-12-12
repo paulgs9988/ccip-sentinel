@@ -418,6 +418,23 @@ func TestDefaultsAndDerivedFinalityFloor(t *testing.T) {
 	}
 }
 
+func TestWebhookSigningSecretEnvironmentVariableMustNotBeEmpty(t *testing.T) {
+	t.Parallel()
+	data := validConfig + `alert:
+  channels:
+    - {name: ops, type: webhook, urlEnv: HOOK, secretEnv: SIGN}
+`
+	env := testEnv(map[string]string{
+		"DB":   "postgres://db.invalid/x",
+		"HOOK": "https://hooks.invalid/x",
+		"SIGN": "",
+	})
+	_, err := Parse([]byte(data), env)
+	if err == nil || !strings.Contains(err.Error(), "alert.channels[0].secretEnv: environment variable is empty") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
 func TestMappingRejectsUnknownChainAndMapsFlags(t *testing.T) {
 	t.Parallel()
 	data := strings.Replace(validConfig, "finality: {mode: tag}", "finality: {mode: depth, depth: 1}", 1)

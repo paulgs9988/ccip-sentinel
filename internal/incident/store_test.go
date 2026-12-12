@@ -2,6 +2,7 @@ package incident
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -547,6 +548,52 @@ func TestRefreshReplacesSeverityAndEvidence(t *testing.T) {
 	}
 	if severity != incident.Severity || len(evidence) != 2 || evidence[0] != incident.Evidence[0] || evidence[1] != incident.Evidence[1] {
 		t.Fatalf("refreshed severity=%s evidence=%+v", severity, evidence)
+	}
+}
+
+func TestRefreshTracksPeakSeverity(t *testing.T) {
+	tests := []struct {
+		name       string
+		severities []core.Severity
+		want       core.Severity
+		wantPeak   sql.NullString
+	}{
+		{
+			name: "fall", severities: []core.Severity{core.SeverityCritical, core.SeverityWarning},
+			want: core.SeverityWarning, wantPeak: sql.NullString{String: string(core.SeverityCritical), Valid: true},
+		},
+		{
+			name: "fall and rise again", severities: []core.Severity{core.SeverityCritical, core.SeverityInfo, core.SeverityWarning},
+			want: core.SeverityWarning, wantPeak: sql.NullString{String: string(core.SeverityCritical), Valid: true},
+		},
+		{
+			name: "rise only", severities: []core.Severity{core.SeverityWarning, core.SeverityCritical},
+			want: core.SeverityCritical,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store, pool, clock := newTestStore(t)
+			value := testIncident(clock.Now())
+			value.Key = test.name
+			value.Severity = test.severities[0]
+			id, _ := openIncident(t, store, pool, value)
+			for _, severity := range test.severities[1:] {
+				clock.Advance(time.Minute)
+				value.Severity = severity
+				value.At = clock.Now()
+				openIncident(t, store, pool, value)
+			}
+			var severity core.Severity
+			var peak sql.NullString
+			if err := pool.QueryRow(context.Background(), `
+SELECT severity, peak_severity FROM incidents WHERE id = $1`, id).Scan(&severity, &peak); err != nil {
+				t.Fatal(err)
+			}
+			if severity != test.want || peak != test.wantPeak {
+				t.Fatalf("severity=%s peak=%+v, want severity=%s peak=%+v", severity, peak, test.want, test.wantPeak)
+			}
+		})
 	}
 }
 

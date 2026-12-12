@@ -4,6 +4,7 @@ package incident
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,16 +47,18 @@ func (s *Store) Open(ctx context.Context, tx pgx.Tx, incident core.Incident) (in
 	for {
 		var id int64
 		var previous core.Severity
+		var storedPeak sql.NullString
 		err := tx.QueryRow(ctx, `
-SELECT id, severity
+SELECT id, severity, peak_severity
 FROM incidents
 WHERE kind = $1 AND dedup_key = $2 AND status = 'open'
-FOR UPDATE`, incident.Kind, incident.Key).Scan(&id, &previous)
+FOR UPDATE`, incident.Kind, incident.Key).Scan(&id, &previous, &storedPeak)
 		if err == nil {
+			peak := peakSeverity(previous, storedPeak, incident.Severity)
 			_, err = tx.Exec(ctx, `
 UPDATE incidents
-SET severity = $2, title = $3, summary = $4, evidence = $5, updated_at = $6
-WHERE id = $1`, id, incident.Severity, incident.Title, incident.Summary, encodedEvidence, incident.At)
+SET severity = $2, peak_severity = $3, title = $4, summary = $5, evidence = $6, updated_at = $7
+WHERE id = $1`, id, incident.Severity, peak, incident.Title, incident.Summary, encodedEvidence, incident.At)
 			if err != nil {
 				return 0, false, store.Classify(err)
 			}
@@ -114,6 +117,17 @@ RETURNING id`, incident.Kind, incident.Key, incident.Severity, incident.Title,
 		}
 		return id, true, nil
 	}
+}
+
+func peakSeverity(previous core.Severity, stored sql.NullString, current core.Severity) any {
+	highest := previous
+	if stored.Valid && severityRank(core.Severity(stored.String)) > severityRank(highest) {
+		highest = core.Severity(stored.String)
+	}
+	if severityRank(current) >= severityRank(highest) {
+		return nil
+	}
+	return highest
 }
 
 // Resolve closes the open incident, records why, and enqueues the transition

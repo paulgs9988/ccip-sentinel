@@ -3,6 +3,8 @@
 package delivery
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -11,6 +13,17 @@ import (
 	"time"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
+)
+
+const (
+	// PollInterval is how long an idle worker waits before claiming again.
+	PollInterval = 2 * time.Second
+	// BaseBackoff is the first factor in full-jitter delivery retry delays.
+	BaseBackoff = 2 * time.Second
+	// MaxBackoff caps full-jitter delays and Retry-After values.
+	MaxBackoff = 10 * time.Minute
+	// MaxResponseBytes bounds how much of a webhook response body is read.
+	MaxResponseBytes int64 = 64 << 10
 )
 
 // Secret is a resolved secret value. Its formatting and logging methods never
@@ -53,7 +66,10 @@ type Channel struct {
 // Config controls delivery worker timing and resource bounds. Values are
 // explicit because every wait and I/O bound is part of process wiring.
 type Config struct {
-	ConsumerPrefix    string
+	ConsumerPrefix string
+	// ConsumerToken distinguishes this process run. When empty, New draws a
+	// fresh 16-hex-digit token from crypto/rand.
+	ConsumerToken     string
 	PollInterval      time.Duration
 	OutboxVisibility  time.Duration
 	DeliveryTimeout   time.Duration
@@ -65,6 +81,7 @@ type Config struct {
 
 // Validate checks worker timing and resource bounds.
 func (c Config) Validate() error {
+	c = c.withDefaults()
 	if strings.TrimSpace(c.ConsumerPrefix) == "" {
 		return fmt.Errorf("alert delivery: consumer prefix is required")
 	}
@@ -89,6 +106,34 @@ func (c Config) Validate() error {
 	if c.MaxResponseBytes <= 0 {
 		return fmt.Errorf("alert delivery: maximum response bytes must be positive")
 	}
+	return nil
+}
+
+func (c Config) withDefaults() Config {
+	if c.PollInterval == 0 {
+		c.PollInterval = PollInterval
+	}
+	if c.BaseBackoff == 0 {
+		c.BaseBackoff = BaseBackoff
+	}
+	if c.MaxBackoff == 0 {
+		c.MaxBackoff = MaxBackoff
+	}
+	if c.MaxResponseBytes == 0 {
+		c.MaxResponseBytes = MaxResponseBytes
+	}
+	return c
+}
+
+func (c *Config) ensureConsumerToken() error {
+	if c.ConsumerToken != "" {
+		return nil
+	}
+	var token [8]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return fmt.Errorf("alert delivery: create consumer token: %w", err)
+	}
+	c.ConsumerToken = hex.EncodeToString(token[:])
 	return nil
 }
 

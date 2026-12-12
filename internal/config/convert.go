@@ -436,6 +436,8 @@ func convertChannel(raw *rawChannel, index int, env Env, errs *errorList) Channe
 		out.Secret = secret(value, ok)
 		if !ok {
 			errs.at(path+".secretEnv", "environment variable is not set")
+		} else if value == "" {
+			errs.at(path+".secretEnv", "environment variable is empty")
 		}
 	}
 	if out.Type == "webhook" && raw.URLEnv == nil {
