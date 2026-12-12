@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -26,7 +27,7 @@ func TestSyncConfiguredChainsReconcilesEveryRowAndOnlyTouchesChangedRows(t *test
 	testkit.SeedChain(t, pool, registrySeed(registryConfig(4, 104, "four"), before, false))
 	testkit.SeedChain(t, pool, registrySeed(registryConfig(5, 105, "five"), before, false))
 
-	one := registryConfig(1, 101, "one-renamed")
+	one := registryConfig(1, 101, "one")
 	one.DisplayName = "One Renamed"
 	one.NetworkType = NetworkLocal
 	one.DataSource = core.DataSimulated
@@ -45,7 +46,7 @@ func TestSyncConfiguredChainsReconcilesEveryRowAndOnlyTouchesChangedRows(t *test
 			t.Fatalf("changes[%d] = %#v, want chain %d kind %q", i, changes[i], i+1, want)
 		}
 	}
-	if !slices.Contains(changes[0].Fields, "enabled") || !slices.Contains(changes[0].Fields, "name") ||
+	if !slices.Contains(changes[0].Fields, "enabled") ||
 		!slices.Contains(changes[0].Fields, "network_type") || !slices.Contains(changes[0].Fields, "data_source") {
 		t.Fatalf("enabled chain fields = %v, want enabled and mutable metadata", changes[0].Fields)
 	}
@@ -85,6 +86,7 @@ func TestSyncConfiguredChainsRefusesIdentityAndFinalityChangesAtomically(t *test
 	before := tableJSON(t, pool, `SELECT * FROM chains ORDER BY chain_id`)
 
 	changed := stored
+	changed.Name = "one-renamed"
 	changed.Selector = 999
 	changed.DisplayName = "Would Be Written"
 	changed.Finality = core.FinalityPolicy{Mode: core.FinalityByDepth, Depth: 3, SafeTag: true}
@@ -94,7 +96,8 @@ func TestSyncConfiguredChainsRefusesIdentityAndFinalityChangesAtomically(t *test
 		t.Fatalf("SyncConfiguredChains() error = %v, want KindInvalidRequest", err)
 	}
 	for _, fragment := range []string{
-		`chain "one" (id 1)`, "selector stored=101 configured=999",
+		`chain "one-renamed" (id 1)`, `name stored="one" configured="one-renamed"`,
+		"selector stored=101 configured=999",
 		`finality mode stored="tag" configured="depth"`, "finality depth stored=0 configured=3",
 		"finality tag offset stored=2 configured=0", "safe tag stored=false configured=true",
 	} {
@@ -113,6 +116,7 @@ func TestSyncConfiguredChainsStoresAcceptedIdentityAndFinalityChanges(t *testing
 	stored.Finality = core.FinalityPolicy{Mode: core.FinalityByTag, TagOffset: 2}
 	testkit.SeedChain(t, pool, registrySeed(stored, storeTestTime, false))
 	changed := stored
+	changed.Name = "one-renamed"
 	changed.Selector = 999
 	changed.Finality = core.FinalityPolicy{Mode: core.FinalityByDepth, Depth: 3, SafeTag: true}
 	at := storeTestTime.Add(time.Hour)
@@ -181,6 +185,39 @@ func TestSyncConfiguredChainsRejectsConflictsWithRetainedDisabledRows(t *testing
 	}
 }
 
+func TestSyncConfiguredChainsRefusesStoredNameAndSelectorExchangesBeforeWriting(t *testing.T) {
+	for _, field := range []string{"names", "selectors"} {
+		for _, accept := range []bool{false, true} {
+			t.Run(field+fmt.Sprintf("/accept_%t", accept), func(t *testing.T) {
+				pool := testkit.NewDB(t)
+				one := registryConfig(1, 101, "a")
+				two := registryConfig(2, 102, "b")
+				testkit.SeedChain(t, pool, registrySeed(one, storeTestTime, false))
+				testkit.SeedChain(t, pool, registrySeed(two, storeTestTime, false))
+				before := tableJSON(t, pool, `SELECT * FROM chains ORDER BY chain_id`)
+				if field == "names" {
+					one.Name, two.Name = two.Name, one.Name
+				} else {
+					one.Selector, two.Selector = two.Selector, one.Selector
+				}
+
+				err := syncRegistryError(pool, []ConfiguredChain{one, two}, accept, storeTestTime.Add(time.Hour))
+				if core.KindOf(err) != core.KindInvalidRequest {
+					t.Fatalf("SyncConfiguredChains() error = %v, want KindInvalidRequest", err)
+				}
+				for _, fragment := range []string{`"a"`, `"b"`, field, "two steps"} {
+					if !strings.Contains(err.Error(), fragment) {
+						t.Errorf("error %q does not contain %q", err, fragment)
+					}
+				}
+				if after := tableJSON(t, pool, `SELECT * FROM chains ORDER BY chain_id`); after != before {
+					t.Fatalf("rejected exchange wrote rows\nbefore: %s\nafter:  %s", before, after)
+				}
+			})
+		}
+	}
+}
+
 func TestSyncConfiguredChainsIsIdempotentIncludingUpdatedAt(t *testing.T) {
 	pool := testkit.NewDB(t)
 	configured := []ConfiguredChain{registryConfig(1, 101, "one"), registryConfig(2, 102, "two")}
@@ -245,6 +282,55 @@ func TestSyncConfiguredChainsConcurrentIdenticalCallsBothSucceed(t *testing.T) {
 	}
 	if got := countRows(t, pool, `SELECT count(*) FROM chains`); got != 2 {
 		t.Fatalf("stored chain count = %d, want 2", got)
+	}
+}
+
+func TestSyncConfiguredChainsOverlappingCallsSerialize(t *testing.T) {
+	pool := testkit.NewDB(t)
+	configured := []ConfiguredChain{registryConfig(1, 101, "one"), registryConfig(2, 102, "two")}
+	tx1, err := pool.Begin(context.Background())
+	if err != nil {
+		t.Fatalf("begin first transaction: %v", err)
+	}
+	defer func() { _ = tx1.Rollback(context.Background()) }()
+	first, err := SyncConfiguredChains(context.Background(), tx1, configured, false, storeTestTime)
+	if err != nil || !allRegistryChangesAre(first, ChainInserted) {
+		t.Fatalf("first SyncConfiguredChains() = %#v, %v; want inserted rows", first, err)
+	}
+
+	type result struct {
+		changes []ChainChange
+		err     error
+	}
+	pid := make(chan int32, 1)
+	done := make(chan result, 1)
+	go func() {
+		tx2, beginErr := pool.Begin(context.Background())
+		if beginErr != nil {
+			done <- result{err: beginErr}
+			return
+		}
+		defer func() { _ = tx2.Rollback(context.Background()) }()
+		var backendPID int32
+		if scanErr := tx2.QueryRow(context.Background(), `SELECT pg_backend_pid()`).Scan(&backendPID); scanErr != nil {
+			done <- result{err: scanErr}
+			return
+		}
+		pid <- backendPID
+		changes, syncErr := SyncConfiguredChains(context.Background(), tx2, configured, false, storeTestTime)
+		if syncErr == nil {
+			syncErr = tx2.Commit(context.Background())
+		}
+		done <- result{changes: changes, err: syncErr}
+	}()
+	backendPID := <-pid
+	assertBackendWaitingForAdvisoryLock(t, pool, backendPID)
+	if err := tx1.Commit(context.Background()); err != nil {
+		t.Fatalf("commit first transaction: %v", err)
+	}
+	second := <-done
+	if second.err != nil || !allRegistryChangesAre(second.changes, ChainUnchanged) {
+		t.Fatalf("second SyncConfiguredChains() = %#v, %v; want unchanged rows", second.changes, second.err)
 	}
 }
 
@@ -319,7 +405,7 @@ func TestSyncConfiguredChainsKeyUpdatesWaitForForeignKeyKeyShare(t *testing.T) {
 		accept bool
 	}{
 		{name: "selector", accept: true, change: func(chain *ConfiguredChain) { chain.Selector = 999 }},
-		{name: "name", change: func(chain *ConfiguredChain) { chain.Name = "one-renamed" }},
+		{name: "name", accept: true, change: func(chain *ConfiguredChain) { chain.Name = "one-renamed" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pool := testkit.NewDB(t)
@@ -347,6 +433,27 @@ func TestSyncConfiguredChainsKeyUpdatesWaitForForeignKeyKeyShare(t *testing.T) {
 			}
 		})
 	}
+}
+
+func assertBackendWaitingForAdvisoryLock(t *testing.T, pool *pgxpool.Pool, pid int32) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for ctx.Err() == nil {
+		var waitType, waitEvent *string
+		err := pool.QueryRow(ctx, `SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE pid=$1`, pid).
+			Scan(&waitType, &waitEvent)
+		if err != nil {
+			t.Fatalf("inspect second synchronization: %v", err)
+		}
+		if waitType != nil && *waitType == "Lock" {
+			if waitEvent == nil || *waitEvent != "advisory" {
+				t.Fatalf("second synchronization waits on %v/%v, want Lock/advisory", waitType, waitEvent)
+			}
+			return
+		}
+	}
+	t.Fatal("second synchronization did not wait for the registry advisory lock")
 }
 
 type registryRow struct {

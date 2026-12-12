@@ -30,6 +30,7 @@ type stateCollector struct {
 	verified          *prometheus.Desc
 	headTimestamp     *prometheus.Desc
 	status            *prometheus.Desc
+	info              *prometheus.Desc
 	invalidMetricDesc *prometheus.Desc
 }
 
@@ -49,6 +50,8 @@ func newStateCollector(pool *pgxpool.Pool) *stateCollector {
 			[]string{"chain"}, nil),
 		status: prometheus.NewDesc(
 			"sentinel_chain_status", "Whether the chain is in each ingestion status.", []string{"chain", "status"}, nil),
+		info: prometheus.NewDesc(
+			"sentinel_chain_info", "Configured enabled chain information.", []string{"chain", "data_source"}, nil),
 		invalidMetricDesc: prometheus.NewDesc(
 			"sentinel_chain_state_collection_error", "Error collecting committed chain state.", nil, nil),
 	}
@@ -68,6 +71,7 @@ func (c *stateCollector) Describe(descs chan<- *prometheus.Desc) {
 	descs <- c.verified
 	descs <- c.headTimestamp
 	descs <- c.status
+	descs <- c.info
 }
 
 func (c *stateCollector) Collect(metrics chan<- prometheus.Metric) {
@@ -75,10 +79,10 @@ func (c *stateCollector) Collect(metrics chan<- prometheus.Metric) {
 	defer cancel()
 
 	rows, err := c.pool.Query(ctx, `SELECT
-c.name, cs.status, cs.head_number, cs.head_time,
+c.name, c.data_source, c.enabled, cs.status, cs.head_number, cs.head_time,
 cs.safe_number, cs.finalized_number, cs.verified_number
-FROM chain_state cs
-JOIN chains c ON c.chain_id = cs.chain_id
+FROM chains c
+LEFT JOIN chain_state cs ON cs.chain_id = c.chain_id
 ORDER BY c.name`)
 	if err != nil {
 		metrics <- prometheus.NewInvalidMetric(c.invalidMetricDesc, fmt.Errorf("query chain state: %w", err))
@@ -87,12 +91,20 @@ ORDER BY c.name`)
 	defer rows.Close()
 
 	for rows.Next() {
-		var name, status string
+		var name, dataSource string
+		var enabled bool
+		var status pgtype.Text
 		var head, safe, finalized, verified pgtype.Int8
 		var headTime pgtype.Timestamptz
-		if err := rows.Scan(&name, &status, &head, &headTime, &safe, &finalized, &verified); err != nil {
+		if err := rows.Scan(&name, &dataSource, &enabled, &status, &head, &headTime, &safe, &finalized, &verified); err != nil {
 			metrics <- prometheus.NewInvalidMetric(c.invalidMetricDesc, fmt.Errorf("scan chain state: %w", err))
 			return
+		}
+		if enabled {
+			metrics <- prometheus.MustNewConstMetric(c.info, prometheus.GaugeValue, 1, name, dataSource)
+		}
+		if !status.Valid {
+			continue
 		}
 		collectOptionalBlock(metrics, c.head, name, head)
 		collectOptionalBlock(metrics, c.safe, name, safe)
@@ -104,7 +116,7 @@ ORDER BY c.name`)
 		}
 		for _, candidate := range chainStatuses {
 			value := 0.0
-			if status == string(candidate) {
+			if status.String == string(candidate) {
 				value = 1
 			}
 			metrics <- prometheus.MustNewConstMetric(c.status, prometheus.GaugeValue, value, name, string(candidate))

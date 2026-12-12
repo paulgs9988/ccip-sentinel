@@ -311,6 +311,105 @@ func TestViewAcceptsContradictoryFinalizedTagAtHeightWithoutStoredBlock(t *testi
 	}
 }
 
+func TestViewRejectsFinalizedContradictionBelowStepSevenAncestor(t *testing.T) {
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+	headers := mineHeaders(f.chain, 10)
+	recordPosition(t, f, headers[10], headers[2], nil)
+	appendWindow(t, f, headers[5], headers[8], headers[10])
+	f.chain.Reorg(1, emptyBlocks(1)...)
+	base := f.chain.Client()
+	contradictory := headers[5]
+	contradictory.Hash[0] ^= 0xff
+	client := &overriddenClient{ChainClient: base}
+	client.byTag = func(ctx context.Context, tag core.BlockTag) (core.Header, error) {
+		if tag == core.TagFinalized {
+			return contradictory, nil
+		}
+		return base.HeaderByTag(ctx, tag)
+	}
+
+	assertObserveKind(t, f.view, client, core.KindInconsistent)
+}
+
+func TestViewReorganizationThatBecameFinalRemainsOrdinary(t *testing.T) {
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+	headers := mineHeaders(f.chain, 10)
+	recordPosition(t, f, headers[10], headers[2], nil)
+	appendWindow(t, f, headers[8], headers[10])
+	f.chain.Reorg(3, emptyBlocks(3)...)
+	f.chain.SetFinalized(8)
+
+	observation := requireObservation(t, f.view, f.chain.Client())
+	assertReorg(t, observation.Reorg, headers[2].Ref(),
+		[]core.BlockRef{headers[8].Ref(), headers[10].Ref()}, 8)
+	if observation.Reorg.BeyondFinality {
+		t.Fatalf("reorganization = %#v, want ordinary reorganization", observation.Reorg)
+	}
+}
+
+func TestViewRejectsContradictoryFinalizedTagHeaderWithOffset(t *testing.T) {
+	policy := core.FinalityPolicy{Mode: core.FinalityByTag, TagOffset: 2}
+	f := newViewFixture(t, policy)
+	headers := mineHeaders(f.chain, 100)
+	recordPosition(t, f, headers[100], headers[2], nil)
+	appendWindow(t, f, headers[100])
+	base := f.chain.Client()
+	contradictory := headers[100]
+	contradictory.Hash[0] ^= 0xff
+	client := &overriddenClient{ChainClient: base}
+	client.byTag = func(ctx context.Context, tag core.BlockTag) (core.Header, error) {
+		if tag == core.TagFinalized {
+			return contradictory, nil
+		}
+		return base.HeaderByTag(ctx, tag)
+	}
+
+	assertObserveKind(t, f.view, client, core.KindInconsistent)
+}
+
+func TestViewFindsFinalizedContradictionNearBottomOfLargeWindowWithOneLookup(t *testing.T) {
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+	headers := mineHeaders(f.chain, 200)
+	recordPosition(t, f, headers[200], headers[2], nil)
+	appendWindow(t, f, headers[3:]...)
+	base := f.chain.Client()
+	contradictory := headers[10]
+	contradictory.Hash[0] ^= 0xff
+	client := &overriddenClient{ChainClient: base}
+	client.byTag = func(ctx context.Context, tag core.BlockTag) (core.Header, error) {
+		if tag == core.TagFinalized {
+			return contradictory, nil
+		}
+		return base.HeaderByTag(ctx, tag)
+	}
+	window := &trackingDescendingWindow{BlockWindow: f.store}
+	f.view.window = window
+
+	assertObserveKind(t, f.view, client, core.KindInconsistent)
+	if !slices.Equal(window.calls, []descendingCall{{below: 11, limit: 1}}) {
+		t.Fatalf("Descending calls = %#v, want one exact-height lookup", window.calls)
+	}
+}
+
+func TestViewRejectsStoredFinalizedContradictionUnderDepthPolicy(t *testing.T) {
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByDepth, Depth: 2})
+	headers := mineHeaders(f.chain, 10)
+	recordPosition(t, f, headers[10], headers[2], nil)
+	appendWindow(t, f, headers[8], headers[10])
+	base := f.chain.Client()
+	contradictory := headers[8]
+	contradictory.Hash[0] ^= 0xff
+	client := &overriddenClient{ChainClient: base}
+	client.byNumber = func(ctx context.Context, number uint64) (core.Header, error) {
+		if number == 8 {
+			return contradictory, nil
+		}
+		return base.HeaderByNumber(ctx, number)
+	}
+
+	assertObserveKind(t, f.view, client, core.KindInconsistent)
+}
+
 func TestViewReportsFinalReorganizationBeyondFinalityBeforePostMatchCheck(t *testing.T) {
 	t.Run("step_3_same_height", func(t *testing.T) {
 		f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
@@ -907,6 +1006,21 @@ type descendingCall struct {
 type recordingDescendingWindow struct {
 	headers []core.Header
 	calls   []descendingCall
+}
+
+type trackingDescendingWindow struct {
+	core.BlockWindow
+	calls []descendingCall
+}
+
+func (w *trackingDescendingWindow) Descending(
+	ctx context.Context,
+	chain core.ChainID,
+	below uint64,
+	limit int,
+) ([]core.Header, error) {
+	w.calls = append(w.calls, descendingCall{below: below, limit: limit})
+	return w.BlockWindow.Descending(ctx, chain, below, limit)
 }
 
 func (w *recordingDescendingWindow) Tip(context.Context, core.ChainID) (core.Header, bool, error) {

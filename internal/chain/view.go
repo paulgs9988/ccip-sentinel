@@ -123,7 +123,7 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 	if err := validateUpstreamHeader(head, nil); err != nil {
 		return core.Observation{}, err
 	}
-	reportedFinalized, err := v.readFinalized(ctx, client, head)
+	reportedFinalized, taggedFinalized, err := v.readFinalized(ctx, client, head)
 	if err != nil {
 		return core.Observation{}, err
 	}
@@ -241,7 +241,7 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 		return core.Observation{}, err
 	}
 	if upstreamComparison.Hash == comparison.Hash {
-		if err := v.checkMatchedFinalized(ctx, comparison, reportedFinalized); err != nil {
+		if err := v.checkMatchedFinalized(ctx, comparison.Ref(), reportedFinalized, taggedFinalized); err != nil {
 			return core.Observation{}, err
 		}
 		matched := comparison.Ref()
@@ -274,58 +274,58 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 	matched := &reorg.Ancestor
 	if reorg.BeyondFinality {
 		matched = nil
+	} else if err := v.checkMatchedFinalized(ctx, reorg.Ancestor, reportedFinalized, taggedFinalized); err != nil {
+		return core.Observation{}, err
 	}
 	v.restrictBehindFinalized(&observation, behind, reportedFinalized, recordedFinalized, matched)
 	return observation, nil
 }
 
 // checkMatchedFinalized applies the consistency check after section 6.3
-// steps 5 and 6. Once a stored block matched, every stored block beneath it
-// is on the chain served by number. A different hash from the finalized tag
-// at one of those stored heights therefore contradicts that match.
+// steps 5 to 7. Once a stored block matched, every stored block beneath it is
+// on the chain served by number. An answer used for finality with a different
+// hash at one of those stored heights therefore contradicts that match.
 func (v *View) checkMatchedFinalized(
 	ctx context.Context,
-	matched core.Header,
+	matched core.BlockRef,
 	reportedFinalized core.Header,
+	taggedFinalized *core.Header,
 ) error {
-	if reportedFinalized.Number > matched.Number {
-		return nil
+	if err := v.checkFinalityAnswer(ctx, matched, reportedFinalized); err != nil {
+		return err
 	}
-	if reportedFinalized.Number == matched.Number {
-		if reportedFinalized.Hash != matched.Hash {
-			return finalizedStoredMismatch(reportedFinalized, matched)
-		}
-		return nil
+	if taggedFinalized != nil && *taggedFinalized != reportedFinalized {
+		return v.checkFinalityAnswer(ctx, matched, *taggedFinalized)
 	}
-
-	below := matched.Number
-	for {
-		stored, err := v.window.Descending(ctx, v.chain, below, v.config.WalkBatchSize)
-		if err != nil {
-			return err
-		}
-		if err := validateStoredDescending(stored, below); err != nil {
-			return err
-		}
-		if len(stored) == 0 {
-			return nil
-		}
-		for _, header := range stored {
-			switch {
-			case header.Number == reportedFinalized.Number:
-				if header.Hash != reportedFinalized.Hash {
-					return finalizedStoredMismatch(reportedFinalized, header)
-				}
-				return nil
-			case header.Number < reportedFinalized.Number:
-				return nil
-			}
-		}
-		below = stored[len(stored)-1].Number
-	}
+	return nil
 }
 
-func finalizedStoredMismatch(reported, stored core.Header) error {
+func (v *View) checkFinalityAnswer(ctx context.Context, matched core.BlockRef, answer core.Header) error {
+	if answer.Number > matched.Number {
+		return nil
+	}
+	if answer.Number == matched.Number {
+		if answer.Hash != matched.Hash {
+			return finalizedStoredMismatch(answer, matched)
+		}
+		return nil
+	}
+
+	below := successor(answer.Number)
+	stored, err := v.window.Descending(ctx, v.chain, below, 1)
+	if err != nil {
+		return err
+	}
+	if err := validateStoredDescending(stored, below); err != nil {
+		return err
+	}
+	if len(stored) == 1 && stored[0].Number == answer.Number && stored[0].Hash != answer.Hash {
+		return finalizedStoredMismatch(answer, stored[0].Ref())
+	}
+	return nil
+}
+
+func finalizedStoredMismatch(reported core.Header, stored core.BlockRef) error {
 	return core.Errorf(core.KindInconsistent, "chain.view.observe",
 		"finalized tag and stored block disagree at height %d: finalized %s, stored %s",
 		reported.Number, reported.Hash, stored.Hash)
@@ -354,33 +354,36 @@ func (v *View) readFinalized(
 	ctx context.Context,
 	client core.ChainClient,
 	head core.Header,
-) (core.Header, error) {
+) (core.Header, *core.Header, error) {
 	var tagged core.Header
 	if v.policy.Mode == core.FinalityByTag {
 		var err error
 		tagged, err = client.HeaderByTag(ctx, core.TagFinalized)
 		if err != nil {
-			return core.Header{}, err
+			return core.Header{}, nil, err
 		}
 		if err := validateUpstreamHeader(tagged, nil); err != nil {
-			return core.Header{}, err
+			return core.Header{}, nil, err
 		}
 	}
 	target, err := finalizedHeight(v.policy, head.Number, tagged.Number)
 	if err != nil {
-		return core.Header{}, err
+		return core.Header{}, nil, err
 	}
 	if v.policy.Mode == core.FinalityByTag && v.policy.TagOffset == 0 {
-		return tagged, nil
+		return tagged, &tagged, nil
 	}
 	finalized, err := client.HeaderByNumber(ctx, target)
 	if err != nil {
-		return core.Header{}, err
+		return core.Header{}, nil, err
 	}
 	if err := validateUpstreamHeader(finalized, &target); err != nil {
-		return core.Header{}, err
+		return core.Header{}, nil, err
 	}
-	return finalized, nil
+	if v.policy.Mode == core.FinalityByTag {
+		return finalized, &tagged, nil
+	}
+	return finalized, nil, nil
 }
 
 // finalizedHeight is the finality rule from docs/spec/ARCHITECTURE.md section

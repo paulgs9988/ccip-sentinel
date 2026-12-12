@@ -40,16 +40,17 @@ type modelCoverage struct {
 	staleMatchBelow    int
 	lagged             int
 	frozen             int
+	contradictions     int
 }
 
 func (c modelCoverage) String() string {
-	return fmt.Sprintf("mined=%d random_reorgs=%d behind=%d behind_reorgs=%d shorter=%d fallback_R=%d empty=%d sparse=%d depth=%d safe=%d violations=%d(tag=%d recorded=%d fallback=%d stored=%d empty=%d) stale_finality=%d/%d/%d head_raised_final=%d head_raised_safe=%d safe_raised=%d lagged=%d frozen=%d",
+	return fmt.Sprintf("mined=%d random_reorgs=%d behind=%d behind_reorgs=%d shorter=%d fallback_R=%d empty=%d sparse=%d depth=%d safe=%d violations=%d(tag=%d recorded=%d fallback=%d stored=%d empty=%d) stale_finality=%d/%d/%d head_raised_final=%d head_raised_safe=%d safe_raised=%d lagged=%d frozen=%d contradictions=%d",
 		c.mined, c.randomReorgs, c.behindObservations, c.behindReorgs, c.shorterReorgs,
 		c.fallbacksToR, c.emptyWindows, c.sparseWindows, c.depthObservations,
 		c.safeObservations, c.finalityViolations, c.finalitySameTag, c.finalityRecorded,
 		c.finalityFallback, c.violationsStored, c.violationsEmpty, c.staleNoComparison,
 		c.staleMatchAbove, c.staleMatchBelow, c.headRaisedFinal,
-		c.headRaisedSafe, c.safeRaised, c.lagged, c.frozen)
+		c.headRaisedSafe, c.safeRaised, c.lagged, c.frozen, c.contradictions)
 }
 
 func (c *modelCoverage) add(other modelCoverage) {
@@ -77,6 +78,7 @@ func (c *modelCoverage) add(other modelCoverage) {
 	c.staleMatchBelow += other.staleMatchBelow
 	c.lagged += other.lagged
 	c.frozen += other.frozen
+	c.contradictions += other.contradictions
 }
 
 func TestViewModelOracleCoversSparseLaggedShorterDepthSafeAndFinalityCases(t *testing.T) {
@@ -115,6 +117,7 @@ func assertModelCoverage(t *testing.T, seed uint64, coverage modelCoverage) {
 		{"head raised to final", coverage.headRaisedFinal},
 		{"head raised to safe", coverage.headRaisedSafe}, {"safe raised to final", coverage.safeRaised},
 		{"lagging upstream", coverage.lagged}, {"frozen upstream", coverage.frozen},
+		{"contradicting finalized tag", coverage.contradictions},
 	}
 	var missing []string
 	for _, check := range checks {
@@ -242,6 +245,7 @@ func runModelSeed(t *testing.T, seed uint64, policy core.FinalityPolicy) modelCo
 		}
 
 		observationClient := modelObservationClient(t, client, step)
+		observationClient = generatedContradictoryFinalizedClient(t, observationClient, storedBefore, policy, step)
 		truth := captureModelTruth(t, f, observationClient, policy)
 		if truth.latest.Number < truth.reportedFinalized.Number {
 			coverage.headRaisedFinal++
@@ -255,6 +259,19 @@ func runModelSeed(t *testing.T, seed uint64, policy core.FinalityPolicy) modelCo
 		beforeBlocks := tableJSON(t, f.pool, `SELECT * FROM blocks WHERE chain_id=$1 ORDER BY number, hash`, f.chainID)
 		beforeState := tableJSON(t, f.pool, `SELECT * FROM chain_state WHERE chain_id=$1`, f.chainID)
 		observation, err := f.view.Observe(context.Background(), observationClient)
+		if truth.inconsistent {
+			if core.KindOf(err) != core.KindInconsistent {
+				t.Fatalf("seed %d step %d Observe error = %v, want KindInconsistent (%s)", seed, step, err, coverage.String())
+			}
+			coverage.contradictions++
+			afterBlocks := tableJSON(t, f.pool, `SELECT * FROM blocks WHERE chain_id=$1 ORDER BY number, hash`, f.chainID)
+			afterState := tableJSON(t, f.pool, `SELECT * FROM chain_state WHERE chain_id=$1`, f.chainID)
+			if beforeBlocks != afterBlocks || beforeState != afterState {
+				t.Fatalf("seed %d step %d refused observation wrote rows (%s)", seed, step, coverage.String())
+			}
+			f.clock.Advance(time.Second)
+			continue
+		}
 		if err != nil {
 			t.Fatalf("seed %d step %d Observe (%s): %v", seed, step, coverage.String(), err)
 		}
@@ -288,6 +305,7 @@ func runModelSeed(t *testing.T, seed uint64, policy core.FinalityPolicy) modelCo
 type modelTruth struct {
 	latest             core.Header
 	reportedFinalized  core.Header
+	taggedFinalized    *core.Header
 	monotonicFinalized core.Header
 	finalized          core.Header
 	safe               *core.Header
@@ -300,6 +318,51 @@ type modelTruth struct {
 	matched            *core.BlockRef
 	reorg              *core.Reorg
 	inconsistent       bool
+}
+
+func generatedContradictoryFinalizedClient(
+	t *testing.T,
+	client core.ChainClient,
+	stored []core.Header,
+	policy core.FinalityPolicy,
+	step int,
+) core.ChainClient {
+	t.Helper()
+	if policy.Mode != core.FinalityByTag || step%47 != 17 || len(stored) == 0 {
+		return client
+	}
+	ctx := context.Background()
+	latest, err := client.HeaderByTag(ctx, core.TagLatest)
+	if err != nil {
+		t.Fatalf("prepare generated finalized contradiction: latest: %v", err)
+	}
+	var safe *core.Header
+	if policy.SafeTag {
+		header, safeErr := client.HeaderByTag(ctx, core.TagSafe)
+		if safeErr != nil {
+			t.Fatalf("prepare generated finalized contradiction: safe: %v", safeErr)
+		}
+		safe = &header
+	}
+	for _, candidate := range stored {
+		if candidate.Number > latest.Number || candidate.Number == latest.Number ||
+			(safe != nil && candidate.Number == safe.Number) {
+			continue
+		}
+		served, readErr := client.HeaderByNumber(ctx, candidate.Number)
+		if readErr != nil || served.Hash != candidate.Hash {
+			continue
+		}
+		contradictory := candidate
+		contradictory.Hash[0] ^= 0xff
+		return &overriddenClient{ChainClient: client, byTag: func(ctx context.Context, tag core.BlockTag) (core.Header, error) {
+			if tag == core.TagFinalized {
+				return contradictory, nil
+			}
+			return client.HeaderByTag(ctx, tag)
+		}}
+	}
+	return client
 }
 
 func modelObservationClient(t *testing.T, client *testkit.Upstream, step int) core.ChainClient {
@@ -347,6 +410,7 @@ func captureModelTruth(
 		t.Fatalf("truth latest: %v", err)
 	}
 	reported := core.Header{}
+	var taggedFinalized *core.Header
 	if policy.Mode == core.FinalityByTag {
 		tagged, tagErr := client.HeaderByTag(ctx, core.TagFinalized)
 		if tagErr != nil {
@@ -358,6 +422,7 @@ func captureModelTruth(
 		} else {
 			reported, err = client.HeaderByNumber(ctx, target)
 		}
+		taggedFinalized = &tagged
 	} else {
 		reported, err = client.HeaderByNumber(ctx, subtractFloor(latest.Number, policy.Depth))
 	}
@@ -389,6 +454,7 @@ func captureModelTruth(
 		finalized: reported, safe: safe, head: head,
 		stored: canonicalHeaders(t, f.pool, f.chainID), served: make(map[uint64]core.Header),
 	}
+	truth.taggedFinalized = taggedFinalized
 	if positionKnown && position.FinalizedKnown {
 		recorded := core.Header{Number: position.Finalized.Number, Hash: position.Finalized.Hash, Time: position.FinalizedTime}
 		truth.recorded = &recorded
@@ -441,18 +507,28 @@ func captureModelTruth(
 		}
 	}
 	if comparison >= 0 {
+		contradicts := func(bound int) bool {
+			answers := []core.Header{truth.reportedFinalized}
+			if truth.taggedFinalized != nil &&
+				(truth.taggedFinalized.Number != truth.reportedFinalized.Number || truth.taggedFinalized.Hash != truth.reportedFinalized.Hash) {
+				answers = append(answers, *truth.taggedFinalized)
+			}
+			for _, answer := range answers {
+				for i := 0; i <= bound; i++ {
+					if truth.stored[i].Number == answer.Number && truth.stored[i].Hash != answer.Hash {
+						return true
+					}
+				}
+			}
+			return false
+		}
 		candidate := truth.stored[comparison]
 		if truth.served[candidate.Number].Hash == candidate.Hash {
 			matched := candidate.Ref()
 			truth.matched = &matched
-			for i := comparison; i >= 0; i-- {
-				if truth.stored[i].Number < reported.Number {
-					break
-				}
-				if truth.stored[i].Number == reported.Number && truth.stored[i].Hash != reported.Hash {
-					truth.inconsistent = true
-					return truth
-				}
+			if contradicts(comparison) {
+				truth.inconsistent = true
+				return truth
 			}
 		} else {
 			ancestor := -1
@@ -466,6 +542,10 @@ func captureModelTruth(
 			case ancestor >= 0:
 				matched := truth.stored[ancestor].Ref()
 				truth.matched = &matched
+				if contradicts(ancestor) {
+					truth.inconsistent = true
+					return truth
+				}
 			case truth.recorded != nil:
 				matched := truth.recorded.Ref()
 				truth.matched = &matched

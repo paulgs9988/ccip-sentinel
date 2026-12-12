@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil/promlint"
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
@@ -142,6 +143,43 @@ func TestStoreCollectorReportsEveryChain(t *testing.T) {
 	assertGaugeValueForChain(t, head, "metric-two", "", 6)
 }
 
+func TestStoreCollectorReportsInfoForEnabledLiveAndSimulatedChainsOnly(t *testing.T) {
+	pool := testkit.NewDB(t)
+	live := registryConfig(721, 72101, "live-chain")
+	simulated := registryConfig(722, 72201, "simulated-chain")
+	simulated.NetworkType = NetworkLocal
+	simulated.DataSource = core.DataSimulated
+	disabled := registryConfig(723, 72301, "disabled-chain")
+	testkit.SeedChain(t, pool, registrySeed(live, storeTestTime, false))
+	testkit.SeedChain(t, pool, registrySeed(simulated, storeTestTime, false))
+	testkit.SeedChain(t, pool, registrySeed(disabled, storeTestTime, true))
+
+	registry := prometheus.NewRegistry()
+	if _, err := NewStore(pool, registry); err != nil {
+		t.Fatalf("NewStore(): %v", err)
+	}
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather(): %v", err)
+	}
+	info := metricFamiliesByName(families)["sentinel_chain_info"]
+	assertChainInfo(t, info, live.Name, string(core.DataLive), 1)
+	assertChainInfo(t, info, simulated.Name, string(core.DataSimulated), 1)
+	if metricForChain(info, disabled.Name) != nil {
+		t.Fatalf("disabled chain %q has a sentinel_chain_info series", disabled.Name)
+	}
+	if info == nil || len(info.Metric) != 2 {
+		t.Fatalf("sentinel_chain_info samples = %#v, want exactly two enabled chains", info)
+	}
+	problems, err := promlint.NewWithMetricFamilies([]*dto.MetricFamily{info}).Lint()
+	if err != nil {
+		t.Fatalf("lint sentinel_chain_info: %v", err)
+	}
+	if len(problems) != 0 {
+		t.Fatalf("sentinel_chain_info lint problems: %v", problems)
+	}
+}
+
 func TestStoreCollectorBoundsAQueryBlockedByAHeldRowTransaction(t *testing.T) {
 	pool, databaseURL := testkit.NewDBURL(t)
 	seed := testkit.SeedChain(t, pool, testkit.ChainSeed{ChainID: 716, Name: "blocked-metric"})
@@ -266,4 +304,30 @@ func assertGaugeValueForChain(
 		return
 	}
 	t.Fatalf("metric %s{%q,%q} not found", family.GetName(), chain, status)
+}
+
+func assertChainInfo(t *testing.T, family *dto.MetricFamily, chain, dataSource string, want float64) {
+	t.Helper()
+	metric := metricForChain(family, chain)
+	if metric == nil {
+		t.Fatalf("metric sentinel_chain_info{%q,%q} not found", chain, dataSource)
+	}
+	if got := metricLabel(metric.Label, "data_source"); got != dataSource {
+		t.Fatalf("metric sentinel_chain_info{%q} data_source = %q, want %q", chain, got, dataSource)
+	}
+	if got := metric.GetGauge().GetValue(); got != want {
+		t.Fatalf("metric sentinel_chain_info{%q,%q} = %v, want %v", chain, dataSource, got, want)
+	}
+}
+
+func metricForChain(family *dto.MetricFamily, chain string) *dto.Metric {
+	if family == nil {
+		return nil
+	}
+	for _, metric := range family.Metric {
+		if metricLabel(metric.Label, "chain") == chain {
+			return metric
+		}
+	}
+	return nil
 }

@@ -81,12 +81,14 @@ func (o differentialOracle) tag(tag core.BlockTag) core.Header {
 
 // reportedFinalized is section 6.1: the tagged block less the offset, or the
 // head less the depth, floored at the genesis block.
-func (o differentialOracle) reportedFinalized(head core.Header) core.Header {
+func (o differentialOracle) reportedFinalized(head core.Header) (core.Header, *core.Header) {
 	target := uint64(0)
+	var taggedFinalized *core.Header
 	if o.policy.Mode == core.FinalityByTag {
 		tagged := o.tag(core.TagFinalized)
+		taggedFinalized = &tagged
 		if o.policy.TagOffset == 0 {
-			return tagged
+			return tagged, taggedFinalized
 		}
 		if tagged.Number > o.policy.TagOffset {
 			target = tagged.Number - o.policy.TagOffset
@@ -98,7 +100,7 @@ func (o differentialOracle) reportedFinalized(head core.Header) core.Header {
 	if !ok {
 		o.t.Fatalf("oracle: upstream has no block %d", target)
 	}
-	return header
+	return header, taggedFinalized
 }
 
 // expect applies the steps of section 6.3 to the stored rows and to the
@@ -109,7 +111,7 @@ func (o differentialOracle) expect(
 	stored []core.Header,
 ) differentialExpectation {
 	head := o.tag(core.TagLatest)
-	reported := o.reportedFinalized(head)
+	reported, tagged := o.reportedFinalized(head)
 	var safe *core.Header
 	if o.policy.SafeTag {
 		header := o.tag(core.TagSafe)
@@ -182,6 +184,20 @@ func (o differentialOracle) expect(
 		}
 		return header.Hash == recorded.Hash
 	}
+	contradicts := func(bound int) bool {
+		answers := []core.Header{reported}
+		if tagged != nil && (tagged.Number != reported.Number || tagged.Hash != reported.Hash) {
+			answers = append(answers, *tagged)
+		}
+		for _, answer := range answers {
+			for i := 0; i <= bound; i++ {
+				if stored[i].Number == answer.Number && stored[i].Hash != answer.Hash {
+					return true
+				}
+			}
+		}
+		return false
+	}
 
 	// Step 3.
 	if recordedKnown {
@@ -217,15 +233,7 @@ func (o differentialOracle) expect(
 	if upstream, ok := o.at(stored[comparison].Number); ok && upstream.Hash == stored[comparison].Hash {
 		matched := stored[comparison].Ref()
 		fromBehind(&matched)
-		for i := comparison; i >= 0; i-- {
-			if stored[i].Number < reported.Number {
-				break
-			}
-			if stored[i].Number == reported.Number && stored[i].Hash != reported.Hash {
-				result.inconsistent = true
-				break
-			}
-		}
+		result.inconsistent = contradicts(comparison)
 		return result
 	}
 	// Step 7.
@@ -237,6 +245,7 @@ func (o differentialOracle) expect(
 				OldTip: tip.Ref(), NewHead: head.Ref(),
 			}
 			fromBehind(&ancestor)
+			result.inconsistent = contradicts(i)
 			return result
 		}
 	}
@@ -357,6 +366,7 @@ func differentialCount(value uint64) int {
 type differentialTotals struct {
 	observations, emptyWindow, headBelowRecorded, safeRaised int
 	stale, reorgs, reorgsToRecorded, beyond                  int
+	inconsistent                                             int
 
 	// Observations from behind, by what was compared (step 5).
 	behindNothingCompared, behindNothingComparedRestricted     int
@@ -396,6 +406,7 @@ func (totals differentialTotals) missing() []string {
 		{"replacement with stored blocks", totals.beyondWithStoredBlocks},
 		{"replacement with an empty window", totals.beyondWithEmptyWindow},
 		{"replacement seen from behind", totals.beyondFromBehind},
+		{"contradicting finalized tag", totals.inconsistent},
 	}
 	var missing []string
 	for _, check := range checks {
@@ -568,8 +579,18 @@ func runDifferentialSeed(t *testing.T, seed uint64, policy core.FinalityPolicy, 
 		position, positionKnown := readPosition()
 		recordedKnown := positionKnown && position.FinalizedKnown
 		stored := canonicalHeaders(t, f.pool, f.chainID)
+		observationClient := generatedContradictoryFinalizedClient(t, client, stored, policy, step)
+		oracle.client = observationClient
 		want := oracle.expect(position, positionKnown, stored)
-		observation, err := f.view.Observe(ctx, client)
+		observation, err := f.view.Observe(ctx, observationClient)
+		if want.inconsistent {
+			if core.KindOf(err) != core.KindInconsistent {
+				t.Fatalf("step %d (lag %d): Observe() error = %v, want KindInconsistent", step, lag, err)
+			}
+			totals.inconsistent++
+			f.clock.Advance(time.Second)
+			continue
+		}
 		if err != nil {
 			t.Fatalf("step %d (lag %d): Observe(): %v", step, lag, err)
 		}

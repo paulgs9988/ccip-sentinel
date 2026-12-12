@@ -57,18 +57,23 @@ type ChainChange struct {
 }
 
 // SyncConfiguredChains makes the chains table match configuration in the
-// caller's transaction. It must normally be the first operation in that
-// transaction: calls take a transaction-scoped advisory lock and therefore
+// caller's transaction. Under READ COMMITTED it must be the first operation
+// in that transaction: calls take a transaction-scoped advisory lock and therefore
 // wait for an earlier call to commit or roll back. This serialization makes
 // two processes starting with the same configuration both succeed; the first
-// changes rows and the second reports them unchanged.
+// changes rows and the second reports them unchanged. REPEATABLE READ and
+// SERIALIZABLE are not supported because a snapshot established before the
+// lock is granted can be stale after the wait.
 //
 // The operation never deletes a chain or changes chain_id. Inserts, disabling,
 // enabling, and updates of display name, network type, data source, or finality
 // policy do not wait for a transaction merely holding a key-share lock on a
-// chain row, as every insert referencing a chain does. An update of selector
-// or name does wait: each has a non-partial unique index and PostgreSQL treats
-// both as keys that a foreign key could reference. Any update can also wait
+// chain row, as every insert referencing a chain does. Changes to name,
+// selector, or finality policy require acceptChanges. Accepted name and
+// selector updates do wait for key-share holders: each has a non-partial unique
+// index and PostgreSQL treats both as keys that a foreign key could reference.
+// The caller must stop other processes before accepting either key change, as
+// required by docs/spec/ARCHITECTURE.md section 7.3. Any update can also wait
 // for a transaction updating the same row. The caller must commit or roll back
 // before another SyncConfiguredChains call can pass its advisory lock.
 func SyncConfiguredChains(
@@ -95,6 +100,9 @@ func SyncConfiguredChains(
 	byID := make(map[core.ChainID]ConfiguredChain, len(configured))
 	for _, chain := range configured {
 		byID[chain.ChainID] = chain
+	}
+	if err := validateKeyExchanges(stored, byID); err != nil {
+		return nil, err
 	}
 
 	var policyErrors []string
@@ -312,8 +320,62 @@ func validateFinalRegistry(stored []storedChain, configured map[core.ChainID]Con
 	return nil
 }
 
+func validateKeyExchanges(stored []storedChain, configured map[core.ChainID]ConfiguredChain) error {
+	nameOwners := make(map[string]storedChain, len(stored))
+	selectorOwners := make(map[core.ChainSelector]storedChain, len(stored))
+	for _, row := range stored {
+		nameOwners[row.Name] = row
+		selectorOwners[row.Selector] = row
+	}
+
+	var problems []string
+	seen := make(map[string]struct{})
+	add := func(field string, first, second storedChain) {
+		low, high := first.ChainID, second.ChainID
+		if low > high {
+			low, high = high, low
+			first, second = second, first
+		}
+		key := fmt.Sprintf("%s:%d:%d", field, low, high)
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		problems = append(problems, fmt.Sprintf(
+			"chains %q (id %s) and %q (id %s) cannot exchange %s in one start; make the change in two steps",
+			first.Name, first.ChainID, second.Name, second.ChainID, field))
+	}
+	for _, row := range stored {
+		desired, named := configured[row.ChainID]
+		if !named {
+			continue
+		}
+		if desired.Name != row.Name {
+			if owner, exists := nameOwners[desired.Name]; exists && owner.ChainID != row.ChainID {
+				if ownerDesired, moving := configured[owner.ChainID]; moving && ownerDesired.Name == row.Name {
+					add("names", row, owner)
+				}
+			}
+		}
+		if desired.Selector != row.Selector {
+			if owner, exists := selectorOwners[desired.Selector]; exists && owner.ChainID != row.ChainID {
+				if ownerDesired, moving := configured[owner.ChainID]; moving && ownerDesired.Selector == row.Selector {
+					add("selectors", row, owner)
+				}
+			}
+		}
+	}
+	if len(problems) > 0 {
+		return core.Errorf(core.KindInvalidRequest, "chain.registry.sync", "%s", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
 func immutableDifferences(stored storedChain, configured ConfiguredChain) []string {
 	var result []string
+	if stored.Name != configured.Name {
+		result = append(result, fmt.Sprintf("name stored=%q configured=%q", stored.Name, configured.Name))
+	}
 	if stored.Selector != configured.Selector {
 		result = append(result, fmt.Sprintf("selector stored=%s configured=%s", stored.Selector, configured.Selector))
 	}
