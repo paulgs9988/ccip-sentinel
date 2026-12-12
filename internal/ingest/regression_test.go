@@ -927,8 +927,8 @@ func TestSecondOpinionRetriesTransientObservation(t *testing.T) {
 	if got := h.pinner.Distrusted(); !slices.Equal(got, []int{0}) {
 		t.Fatalf("distrusted providers after retry = %v, want [0]", got)
 	}
-	if h.pinner.PinsTaken() != 3 {
-		t.Fatalf("pins taken = %d, want cursor setup, the live pin, and one retried opinion", h.pinner.PinsTaken())
+	if h.pinner.PinsTaken() != 4 {
+		t.Fatalf("pins taken = %d, want cursor setup, the live pin, one reconciliation pin, and one retried opinion", h.pinner.PinsTaken())
 	}
 	var status string
 	if err := h.pool.QueryRow(context.Background(), `SELECT status FROM ingest_cursors

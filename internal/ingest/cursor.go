@@ -48,6 +48,8 @@ type recordedPosition struct {
 	finalized           core.BlockRef
 	finalizedTime       time.Time
 	finalizedObservedAt time.Time
+	verifiedKnown       bool
+	verified            uint64
 }
 
 const liveCursorSelect = `SELECT filter_hash, filter, from_block, from_block_time,
@@ -108,12 +110,13 @@ func (e *Engine) readPositionInTx(ctx context.Context, tx pgx.Tx) (recordedPosit
 const recordedPositionQuery = `SELECT status, COALESCE(status_reason, ''),
 head_number, head_hash, head_time, head_observed_at,
 safe_number, safe_hash,
-finalized_number, finalized_hash, finalized_time, finalized_observed_at
+finalized_number, finalized_hash, finalized_time, finalized_observed_at,
+verified_number
 FROM chain_state WHERE chain_id = $1`
 
 func scanRecordedPosition(row scanner) (recordedPosition, error) {
 	var position recordedPosition
-	var headNumber, safeNumber, finalizedNumber pgtype.Int8
+	var headNumber, safeNumber, finalizedNumber, verifiedNumber pgtype.Int8
 	var headHash, safeHash, finalizedHash []byte
 	var headTime, headObserved, finalizedTime, finalizedObserved pgtype.Timestamptz
 	if err := row.Scan(
@@ -129,6 +132,7 @@ func scanRecordedPosition(row scanner) (recordedPosition, error) {
 		&finalizedHash,
 		&finalizedTime,
 		&finalizedObserved,
+		&verifiedNumber,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return recordedPosition{}, nil
@@ -173,6 +177,13 @@ func scanRecordedPosition(row scanner) (recordedPosition, error) {
 		}
 		position.finalizedTime = finalizedTime.Time.UTC()
 		position.finalizedObservedAt = finalizedObserved.Time.UTC()
+	}
+	if verifiedNumber.Valid {
+		if verifiedNumber.Int64 < 0 {
+			return recordedPosition{}, core.Errorf(core.KindUnknown, "ingest.position.scan", "negative verified height")
+		}
+		position.verifiedKnown = true
+		position.verified = uint64(verifiedNumber.Int64)
 	}
 	return position, nil
 }

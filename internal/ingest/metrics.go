@@ -18,6 +18,9 @@ type engineMetrics struct {
 	span              *prometheus.GaugeVec
 	logsOrphaned      *prometheus.CounterVec
 	backfillRemaining *prometheus.GaugeVec
+	reconcileRuns     *prometheus.CounterVec
+	reconcileMissing  *prometheus.CounterVec
+	reconcileExtra    *prometheus.CounterVec
 }
 
 func newEngineMetrics(reg prometheus.Registerer) (engineMetrics, error) {
@@ -75,6 +78,24 @@ func newEngineMetrics(reg prometheus.Registerer) (engineMetrics, error) {
 	if out.backfillRemaining, err = registerGaugeVec(reg, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "sentinel_ingest_backfill_blocks_remaining",
 		Help: "Blocks remaining across active backfill streams.",
+	}, []string{"chain"})); err != nil {
+		return engineMetrics{}, err
+	}
+	if out.reconcileRuns, err = registerCounterVec(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "sentinel_reconcile_runs_total",
+		Help: "Finalized range reconciliation passes by outcome.",
+	}, []string{"chain", "outcome"})); err != nil {
+		return engineMetrics{}, err
+	}
+	if out.reconcileMissing, err = registerCounterVec(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "sentinel_reconcile_logs_missing_total",
+		Help: "Canonical chain logs missing from stored canonical data during reconciliation.",
+	}, []string{"chain"})); err != nil {
+		return engineMetrics{}, err
+	}
+	if out.reconcileExtra, err = registerCounterVec(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "sentinel_reconcile_logs_extra_total",
+		Help: "Stored canonical logs absent or different on the canonical chain during reconciliation.",
 	}, []string{"chain"})); err != nil {
 		return engineMetrics{}, err
 	}

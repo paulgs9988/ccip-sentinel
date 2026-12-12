@@ -417,8 +417,24 @@ func (e *Engine) lockCursorForWrite(
 }
 
 func (e *Engine) insertRawLogs(ctx context.Context, tx pgx.Tx, logs []core.Log, ingestedAt time.Time) error {
+	return e.insertRawLogsFrom(ctx, tx, logs, core.SourceLive, ingestedAt, false)
+}
+
+func (e *Engine) insertRawLogsFrom(
+	ctx context.Context,
+	tx pgx.Tx,
+	logs []core.Log,
+	source core.BatchSource,
+	ingestedAt time.Time,
+	replaceContent bool,
+) error {
 	if len(logs) == 0 {
 		return nil
+	}
+	switch source {
+	case core.SourceLive, core.SourceBackfill, core.SourceReconcile:
+	default:
+		return core.Errorf(core.KindInvalidRequest, "ingest.logs.insert", "unknown batch source %q", source)
 	}
 	type rawLogRow struct {
 		BlockHash   string    `json:"block_hash"`
@@ -457,6 +473,33 @@ func (e *Engine) insertRawLogs(ctx context.Context, tx pgx.Tx, logs []core.Log, 
 	if err != nil {
 		return core.E(core.KindUnknown, "ingest.logs.encode", err)
 	}
+	conflict := `ON CONFLICT (chain_id, block_hash, log_index) DO UPDATE SET
+canonical = TRUE, orphaned_at = NULL
+WHERE NOT raw_logs.canonical`
+	if replaceContent {
+		conflict = `ON CONFLICT (chain_id, block_hash, log_index) DO UPDATE SET
+block_number = EXCLUDED.block_number,
+block_time = EXCLUDED.block_time,
+tx_hash = EXCLUDED.tx_hash,
+tx_index = EXCLUDED.tx_index,
+address = EXCLUDED.address,
+topic0 = EXCLUDED.topic0,
+topics = EXCLUDED.topics,
+data = EXCLUDED.data,
+canonical = TRUE,
+source = EXCLUDED.source,
+ingested_at = EXCLUDED.ingested_at,
+orphaned_at = NULL
+WHERE NOT raw_logs.canonical
+   OR raw_logs.block_number IS DISTINCT FROM EXCLUDED.block_number
+   OR raw_logs.block_time IS DISTINCT FROM EXCLUDED.block_time
+   OR raw_logs.tx_hash IS DISTINCT FROM EXCLUDED.tx_hash
+   OR raw_logs.tx_index IS DISTINCT FROM EXCLUDED.tx_index
+   OR raw_logs.address IS DISTINCT FROM EXCLUDED.address
+   OR raw_logs.topic0 IS DISTINCT FROM EXCLUDED.topic0
+   OR raw_logs.topics IS DISTINCT FROM EXCLUDED.topics
+   OR raw_logs.data IS DISTINCT FROM EXCLUDED.data`
+	}
 	_, err = tx.Exec(ctx, `INSERT INTO raw_logs (
 chain_id, block_hash, log_index, block_number, block_time,
 tx_hash, tx_index, address, topic0, topics, data, canonical, source, ingested_at, orphaned_at
@@ -467,14 +510,12 @@ SELECT $1, decode(row.block_hash, 'hex'), row.log_index, row.block_number, row.b
        ARRAY(SELECT decode(topic.value, 'hex')
              FROM jsonb_array_elements_text(row.topics) WITH ORDINALITY AS topic(value, ordinal)
              ORDER BY topic.ordinal),
-       decode(row.data, 'hex'), TRUE, 'live', $3, NULL
+       decode(row.data, 'hex'), TRUE, $3, $4, NULL
 FROM jsonb_to_recordset($2::jsonb) AS row(
     block_hash text, log_index integer, block_number bigint, block_time timestamptz,
     tx_hash text, tx_index integer, address text, topic0 text, topics jsonb, data text
 )
-ON CONFLICT (chain_id, block_hash, log_index) DO UPDATE SET
-canonical = TRUE, orphaned_at = NULL
-WHERE NOT raw_logs.canonical`, e.chain, payload, ingestedAt)
+`+conflict, e.chain, payload, source, ingestedAt)
 	return store.Classify(err)
 }
 
