@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/paulgs9988/ccip-sentinel/internal/ccip"
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 	"github.com/paulgs9988/ccip-sentinel/internal/store"
 )
@@ -30,6 +31,8 @@ type Projector struct {
 	cfg       Config
 	chains    map[core.ChainID]Chain
 	incidents core.IncidentStore
+	clock     core.Clock
+	decode    func(core.Log) (ccip.Event, error)
 	metrics   projectorMetrics
 }
 
@@ -44,6 +47,7 @@ func New(
 	chains []Chain,
 	pool *pgxpool.Pool,
 	incidents core.IncidentStore,
+	clock core.Clock,
 	reg prometheus.Registerer,
 ) (*Projector, error) {
 	configured, err := configWithDefaults(cfg)
@@ -55,6 +59,9 @@ func New(
 	}
 	if pool == nil {
 		return nil, fmt.Errorf("lifecycle: database pool is required")
+	}
+	if clock == nil {
+		return nil, fmt.Errorf("lifecycle: clock is required")
 	}
 	byID := make(map[core.ChainID]Chain, len(chains))
 	selectors := make(map[core.ChainSelector]core.ChainID, len(chains))
@@ -87,7 +94,7 @@ func New(
 	if err != nil {
 		return nil, fmt.Errorf("lifecycle metrics: %w", err)
 	}
-	return &Projector{cfg: configured, chains: byID, incidents: incidents, metrics: metrics}, nil
+	return &Projector{cfg: configured, chains: byID, incidents: incidents, clock: clock, decode: ccip.Decode, metrics: metrics}, nil
 }
 
 // Project applies one ingestion transaction's change in the order defined by
@@ -103,8 +110,10 @@ func (p *Projector) Project(ctx context.Context, tx pgx.Tx, change core.Change) 
 		source = string(change.Batch.Source)
 		work.live = change.Batch.Source == core.SourceLive
 	}
-	timer := prometheus.NewTimer(p.metrics.duration.WithLabelValues(chain.Name, source))
-	defer timer.ObserveDuration()
+	started := p.clock.Now()
+	defer func() {
+		p.metrics.duration.WithLabelValues(chain.Name, source).Observe(p.clock.Now().Sub(started).Seconds())
+	}()
 
 	if err := p.revert(ctx, tx, change, work); err != nil {
 		return err

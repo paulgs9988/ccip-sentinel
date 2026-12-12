@@ -14,9 +14,11 @@ import (
 )
 
 type previousSummary struct {
-	state       *core.MessageState
-	execSuccess *bool
-	sourceReady bool
+	state          *core.MessageState
+	sourceSelector *core.ChainSelector
+	destSelector   *core.ChainSelector
+	sourceReady    bool
+	attempts       int
 }
 
 type changedSummary struct {
@@ -78,7 +80,7 @@ func (p *Projector) finish(ctx context.Context, tx pgx.Tx, chain Chain, work *pr
 	}
 	p.metrics.summaries.WithLabelValues(chain.Name).Add(float64(len(changed)))
 	p.observeTransitions(chain, work, changed)
-	return announce(ctx, tx, changed)
+	return announce(ctx, tx, changed, nil)
 }
 
 func insertLanes(ctx context.Context, tx pgx.Tx, work *projectionWork) error {
@@ -131,6 +133,26 @@ FOR UPDATE OF l`, payload)
 	return classify(locked.Err())
 }
 
+const collectRootMessagesSQL = `
+WITH roots AS (
+    SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(
+        source_selector numeric, dest_selector numeric, onramp bytea, offramp bytea,
+        min_seq_nr bigint, max_seq_nr bigint
+    )
+)
+SELECT DISTINCT m.message_id
+FROM roots r
+CROSS JOIN LATERAL (
+    SELECT candidate.message_id
+    FROM messages candidate
+    WHERE candidate.version = '1.6'
+      AND candidate.source_selector = r.source_selector
+      AND candidate.dest_selector = r.dest_selector
+      AND candidate.sequence_number BETWEEN r.min_seq_nr AND r.max_seq_nr
+    OFFSET 0
+) m
+ORDER BY m.message_id`
+
 func collectRootMessages(ctx context.Context, tx pgx.Tx, work *projectionWork) error {
 	rows := make([]map[string]any, 0, len(work.roots))
 	for _, root := range work.roots {
@@ -144,54 +166,7 @@ func collectRootMessages(ctx context.Context, tx pgx.Tx, work *projectionWork) e
 	if err != nil {
 		return err
 	}
-	dbRows, err := tx.Query(ctx, `
-WITH roots AS (
-    SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(
-        source_selector numeric, dest_selector numeric, onramp bytea, offramp bytea,
-        min_seq_nr bigint, max_seq_nr bigint
-    )
-), candidates AS (
-    SELECT DISTINCT s.message_id
-    FROM roots r
-    JOIN message_sends s
-      ON s.canonical AND s.version = '1.6'
-     AND s.source_selector = r.source_selector AND s.dest_selector = r.dest_selector
-     AND s.sequence_number BETWEEN r.min_seq_nr AND r.max_seq_nr
-     AND substring(r.onramp FROM octet_length(r.onramp) - 19 FOR 20) = s.onramp
-     AND octet_length(r.onramp) IN (20, 32)
-     AND (octet_length(r.onramp) = 20 OR substring(r.onramp FROM 1 FOR 12) = decode(repeat('00', 12), 'hex'))
-    WHERE NOT EXISTS (
-        SELECT 1 FROM message_executions e
-        WHERE e.message_id = s.message_id AND e.canonical AND e.version = '1.6'
-          AND e.source_selector = s.source_selector AND e.dest_selector = s.dest_selector
-    ) OR EXISTS (
-        SELECT 1 FROM message_executions e
-        WHERE e.message_id = s.message_id AND e.canonical AND e.version = '1.6'
-          AND e.source_selector = s.source_selector AND e.dest_selector = s.dest_selector
-          AND e.offramp = r.offramp
-    )
-    UNION
-    SELECT DISTINCT e.message_id
-    FROM roots r
-    JOIN message_executions e
-      ON e.canonical AND e.version = '1.6'
-     AND e.source_selector = r.source_selector AND e.dest_selector = r.dest_selector
-     AND e.sequence_number BETWEEN r.min_seq_nr AND r.max_seq_nr
-     AND e.offramp = r.offramp
-    WHERE NOT EXISTS (
-        SELECT 1 FROM message_sends s
-        WHERE s.message_id = e.message_id AND s.canonical AND s.version = '1.6'
-          AND s.source_selector = e.source_selector AND s.dest_selector = e.dest_selector
-    ) OR EXISTS (
-        SELECT 1 FROM message_sends s
-        WHERE s.message_id = e.message_id AND s.canonical AND s.version = '1.6'
-          AND s.source_selector = e.source_selector AND s.dest_selector = e.dest_selector
-          AND substring(r.onramp FROM octet_length(r.onramp) - 19 FOR 20) = s.onramp
-          AND octet_length(r.onramp) IN (20, 32)
-          AND (octet_length(r.onramp) = 20 OR substring(r.onramp FROM 1 FOR 12) = decode(repeat('00', 12), 'hex'))
-    )
-)
-SELECT message_id FROM candidates ORDER BY message_id`, payload)
+	dbRows, err := tx.Query(ctx, collectRootMessagesSQL, payload)
 	if err != nil {
 		return classify(err)
 	}
@@ -224,20 +199,23 @@ ON CONFLICT DO NOTHING`, payload, at)
 	return classify(err)
 }
 
+const lockSummariesSQL = `
+WITH ids AS (
+    SELECT decode(substring(value FROM 3), 'hex') AS message_id
+    FROM jsonb_array_elements_text($1::jsonb)
+)
+SELECT m.message_id, m.state, m.source_selector::text, m.dest_selector::text,
+       m.source_ready, m.attempts
+FROM messages m JOIN ids USING (message_id)
+ORDER BY m.message_id
+FOR UPDATE OF m`
+
 func lockSummaries(ctx context.Context, tx pgx.Tx, ids []core.Hash) (map[core.Hash]previousSummary, error) {
 	payload, err := marshalIDs(ids)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.Query(ctx, `
-WITH ids AS (
-    SELECT decode(substring(value FROM 3), 'hex') AS message_id
-    FROM jsonb_array_elements_text($1::jsonb)
-)
-SELECT m.message_id, m.state, m.exec_success, m.source_ready
-FROM messages m JOIN ids USING (message_id)
-ORDER BY m.message_id
-FOR UPDATE OF m`, payload)
+	rows, err := tx.Query(ctx, lockSummariesSQL, payload)
 	if err != nil {
 		return nil, classify(err)
 	}
@@ -246,16 +224,32 @@ FOR UPDATE OF m`, payload)
 	for rows.Next() {
 		var idBytes []byte
 		var state *core.MessageState
-		var execSuccess *bool
+		var sourceText, destText *string
 		var ready bool
-		if err := rows.Scan(&idBytes, &state, &execSuccess, &ready); err != nil {
+		var attempts int
+		if err := rows.Scan(&idBytes, &state, &sourceText, &destText, &ready, &attempts); err != nil {
 			return nil, classify(err)
 		}
 		id, err := hashFromDB(idBytes)
 		if err != nil {
 			return nil, err
 		}
-		result[id] = previousSummary{state: state, execSuccess: execSuccess, sourceReady: ready}
+		old := previousSummary{state: state, sourceReady: ready, attempts: attempts}
+		if sourceText != nil {
+			value, err := selectorFromDB(*sourceText)
+			if err != nil {
+				return nil, err
+			}
+			old.sourceSelector = &value
+		}
+		if destText != nil {
+			value, err := selectorFromDB(*destText)
+			if err != nil {
+				return nil, err
+			}
+			old.destSelector = &value
+		}
+		result[id] = old
 	}
 	return result, classify(rows.Err())
 }
@@ -780,15 +774,13 @@ func (p *Projector) observeTransitions(chain Chain, work *projectionWork, change
 		summary := item.summary
 		wasExecuted := item.old.state != nil && *item.old.state == core.StateExecuted
 		if summary.State == core.StateExecuted && !wasExecuted {
-			if item.old.execSuccess == nil || !*item.old.execSuccess {
-				if !summary.SourceReady {
-					p.metrics.executedBeforeReady.WithLabelValues(p.selectorLabel(summary.SourceSelector), p.selectorLabel(summary.DestSelector)).Inc()
-				}
-			}
 			if work.live && summary.SendChainID != 0 && !summary.ExecTime.Before(summary.SentAt) {
 				p.metrics.executionLatency.WithLabelValues(p.selectorLabel(summary.SourceSelector),
 					p.selectorLabel(summary.DestSelector), string(summary.Version)).Observe(summary.ExecTime.Sub(summary.SentAt).Seconds())
 			}
+		}
+		if item.old.attempts == 0 && summary.Attempts > 0 && summary.SendChainID != 0 && !summary.SourceReady {
+			p.metrics.executedBeforeReady.WithLabelValues(p.selectorLabel(summary.SourceSelector), p.selectorLabel(summary.DestSelector)).Inc()
 		}
 		if !item.old.sourceReady && summary.SourceReady && summary.SourceReadyWitnessed &&
 			!summary.SourceReadyHeadTime.Before(summary.SentAt) {
@@ -806,14 +798,30 @@ func (p *Projector) selectorLabel(selector core.ChainSelector) string {
 	return selector.String()
 }
 
-func announce(ctx context.Context, tx pgx.Tx, changed []changedSummary) error {
-	byLane := make(map[lane][]core.Hash)
+func announce(ctx context.Context, tx pgx.Tx, changed []changedSummary, deleted map[core.Hash]previousSummary) error {
+	byLane := make(map[lane]map[core.Hash]struct{})
+	add := func(pair lane, id core.Hash) {
+		if byLane[pair] == nil {
+			byLane[pair] = make(map[core.Hash]struct{})
+		}
+		byLane[pair][id] = struct{}{}
+	}
 	for _, item := range changed {
-		pair := lane{source: item.summary.SourceSelector, dest: item.summary.DestSelector}
-		byLane[pair] = append(byLane[pair], item.id)
+		add(lane{source: item.summary.SourceSelector, dest: item.summary.DestSelector}, item.id)
+		if item.old.sourceSelector != nil && item.old.destSelector != nil {
+			add(lane{source: *item.old.sourceSelector, dest: *item.old.destSelector}, item.id)
+		}
+	}
+	for id, old := range deleted {
+		if old.sourceSelector != nil && old.destSelector != nil {
+			add(lane{source: *old.sourceSelector, dest: *old.destSelector}, id)
+		}
 	}
 	for _, pair := range sortedLaneIDs(byLane) {
-		ids := byLane[pair]
+		ids := make([]core.Hash, 0, len(byLane[pair]))
+		for id := range byLane[pair] {
+			ids = append(ids, id)
+		}
 		slices.SortFunc(ids, func(a, b core.Hash) int { return bytes.Compare(a[:], b[:]) })
 		listed := ids
 		if len(listed) > core.HintMaxMessageIDs {
@@ -844,7 +852,7 @@ func sortedLanes(values map[lane]struct{}) []lane {
 	return out
 }
 
-func sortedLaneIDs(values map[lane][]core.Hash) []lane {
+func sortedLaneIDs(values map[lane]map[core.Hash]struct{}) []lane {
 	out := make([]lane, 0, len(values))
 	for pair := range values {
 		out = append(out, pair)

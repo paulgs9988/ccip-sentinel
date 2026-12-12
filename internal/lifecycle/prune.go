@@ -13,55 +13,61 @@ import (
 // PruneOrphaned deletes at most limit orphaned event rows before cutoff and
 // refolds summaries affected by send or execution removal.
 func (p *Projector) PruneOrphaned(
-	ctx context.Context, tx pgx.Tx, cutoff time.Time, limit int,
+	ctx context.Context, tx pgx.Tx, now, cutoff time.Time, limit int,
 ) (int, error) {
+	if now.IsZero() {
+		return 0, fmt.Errorf("lifecycle: orphan prune time is required")
+	}
 	if cutoff.IsZero() {
 		return 0, fmt.Errorf("lifecycle: orphan cutoff is required")
+	}
+	if cutoff.After(now) {
+		return 0, fmt.Errorf("lifecycle: orphan cutoff must not be after prune time")
 	}
 	if limit <= 0 {
 		return 0, fmt.Errorf("lifecycle: orphan prune limit must be positive")
 	}
 
 	rows, err := tx.Query(ctx, `
-WITH send_candidates AS MATERIALIZED (
-    SELECT ctid AS tid, chain_id, block_number, log_index, block_hash, 0 AS root_index
+WITH candidates AS MATERIALIZED (
+    SELECT * FROM (
+      SELECT 'send'::text AS kind, ctid AS tid, chain_id, block_number, log_index, block_hash, 0 AS root_index
     FROM message_sends
     WHERE NOT canonical AND orphaned_at < $1
-    ORDER BY chain_id, block_number, log_index, block_hash
-    LIMIT $2 FOR UPDATE SKIP LOCKED
-), execution_candidates AS MATERIALIZED (
-    SELECT ctid AS tid, chain_id, block_number, log_index, block_hash, 0 AS root_index
+      UNION ALL
+      SELECT 'execution'::text AS kind, ctid AS tid, chain_id, block_number, log_index, block_hash, 0 AS root_index
     FROM message_executions
     WHERE NOT canonical AND orphaned_at < $1
-    ORDER BY chain_id, block_number, log_index, block_hash
-    LIMIT $2 FOR UPDATE SKIP LOCKED
-), root_candidates AS MATERIALIZED (
-    SELECT ctid AS tid, chain_id, block_number, log_index, block_hash, root_index
+      UNION ALL
+      SELECT 'root'::text AS kind, ctid AS tid, chain_id, block_number, log_index, block_hash, root_index
     FROM commit_roots
     WHERE NOT canonical AND orphaned_at < $1
-    ORDER BY chain_id, block_number, log_index, block_hash, root_index
-    LIMIT $2 FOR UPDATE SKIP LOCKED
-), candidates AS MATERIALIZED (
-    SELECT * FROM (
-        SELECT 'send'::text AS kind, * FROM send_candidates
-        UNION ALL
-        SELECT 'execution'::text AS kind, * FROM execution_candidates
-        UNION ALL
-        SELECT 'root'::text AS kind, * FROM root_candidates
     ) all_candidates
     ORDER BY chain_id, block_number, log_index, block_hash, root_index, kind
     LIMIT $2
+), locked_sends AS MATERIALIZED (
+    SELECT s.ctid AS tid FROM message_sends s
+    JOIN candidates c ON c.kind = 'send' AND c.tid = s.ctid
+    FOR UPDATE OF s SKIP LOCKED
+), locked_executions AS MATERIALIZED (
+    SELECT e.ctid AS tid FROM message_executions e
+    JOIN candidates c ON c.kind = 'execution' AND c.tid = e.ctid
+    FOR UPDATE OF e SKIP LOCKED
+), locked_roots AS MATERIALIZED (
+    SELECT r.ctid AS tid FROM commit_roots r
+    JOIN candidates c ON c.kind = 'root' AND c.tid = r.ctid
+    FOR UPDATE OF r SKIP LOCKED
 ), deleted_sends AS (
-    DELETE FROM message_sends s USING candidates c
-    WHERE c.kind = 'send' AND s.ctid = c.tid
+    DELETE FROM message_sends s USING locked_sends c
+    WHERE s.ctid = c.tid
     RETURNING s.message_id
 ), deleted_executions AS (
-    DELETE FROM message_executions e USING candidates c
-    WHERE c.kind = 'execution' AND e.ctid = c.tid
+    DELETE FROM message_executions e USING locked_executions c
+    WHERE e.ctid = c.tid
     RETURNING e.message_id
 ), deleted_roots AS (
-    DELETE FROM commit_roots r USING candidates c
-    WHERE c.kind = 'root' AND r.ctid = c.tid
+    DELETE FROM commit_roots r USING locked_roots c
+    WHERE r.ctid = c.tid
     RETURNING 1
 )
 SELECT 'message', message_id FROM deleted_sends
@@ -70,7 +76,7 @@ UNION ALL SELECT 'root', NULL::bytea FROM deleted_roots`, cutoff, limit)
 	if err != nil {
 		return 0, classify(err)
 	}
-	work := newProjectionWork(cutoff)
+	work := newProjectionWork(now)
 	deleted := 0
 	for rows.Next() {
 		var kind string
@@ -126,23 +132,30 @@ func (p *Projector) refoldAfterPrune(ctx context.Context, tx pgx.Tx, work *proje
 		}
 		summaries = append(summaries, summary)
 	}
+	var changed []changedSummary
 	if len(summaries) > 0 {
-		if _, err := writeSummaries(ctx, tx, summaries, previous, work.at); err != nil {
+		changed, err = writeSummaries(ctx, tx, summaries, previous, work.at)
+		if err != nil {
 			return err
 		}
 	}
-	if len(deletedIDs) == 0 {
-		return nil
+	deleted := make(map[core.Hash]previousSummary, len(deletedIDs))
+	for _, id := range deletedIDs {
+		deleted[id] = previous[id]
 	}
-	payload, err := marshalIDs(deletedIDs)
-	if err != nil {
-		return err
-	}
-	_, err = tx.Exec(ctx, `
+	if len(deletedIDs) > 0 {
+		payload, err := marshalIDs(deletedIDs)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `
 WITH ids AS (
     SELECT decode(substring(value FROM 3), 'hex') AS message_id
     FROM jsonb_array_elements_text($1::jsonb)
 )
-DELETE FROM messages m USING ids WHERE m.message_id = ids.message_id`, payload)
-	return classify(err)
+DELETE FROM messages m USING ids WHERE m.message_id = ids.message_id`, payload); err != nil {
+			return classify(err)
+		}
+	}
+	return announce(ctx, tx, changed, deleted)
 }

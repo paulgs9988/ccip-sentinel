@@ -41,14 +41,18 @@ func (p *Projector) applyLogs(
 	decoded := make([]decodedLog, 0, len(logs))
 	failed := make([]failedLog, 0)
 	for _, log := range logs {
-		event, err := ccip.Decode(log)
+		event, err := p.decode(log)
 		if err != nil {
-			var decodeError *ccip.DecodeError
-			reason := ccip.ReasonTopics
-			if errors.As(err, &decodeError) {
-				reason = decodeError.Reason
+			if errors.Is(err, ccip.ErrNotCCIP) {
+				// Treat it as accepted for quarantine cleanup, but with no event to insert.
+				decoded = append(decoded, decodedLog{log: log, source: sources[log.ID()]})
+				continue
 			}
-			failed = append(failed, failedLog{log: log, reason: reason, detail: err.Error()})
+			var decodeError *ccip.DecodeError
+			if !errors.As(err, &decodeError) {
+				return fmt.Errorf("decode log %v: %w", log.ID(), err)
+			}
+			failed = append(failed, failedLog{log: log, reason: decodeError.Reason, detail: err.Error()})
 			continue
 		}
 		switch value := event.(type) {

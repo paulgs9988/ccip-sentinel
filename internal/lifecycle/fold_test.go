@@ -17,6 +17,7 @@ func TestFoldStatesRulesAnomaliesAndOrphans(t *testing.T) {
 	failure2 := foldExecution(4, base.Add(2*time.Minute), false)
 	success1 := foldExecution(5, base.Add(3*time.Minute), true)
 	success2 := foldExecution(6, base.Add(4*time.Minute), true)
+	laterFailure := foldExecution(8, base.Add(5*time.Minute), false)
 	root := foldRoot(7, base.Add(90*time.Second))
 
 	tests := []struct {
@@ -40,7 +41,7 @@ func TestFoldStatesRulesAnomaliesAndOrphans(t *testing.T) {
 					t.Fatalf("failure ordering not reflected in summary: %#v", got)
 				}
 			}},
-		{name: "first success decides over later failures", rows: Rows{Sends: []SendRow{send}, Executions: []ExecutionRow{failure2, success1, failure1}}, wantOK: true, state: core.StateExecuted, attempts: 3, failed: 2,
+		{name: "first success decides over later failures", rows: Rows{Sends: []SendRow{send}, Executions: []ExecutionRow{failure1, success1, laterFailure}}, wantOK: true, state: core.StateExecuted, attempts: 3, failed: 2,
 			check: func(t *testing.T, got Summary) {
 				if got.ExecLogIndex != success1.LogIndex {
 					t.Fatalf("deciding execution index = %d, want %d", got.ExecLogIndex, success1.LogIndex)
@@ -52,6 +53,12 @@ func TestFoldStatesRulesAnomaliesAndOrphans(t *testing.T) {
 					t.Fatalf("execution-only lane or ordering wrong: %#v", got)
 				}
 			}},
+		{name: "execution without send orders by first attempt", rows: Rows{Executions: []ExecutionRow{success1, failure1}}, wantOK: true, state: core.StateExecuted, attempts: 2, failed: 1,
+			check: func(t *testing.T, got Summary) {
+				if !got.OrderingTime.Equal(failure1.BlockTime) || !got.FirstAttemptAt.Equal(failure1.BlockTime) || !got.LastAttemptAt.Equal(success1.BlockTime) {
+					t.Fatalf("execution ordering times = (%s,%s,%s)", got.OrderingTime, got.FirstAttemptAt, got.LastAttemptAt)
+				}
+			}},
 		{name: "duplicate send uses total-order first", rows: Rows{Sends: []SendRow{withSendIndex(send, 9), send}}, wantOK: true, state: core.StateSent, anomalies: []core.Anomaly{core.AnomalyDuplicateSend},
 			check: func(t *testing.T, got Summary) {
 				if got.SendLogIndex != send.LogIndex {
@@ -59,6 +66,7 @@ func TestFoldStatesRulesAnomaliesAndOrphans(t *testing.T) {
 				}
 			}},
 		{name: "selector mismatch does not count", rows: Rows{Sends: []SendRow{send}, Executions: []ExecutionRow{withExecutionSource(failure1, 999)}}, wantOK: true, state: core.StateSent, anomalies: []core.Anomaly{core.AnomalySelectorMismatch}},
+		{name: "destination selector mismatch does not count", rows: Rows{Sends: []SendRow{send}, Executions: []ExecutionRow{withExecutionDest(failure1, 999)}}, wantOK: true, state: core.StateSent, anomalies: []core.Anomaly{core.AnomalySelectorMismatch}},
 		{name: "version mismatch does not count", rows: Rows{Sends: []SendRow{send}, Executions: []ExecutionRow{withExecutionVersion(failure1, core.Version20)}}, wantOK: true, state: core.StateSent, anomalies: []core.Anomaly{core.AnomalyVersionMismatch}},
 		{name: "multiple successes use first", rows: Rows{Sends: []SendRow{send}, Executions: []ExecutionRow{success2, success1}}, wantOK: true, state: core.StateExecuted, attempts: 2, anomalies: []core.Anomaly{core.AnomalyMultipleSuccess},
 			check: func(t *testing.T, got Summary) {
@@ -71,6 +79,7 @@ func TestFoldStatesRulesAnomaliesAndOrphans(t *testing.T) {
 		}}, wantOK: true, state: core.StateExecuted, attempts: 2,
 			anomalies: []core.Anomaly{core.AnomalyDuplicateSend, core.AnomalySelectorMismatch, core.AnomalyVersionMismatch, core.AnomalyMultipleSuccess}},
 		{name: "canonical row plus orphan marks reorged", rows: Rows{Sends: []SendRow{send, orphanSend(withSendIndex(send, 9), base.Add(time.Hour))}}, wantOK: true, state: core.StateSent, reorged: true},
+		{name: "orphan execution marks a canonical send reorged", rows: Rows{Sends: []SendRow{send}, Executions: []ExecutionRow{orphanExecution(failure1, base.Add(time.Hour))}}, wantOK: true, state: core.StateSent, reorged: true},
 		{name: "only orphan rows use latest abandoned facts", rows: Rows{Sends: []SendRow{
 			orphanSend(withSendIndex(send, 1), base.Add(time.Hour)),
 			orphanSend(withSendIndex(send, 8), base.Add(2*time.Hour)),
@@ -78,6 +87,37 @@ func TestFoldStatesRulesAnomaliesAndOrphans(t *testing.T) {
 			check: func(t *testing.T, got Summary) {
 				if got.SendLogIndex != 8 || got.SourceFinal || got.SourceReady || got.CommitChainID != 0 {
 					t.Fatalf("orphan facts were not selected or cleared: %#v", got)
+				}
+			}},
+		{name: "orphan execution selection ignores earlier orphan groups", rows: Rows{Executions: []ExecutionRow{
+			orphanExecution(success1, base.Add(time.Hour)), orphanExecution(failure2, base.Add(2*time.Hour)),
+		}}, wantOK: true, state: core.StateOrphaned, attempts: 1, failed: 1, reorged: true,
+			check: func(t *testing.T, got Summary) {
+				if got.ExecLogIndex != failure2.LogIndex || got.ExecSuccess == nil || *got.ExecSuccess {
+					t.Fatalf("orphan execution chosen from wrong orphan group: %#v", got)
+				}
+			}},
+		{name: "summary copies final ready witnessed and deciding facts", rows: Rows{
+			Sends: []SendRow{func() SendRow {
+				row := readySend(send, base.Add(10*time.Minute))
+				row.ReadyWitnessed = true
+				return row
+			}()},
+			Executions: []ExecutionRow{func() ExecutionRow { row := success1; row.Final = true; return row }()},
+			Roots:      []RootRow{func() RootRow { row := root; row.Final = true; return row }()},
+		}, wantOK: true, state: core.StateExecuted, attempts: 1,
+			check: func(t *testing.T, got Summary) {
+				if !got.SourceFinal || !got.SourceReady || !got.SourceReadyWitnessed || !got.CommitFinal || !got.ExecFinal ||
+					!got.SourceReadyHeadTime.Equal(base.Add(10*time.Minute)) || !got.SourceReadyObservedAt.Equal(base.Add(10*time.Minute)) {
+					t.Fatalf("summary dropped event facts: %#v", got)
+				}
+			}},
+		{name: "first root in total order decides", rows: Rows{Sends: []SendRow{send}, Roots: []RootRow{
+			root, func() RootRow { row := foldRoot(2, base.Add(30*time.Second)); row.RootIndex = 3; return row }(),
+		}}, wantOK: true, state: core.StateCommitted,
+			check: func(t *testing.T, got Summary) {
+				if got.CommitLogIndex != 2 || got.CommitRootIndex != 3 {
+					t.Fatalf("commit selected (%d,%d), want first (2,3)", got.CommitLogIndex, got.CommitRootIndex)
 				}
 			}},
 	}
@@ -170,6 +210,11 @@ func withSendIndex(row SendRow, index uint32) SendRow {
 
 func withExecutionSource(row ExecutionRow, selector core.ChainSelector) ExecutionRow {
 	row.SourceSelector = selector
+	return row
+}
+
+func withExecutionDest(row ExecutionRow, selector core.ChainSelector) ExecutionRow {
+	row.DestSelector = selector
 	return row
 }
 

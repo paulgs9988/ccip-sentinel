@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
-	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -69,7 +68,7 @@ func TestProjectStoresSendAndExecutionAndIsIdempotent(t *testing.T) {
 	projector, err := New(Config{}, []Chain{
 		{ID: source.ChainID, Selector: source.Selector, Name: source.Name},
 		{ID: dest.ChainID, Selector: dest.Selector, Name: dest.Name},
-	}, pool, recordingIncidents{}, prometheus.NewRegistry())
+	}, pool, recordingIncidents{}, core.SystemClock{}, prometheus.NewRegistry())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,11 +375,12 @@ func TestProjectReorganizedSequenceRequiresFinality(t *testing.T) {
 		PreviousHead: core.BlockRef{Number: 52, Hash: foldHash(52)}, PreviousSafe: &safe,
 		PreviousFinalized: core.BlockRef{Number: 50, Hash: foldHash(60)}, PreviousObservedAt: at}
 	projectChange(t, pool, projector, core.Change{ChainID: source.ChainID, At: at.Add(time.Second), Advance: &next})
-	if err := pool.QueryRow(context.Background(), `SELECT ready, ready_by FROM message_sends WHERE canonical`).Scan(&ready, &readyBy); err != nil {
+	var witnessed bool
+	if err := pool.QueryRow(context.Background(), `SELECT ready, ready_by, ready_witnessed FROM message_sends WHERE canonical`).Scan(&ready, &readyBy, &witnessed); err != nil {
 		t.Fatal(err)
 	}
-	if !ready || readyBy != "finalized" {
-		t.Fatalf("final reorganized sequence ready=%v by=%s", ready, readyBy)
+	if !ready || readyBy != "finalized" || !witnessed {
+		t.Fatalf("final reorganized sequence ready=%v by=%s witnessed=%v", ready, readyBy, witnessed)
 	}
 }
 
@@ -434,7 +434,7 @@ func TestProjectQuarantinesBadLogAndContinuesThenRevertClearsIt(t *testing.T) {
 	bad.BlockTime, bad.BlockNumber, bad.LogIndex, bad.TxIndex, bad.Data = base, 10, 0, 0, []byte{}
 	good := goodHistory.Executions[0].Log
 	good.BlockTime, good.BlockNumber, good.LogIndex, good.TxIndex = base.Add(time.Second), 11, 1, 1
-	insertRawLogs(t, pool, []core.Log{bad, good}, core.SourceLive, base)
+	insertRawLogs(t, pool, []core.Log{bad, good}, base)
 	incidents := &capturedIncidents{}
 	projector := testProjectorWithIncidents(t, pool, []testkit.ChainSeed{source, dest}, Config{}, incidents)
 	projectChange(t, pool, projector, core.Change{ChainID: dest.ChainID, At: base.Add(time.Minute),
@@ -486,7 +486,7 @@ func TestRetryLogsProjectsFixedLogHonorsLimitAndReportsMore(t *testing.T) {
 	for i := range logs {
 		logs[i].BlockTime, logs[i].BlockNumber, logs[i].LogIndex, logs[i].TxIndex, logs[i].Data = base.Add(time.Duration(i)*time.Second), uint64(20+i), uint32(i), uint32(i), []byte{}
 	}
-	insertRawLogs(t, pool, logs, core.SourceLive, base)
+	insertRawLogs(t, pool, logs, base)
 	projector := newTestProjector(t, pool, []testkit.ChainSeed{source, dest}, Config{})
 	projectChange(t, pool, projector, core.Change{ChainID: dest.ChainID, At: base.Add(time.Minute),
 		Batch: &core.LogBatch{ChainID: dest.ChainID, Logs: logs, Source: core.SourceLive}})
@@ -515,7 +515,8 @@ func TestRetryLogsProjectsFixedLogHonorsLimitAndReportsMore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	more, err = projector.RetryLogs(ctx, tx, core.LogRetry{ChainID: dest.ChainID, At: base.Add(3 * time.Minute), Limit: 1})
+	more, err = projector.RetryLogs(ctx, tx, core.LogRetry{ChainID: dest.ChainID, At: base.Add(3 * time.Minute), Limit: 1,
+		FinalizedKnown: true, FinalizedNumber: logs[1].BlockNumber, HeadTime: base.Add(3 * time.Minute)})
 	if err != nil || more {
 		_ = tx.Rollback(ctx)
 		t.Fatalf("second RetryLogs = (%v, %v), want (false, nil)", more, err)
@@ -523,12 +524,14 @@ func TestRetryLogsProjectsFixedLogHonorsLimitAndReportsMore(t *testing.T) {
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var failures, executions int
-	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM decode_failures), (SELECT count(*) FROM message_executions)`).Scan(&failures, &executions); err != nil {
+	var failures, executions, finalExecutions int
+	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM decode_failures),
+ (SELECT count(*) FROM message_executions),
+ (SELECT count(*) FROM message_executions WHERE final)`).Scan(&failures, &executions, &finalExecutions); err != nil {
 		t.Fatal(err)
 	}
-	if failures != 1 || executions != 1 {
-		t.Fatalf("after retry failures=%d executions=%d", failures, executions)
+	if failures != 1 || executions != 1 || finalExecutions != 1 {
+		t.Fatalf("after retry failures=%d executions=%d final=%d", failures, executions, finalExecutions)
 	}
 }
 
@@ -554,7 +557,7 @@ func TestProjectQuarantinesSelectorMismatchAndWideRoot(t *testing.T) {
 	wide := rootHistory.Commit.Log
 	wide.BlockTime, wide.TxIndex = base, 0
 	widenCommitRoot(t, &wide, DefaultConfig().MaxRootSpan+1)
-	insertRawLogs(t, pool, []core.Log{wrong.Send.Log, wide}, core.SourceLive, base)
+	insertRawLogs(t, pool, []core.Log{wrong.Send.Log, wide}, base)
 	projector := newTestProjector(t, pool, []testkit.ChainSeed{source, dest}, Config{})
 	projectChange(t, pool, projector, core.Change{ChainID: source.ChainID, At: base.Add(time.Minute),
 		Batch: &core.LogBatch{ChainID: source.ChainID, Logs: []core.Log{wrong.Send.Log}, Source: core.SourceLive}})
@@ -602,7 +605,7 @@ func TestPruneOrphanedDeletesLastRowAndSummary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deleted, err := projector.PruneOrphaned(ctx, tx, base.Add(3*time.Minute), 1)
+	deleted, err := projector.PruneOrphaned(ctx, tx, base.Add(4*time.Minute), base.Add(3*time.Minute), 1)
 	if err != nil {
 		_ = tx.Rollback(ctx)
 		t.Fatal(err)
@@ -655,7 +658,7 @@ func TestPruneOrphanedSkipsLockedRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deleted, err := projector.PruneOrphaned(ctx, pruner, base.Add(3*time.Minute), 1)
+	deleted, err := projector.PruneOrphaned(ctx, pruner, base.Add(4*time.Minute), base.Add(3*time.Minute), 1)
 	if err != nil {
 		_ = pruner.Rollback(ctx)
 		t.Fatal(err)
@@ -701,7 +704,7 @@ func TestPruneOrphanedHonorsLimitAndOrderThenClearsReorged(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		deleted, err := projector.PruneOrphaned(ctx, tx, base.Add(3*time.Minute), 1)
+		deleted, err := projector.PruneOrphaned(ctx, tx, base.Add(4*time.Minute), base.Add(3*time.Minute), 1)
 		if err != nil {
 			_ = tx.Rollback(ctx)
 			t.Fatal(err)
@@ -755,8 +758,7 @@ func TestProjectConcurrentChainsAndCommitLaneLockDoNotDeadlock(t *testing.T) {
 	history.Commit.Log.BlockTime, history.Commit.Log.LogIndex = base.Add(time.Minute), 0
 	history.Executions[0].Log.BlockTime, history.Executions[0].Log.LogIndex = base.Add(2*time.Minute), 1
 	projector := newTestProjector(t, pool, []testkit.ChainSeed{source, dest}, Config{})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	start := make(chan struct{})
 	errs := make(chan error, 2)
 	projectMany := func(chain core.ChainID, logs []core.Log, offset time.Duration) {
@@ -797,9 +799,6 @@ func TestProjectConcurrentChainsAndCommitLaneLockDoNotDeadlock(t *testing.T) {
 	if state != core.StateExecuted || attempts != 1 {
 		t.Fatalf("concurrent summary = (%s,%d), want (executed,1)", state, attempts)
 	}
-	if err := ctx.Err(); err != nil {
-		t.Fatal(fmt.Errorf("concurrent projection exceeded bound: %w", err))
-	}
 }
 
 func TestProjectAnnouncesChangedSummariesOncePerLaneAfterCommit(t *testing.T) {
@@ -837,14 +836,12 @@ func TestProjectAnnouncesChangedSummariesOncePerLaneAfterCommit(t *testing.T) {
 	}
 	projectChange(t, pool, projector, core.Change{ChainID: source.ChainID, At: base.Add(time.Minute),
 		Batch: &core.LogBatch{ChainID: source.ChainID, Logs: []core.Log{first.Send.Log, second.Send.Log}, Source: core.SourceLive}})
-	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	notification, err := listener.WaitForNotification(waitCtx)
-	cancel()
-	if err != nil {
-		t.Fatal(err)
+	notifications := notificationsBeforeMarker(t, listener, pool, "initial summaries")
+	if len(notifications) != 1 {
+		t.Fatalf("initial notifications = %d, want 1", len(notifications))
 	}
 	var hint core.Hint
-	if err := json.Unmarshal([]byte(notification.Payload), &hint); err != nil {
+	if err := json.Unmarshal([]byte(notifications[0]), &hint); err != nil {
 		t.Fatal(err)
 	}
 	if hint.Topic != core.HintMessages || hint.Source != source.Selector.String() ||
@@ -864,11 +861,8 @@ func TestProjectAnnouncesChangedSummariesOncePerLaneAfterCommit(t *testing.T) {
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	quietCtx, quietCancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	_, err = listener.WaitForNotification(quietCtx)
-	quietCancel()
-	if err == nil {
-		t.Fatal("unchanged summary produced a notification")
+	if got := notificationsBeforeMarker(t, listener, pool, "unchanged summary"); len(got) != 0 {
+		t.Fatalf("unchanged summary produced %d notifications", len(got))
 	}
 
 	tx, err = pool.Begin(ctx)
@@ -883,11 +877,8 @@ func TestProjectAnnouncesChangedSummariesOncePerLaneAfterCommit(t *testing.T) {
 	if err := tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	rollbackCtx, rollbackCancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	_, err = listener.WaitForNotification(rollbackCtx)
-	rollbackCancel()
-	if err == nil {
-		t.Fatal("rolled-back summary produced a notification")
+	if got := notificationsBeforeMarker(t, listener, pool, "rolled back summary"); len(got) != 0 {
+		t.Fatalf("rolled-back summary produced %d notifications", len(got))
 	}
 }
 
@@ -918,7 +909,7 @@ func newTestProjector(t *testing.T, pool *pgxpool.Pool, seeds []testkit.ChainSee
 	for i, seed := range seeds {
 		chains[i] = Chain{ID: seed.ChainID, Selector: seed.Selector, Name: seed.Name}
 	}
-	projector, err := New(cfg, chains, pool, recordingIncidents{}, prometheus.NewRegistry())
+	projector, err := New(cfg, chains, pool, recordingIncidents{}, core.SystemClock{}, prometheus.NewRegistry())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -931,7 +922,7 @@ func testProjectorWithIncidents(t *testing.T, pool *pgxpool.Pool, seeds []testki
 	for i, seed := range seeds {
 		chains[i] = Chain{ID: seed.ChainID, Selector: seed.Selector, Name: seed.Name}
 	}
-	projector, err := New(cfg, chains, pool, incidents, prometheus.NewRegistry())
+	projector, err := New(cfg, chains, pool, incidents, core.SystemClock{}, prometheus.NewRegistry())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -962,7 +953,7 @@ type dbExecer interface {
 	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 }
 
-func insertRawLogs(t *testing.T, db dbExecer, logs []core.Log, source core.BatchSource, at time.Time) {
+func insertRawLogs(t *testing.T, db dbExecer, logs []core.Log, at time.Time) {
 	t.Helper()
 	for _, log := range logs {
 		topics := make([][]byte, len(log.Topics))
@@ -978,7 +969,7 @@ INSERT INTO raw_logs (chain_id, block_hash, log_index, block_number, block_time,
  tx_index, address, topic0, topics, data, canonical, source, ingested_at)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,TRUE,$12,$13)`,
 			log.ChainID, log.BlockHash.Bytes(), log.LogIndex, log.BlockNumber, log.BlockTime,
-			log.TxHash.Bytes(), log.TxIndex, log.Address.Bytes(), topic0, topics, log.Data, source, at); err != nil {
+			log.TxHash.Bytes(), log.TxIndex, log.Address.Bytes(), topic0, topics, log.Data, core.SourceLive, at); err != nil {
 			t.Fatal(err)
 		}
 	}

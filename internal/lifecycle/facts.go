@@ -302,7 +302,8 @@ func (p *Projector) advanceSends(
 		previousSafe = value
 	}
 	hasPrevious := !advance.PreviousObservedAt.IsZero()
-	gapOK := hasPrevious && !at.Before(advance.PreviousObservedAt) && at.Sub(advance.PreviousObservedAt) <= p.cfg.MaxObservationGap
+	gapOK := hasPrevious && !advance.ObservedAt.Before(advance.PreviousObservedAt) &&
+		advance.ObservedAt.Sub(advance.PreviousObservedAt) <= p.cfg.MaxObservationGap
 
 	rows, err := tx.Query(ctx, `
 WITH candidates AS MATERIALIZED (
