@@ -38,7 +38,7 @@ SUITE_TIMEOUT ?= 30m
 FORGE ?= forge
 
 .PHONY: help build fmt fmt-check vet lint test verify web-install web-verify verify-all security migrate test-db-up test-db-down docker-build up down clean
-.PHONY: integration e2e contracts-build contracts-test bench bench-report generate generate-check live-check
+.PHONY: integration e2e contracts-build contracts-test contracts-fmt-check bench bench-report generate generate-check live-check
 
 help: ## List available targets.
 	@awk 'BEGIN {FS = ":.*## "; printf "Usage: make <target>\n\nTargets:\n"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -80,6 +80,9 @@ contracts-build: ## Compile the local harness contracts with Foundry.
 
 contracts-test: ## Run the Foundry tests of the local harness contracts.
 	cd contracts && $(FORGE) test
+
+contracts-fmt-check: ## Check the formatting of the local harness contracts.
+	cd contracts && $(FORGE) fmt --check
 
 e2e: build contracts-build ## Run the end-to-end scenarios against two local development chains, serially.
 	SENTINEL_BIN=$(CURDIR)/bin/sentinel $(GO) test -count=1 -p 1 -tags e2e -timeout $(SUITE_TIMEOUT) ./test/e2e/...

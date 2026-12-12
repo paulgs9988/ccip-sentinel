@@ -59,6 +59,22 @@ jobs:
       - name: Verify dashboard
         run: make web-verify
 
+  contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+        with:
+          version: v1.5.1
+      - name: Check formatting
+        run: make contracts-fmt-check
+      - name: Build
+        run: make contracts-build
+      - name: Test
+        run: make contracts-test
+
   security:
     runs-on: ubuntu-latest
     steps:
