@@ -87,7 +87,7 @@ func (r *headRule) Evaluate(ctx context.Context, tx pgx.Tx, at time.Time) ([]Res
 			results = append(results, Result{Key: key, State: ResultClear})
 			continue
 		}
-		if chain.status == core.ChainDegraded || chain.status == core.ChainHalted || chain.headTime.IsZero() {
+		if chain.status != core.ChainLive || chain.headTime.IsZero() {
 			results = append(results, Result{Key: key, State: ResultUnknown})
 			continue
 		}

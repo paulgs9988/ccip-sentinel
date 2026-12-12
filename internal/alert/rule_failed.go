@@ -18,6 +18,30 @@ type failedCandidate struct {
 	execAt time.Time
 }
 
+const (
+	failedCandidatesQuery = `
+SELECT message_id, exec_time
+FROM messages
+WHERE source_selector = $1::numeric AND dest_selector = $2::numeric
+  AND state = 'failed'
+  AND exec_time <= $3
+  AND exec_time > $4
+  AND (version = '1.6' OR send_chain_id IS NOT NULL)
+  AND exec_time >= $5
+ORDER BY exec_time, message_id
+LIMIT $6`
+	failedExpiredCandidatesQuery = `
+SELECT message_id, exec_time
+FROM messages
+WHERE source_selector = $1::numeric AND dest_selector = $2::numeric
+  AND state = 'failed'
+  AND exec_time <= $3
+  AND exec_time > $4
+  AND (version = '1.6' OR send_chain_id IS NOT NULL)
+ORDER BY exec_time, message_id
+LIMIT $5`
+)
+
 func (r *failedRule) Evaluate(ctx context.Context, tx pgx.Tx, at time.Time) ([]Result, error) {
 	open, err := openKeys(ctx, tx, r.kind)
 	if err != nil {
@@ -80,23 +104,15 @@ func (r *failedRule) candidates(
 	withLookback bool,
 	limit int,
 ) ([]failedCandidate, bool, error) {
-	query := `
-SELECT message_id, exec_time
-FROM messages
-WHERE source_selector = $1::numeric AND dest_selector = $2::numeric
-  AND state = 'failed'
-  AND exec_time <= $3
-  AND exec_time > $4
-  AND (version = '1.6' OR send_chain_id IS NOT NULL)`
+	query := failedExpiredCandidatesQuery
 	args := []any{
 		dest.lane.source.String(), dest.lane.dest.String(),
 		dest.view.SeenUntil.Add(-r.cfg.FailedAfter), dest.view.CoverageFrom,
 	}
 	if withLookback {
-		query += "\n  AND exec_time >= $5\nORDER BY exec_time, message_id\nLIMIT $6"
+		query = failedCandidatesQuery
 		args = append(args, dest.view.SeenUntil.Add(-r.cfg.FailedLookback), limit)
 	} else {
-		query += "\nORDER BY exec_time, message_id\nLIMIT $5"
 		args = append(args, limit)
 	}
 	rows, err := tx.Query(ctx, query, args...)

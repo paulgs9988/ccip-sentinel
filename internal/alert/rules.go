@@ -17,6 +17,38 @@ var (
 	executionTopic16 = mustHash("0x05665fe9ad095383d018353f4cbcba77e84db27dd215081bbf7cdf9ae6fbe48b")
 )
 
+const (
+	destinationCompletenessWithLiveQuery = `
+SELECT EXISTS (
+           SELECT 1 FROM lane_contracts lc
+           JOIN contracts ct ON ct.chain_id = lc.chain_id AND ct.address = lc.address
+           WHERE lc.chain_id = $1 AND lc.role = 'offramp' AND lc.remote_selector = $2::numeric
+             AND ct.supported
+             AND NOT (COALESCE($3::jsonb, '{}'::jsonb)->'addresses' ? ('0x' || encode(lc.address, 'hex')))
+       ),
+       EXISTS (
+           SELECT 1 FROM lane_contracts lc
+           JOIN contracts ct ON ct.chain_id = lc.chain_id AND ct.address = lc.address
+           WHERE lc.chain_id = $1 AND lc.role = 'offramp' AND lc.remote_selector = $2::numeric
+             AND lc.active AND NOT ct.supported AND ct.unsupported_reason <> 'older_version'
+       ),
+       EXISTS (
+           SELECT 1 FROM decode_failures
+           WHERE chain_id = $1 AND (topic0 = $4 OR topic0 = $5)
+       )`
+	destinationCompletenessWithoutLiveQuery = `
+SELECT EXISTS (
+           SELECT 1 FROM lane_contracts lc
+           JOIN contracts ct ON ct.chain_id = lc.chain_id AND ct.address = lc.address
+           WHERE lc.chain_id = $1 AND lc.role = 'offramp' AND lc.remote_selector = $2::numeric
+             AND lc.active AND NOT ct.supported AND ct.unsupported_reason <> 'older_version'
+       ),
+       EXISTS (
+           SELECT 1 FROM decode_failures
+           WHERE chain_id = $1 AND (topic0 = $3 OR topic0 = $4)
+       )`
+)
+
 type ruleBase struct {
 	cfg  Config
 	kind core.IncidentKind
@@ -25,11 +57,14 @@ type ruleBase struct {
 func (r ruleBase) Kind() core.IncidentKind { return r.kind }
 
 type lane struct {
-	source     core.ChainSelector
-	dest       core.ChainSelector
-	destID     core.ChainID
-	destName   string
-	dataSource core.DataSource
+	source        core.ChainSelector
+	dest          core.ChainSelector
+	sourceID      core.ChainID
+	destID        core.ChainID
+	destName      string
+	dataSource    core.DataSource
+	sourceIndexed bool
+	destIndexed   bool
 }
 
 func (l lane) key() string { return laneKey(l.source, l.dest) }
@@ -49,23 +84,44 @@ func configuredRules(cfg Config) []Rule {
 		&laneStatusRule{ruleBase: ruleBase{cfg: cfg, kind: core.IncidentLaneCursed}, cursed: true},
 		&laneStatusRule{ruleBase: ruleBase{cfg: cfg, kind: core.IncidentLaneDisabled}},
 	}
-	enabled := all[:0]
+	result := make([]Rule, 0, len(all))
 	for _, rule := range all {
 		if cfg.enabled(rule.Kind()) {
-			enabled = append(enabled, rule)
+			result = append(result, rule)
+		} else {
+			result = append(result, disabledRule{kind: rule.Kind()})
 		}
 	}
-	return enabled
+	return result
+}
+
+// disabledRule expires rather than clears every open incident for a rule that
+// was switched off. Expired records that the evaluator deliberately stopped
+// observing the condition; it must not claim that the condition ended.
+type disabledRule struct{ kind core.IncidentKind }
+
+func (r disabledRule) Kind() core.IncidentKind { return r.kind }
+
+func (r disabledRule) Evaluate(ctx context.Context, tx pgx.Tx, _ time.Time) ([]Result, error) {
+	open, err := openKeys(ctx, tx, r.kind)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]Result, 0, len(open))
+	for key := range open {
+		results = append(results, Result{Key: key, State: ResultClear, Expired: true})
+	}
+	return results, nil
 }
 
 func loadLanes(ctx context.Context, tx pgx.Tx) ([]lane, error) {
 	rows, err := tx.Query(ctx, `
-SELECT l.source_selector::text, l.dest_selector::text, d.chain_id, d.name,
+SELECT l.source_selector::text, l.dest_selector::text, s.chain_id, d.chain_id, d.name,
        CASE WHEN d.data_source = 'simulated' OR s.data_source = 'simulated'
             THEN 'simulated' ELSE 'live' END
 FROM lanes l
 JOIN chains d ON d.selector = l.dest_selector AND d.enabled
-LEFT JOIN chains s ON s.selector = l.source_selector
+LEFT JOIN chains s ON s.selector = l.source_selector AND s.enabled
 ORDER BY l.source_selector, l.dest_selector`)
 	if err != nil {
 		return nil, store.Classify(err)
@@ -74,8 +130,9 @@ ORDER BY l.source_selector, l.dest_selector`)
 	var result []lane
 	for rows.Next() {
 		var source, dest string
+		var sourceID *int64
 		var item lane
-		if err := rows.Scan(&source, &dest, &item.destID, &item.destName, &item.dataSource); err != nil {
+		if err := rows.Scan(&source, &dest, &sourceID, &item.destID, &item.destName, &item.dataSource); err != nil {
 			return nil, store.Classify(err)
 		}
 		item.source, err = core.ParseChainSelector(source)
@@ -86,6 +143,11 @@ ORDER BY l.source_selector, l.dest_selector`)
 		if err != nil {
 			return nil, err
 		}
+		if sourceID != nil {
+			item.sourceID = core.ChainID(*sourceID) // #nosec G115 -- chain ids are constrained positive by the schema.
+			item.sourceIndexed = true
+		}
+		item.destIndexed = true
 		result = append(result, item)
 	}
 	return result, store.Classify(rows.Err())
@@ -174,38 +236,11 @@ ORDER BY stream`, item.destID)
 	}
 
 	if facts.LiveKnown {
-		err = tx.QueryRow(ctx, `
-SELECT EXISTS (
-           SELECT 1 FROM lane_contracts lc
-           JOIN contracts ct ON ct.chain_id = lc.chain_id AND ct.address = lc.address
-           WHERE lc.chain_id = $1 AND lc.role = 'offramp' AND lc.remote_selector = $2::numeric
-             AND lc.confirmed AND ct.supported
-             AND NOT (COALESCE($3::jsonb, '{}'::jsonb)->'addresses' ? ('0x' || encode(lc.address, 'hex')))
-       ),
-       EXISTS (
-           SELECT 1 FROM lane_contracts lc
-           JOIN contracts ct ON ct.chain_id = lc.chain_id AND ct.address = lc.address
-           WHERE lc.chain_id = $1 AND lc.role = 'offramp' AND lc.remote_selector = $2::numeric
-             AND lc.active AND NOT ct.supported AND ct.unsupported_reason <> 'older_version'
-       ),
-       EXISTS (
-           SELECT 1 FROM decode_failures
-           WHERE chain_id = $1 AND (topic0 = $4 OR topic0 = $5)
-       )`, item.destID, item.source.String(), liveFilter,
+		err = tx.QueryRow(ctx, destinationCompletenessWithLiveQuery, item.destID, item.source.String(), liveFilter,
 			executionTopic20.Bytes(), executionTopic16.Bytes()).Scan(
 			&facts.UnfollowedOffRamp, &facts.UnreadableOffRamp, &facts.QuarantinedExecution)
 	} else {
-		err = tx.QueryRow(ctx, `
-SELECT EXISTS (
-           SELECT 1 FROM lane_contracts lc
-           JOIN contracts ct ON ct.chain_id = lc.chain_id AND ct.address = lc.address
-           WHERE lc.chain_id = $1 AND lc.role = 'offramp' AND lc.remote_selector = $2::numeric
-             AND lc.active AND NOT ct.supported AND ct.unsupported_reason <> 'older_version'
-       ),
-       EXISTS (
-           SELECT 1 FROM decode_failures
-           WHERE chain_id = $1 AND (topic0 = $3 OR topic0 = $4)
-       )`, item.destID, item.source.String(), executionTopic20.Bytes(), executionTopic16.Bytes()).Scan(
+		err = tx.QueryRow(ctx, destinationCompletenessWithoutLiveQuery, item.destID, item.source.String(), executionTopic20.Bytes(), executionTopic16.Bytes()).Scan(
 			&facts.UnreadableOffRamp, &facts.QuarantinedExecution)
 	}
 	if err != nil {
@@ -254,9 +289,13 @@ func laneIncident(
 	evidence []core.Evidence,
 	at time.Time,
 ) core.Incident {
+	chainID := item.destID
+	if !item.destIndexed {
+		chainID = item.sourceID
+	}
 	return core.Incident{
 		Kind: kind, Key: item.key(), Severity: severity, Title: title, Summary: summary,
-		Provenance: core.Inferred, DataSource: item.dataSource, ChainID: item.destID,
+		Provenance: core.Inferred, DataSource: item.dataSource, ChainID: chainID,
 		LaneID: item.key(), Evidence: evidence, At: at,
 	}
 }

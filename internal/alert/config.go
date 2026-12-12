@@ -209,9 +209,6 @@ func (c Config) Validate() error {
 		}
 		positiveDuration(name+" expected finality", chain.ExpectedFinality)
 		positiveDuration(name+" finality stall after", chain.FinalityStallAfter)
-		if chain.FinalityStallAfter < minimumFinalityStallAfter {
-			problems = append(problems, fmt.Errorf("alert: %s finality stall after must be at least ten minutes", name))
-		}
 		if chain.HeadStallAfter < 0 {
 			problems = append(problems, fmt.Errorf("alert: %s head stall after must not be negative", name))
 		}

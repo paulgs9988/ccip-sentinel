@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -126,6 +127,22 @@ func TestEvaluatorLostFenceCommitsNothing(t *testing.T) {
 	}
 }
 
+func TestEvaluatorCheckFenceIsFirstStatementBeforeRuleEvaluation(t *testing.T) {
+	pool := testkit.NewDB(t)
+	clock := testkit.NewClock(ruleTestTime)
+	var checked atomic.Bool
+	leases := fakeLeaseManager{checked: &checked}
+	rule := &fenceOrderRule{checked: &checked}
+	evaluator, err := NewEvaluatorWithRules(pool, staticRunner{}, leases, &recordingIncidentStore{}, clock,
+		Config{}, []Rule{rule}, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := evaluator.evaluateRule(t.Context(), core.Lease{}, rule); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestEvaluatorFailingRuleDoesNotStopOthersAndIsCounted(t *testing.T) {
 	pool := testkit.NewDB(t)
 	clock := testkit.NewClock(ruleTestTime)
@@ -203,6 +220,16 @@ type fixedRule struct {
 	err     error
 }
 
+type fenceOrderRule struct{ checked *atomic.Bool }
+
+func (r *fenceOrderRule) Kind() core.IncidentKind { return core.IncidentHeadStalled }
+func (r *fenceOrderRule) Evaluate(context.Context, pgx.Tx, time.Time) ([]Result, error) {
+	if !r.checked.Load() {
+		return nil, errors.New("rule evaluated before fence check")
+	}
+	return nil, nil
+}
+
 func (r *fixedRule) Kind() core.IncidentKind { return r.kind }
 func (r *fixedRule) Evaluate(context.Context, pgx.Tx, time.Time) ([]Result, error) {
 	return r.results, r.err
@@ -214,7 +241,10 @@ func (r staticRunner) Run(ctx context.Context, _ string, fn func(context.Context
 	return fn(ctx, r.lease)
 }
 
-type fakeLeaseManager struct{ fenceErr error }
+type fakeLeaseManager struct {
+	fenceErr error
+	checked  *atomic.Bool
+}
 
 func (f fakeLeaseManager) Acquire(context.Context, string, string, time.Duration) (core.Lease, error) {
 	return core.Lease{}, errors.New("not implemented")
@@ -225,7 +255,12 @@ func (f fakeLeaseManager) Renew(context.Context, core.Lease, time.Duration) (cor
 func (f fakeLeaseManager) Release(context.Context, core.Lease) error {
 	return errors.New("not implemented")
 }
-func (f fakeLeaseManager) CheckFence(context.Context, pgx.Tx, core.Lease) error { return f.fenceErr }
+func (f fakeLeaseManager) CheckFence(context.Context, pgx.Tx, core.Lease) error {
+	if f.checked != nil {
+		f.checked.Store(true)
+	}
+	return f.fenceErr
+}
 func (f fakeLeaseManager) Revoke(context.Context, pgx.Tx, string, time.Time) error {
 	return errors.New("not implemented")
 }

@@ -23,6 +23,12 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("validate defaults: %v", err)
 	}
+	explicit := cfg
+	explicit.Chains = append([]ChainConfig(nil), cfg.Chains...)
+	explicit.Chains[0].FinalityStallAfter = time.Minute
+	if err := explicit.Validate(); err != nil {
+		t.Fatalf("explicit positive finality threshold below default floor: %v", err)
+	}
 
 	bad := cfg
 	bad.DelayedAfter = 30 * time.Second

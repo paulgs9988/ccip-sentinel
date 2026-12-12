@@ -55,8 +55,8 @@ func (r *laneStatusRule) Evaluate(ctx context.Context, tx pgx.Tx, at time.Time) 
 	for _, item := range lanes {
 		sourceRows := matchingStatus(statuses, item.source, "onramp", item.dest)
 		destRows := matchingStatus(statuses, item.dest, "offramp", item.source)
-		source := summarizeSide(sourceRows, true)
-		dest := summarizeSide(destRows, false)
+		source := summarizeExistingSide(sourceRows, true, item.sourceIndexed)
+		dest := summarizeExistingSide(destRows, false, item.destIndexed)
 		if r.cursed {
 			results = append(results, r.curseLaneResult(item, source, dest, at))
 		} else {
@@ -87,12 +87,14 @@ WITH status_lanes AS (
     JOIN chains c ON c.chain_id = lc.chain_id
     WHERE lc.role = 'onramp' AND lc.active AND lc.confirmed AND lc.watched
 )
-SELECT l.source_selector::text, l.dest_selector::text, d.chain_id, d.name,
+SELECT l.source_selector::text, l.dest_selector::text,
+       s.chain_id, d.chain_id, COALESCE(d.name, s.name),
        CASE WHEN d.data_source = 'simulated' OR s.data_source = 'simulated'
             THEN 'simulated' ELSE 'live' END
 FROM status_lanes l
-JOIN chains d ON d.selector = l.dest_selector AND d.enabled
-LEFT JOIN chains s ON s.selector = l.source_selector
+LEFT JOIN chains d ON d.selector = l.dest_selector AND d.enabled
+LEFT JOIN chains s ON s.selector = l.source_selector AND s.enabled
+WHERE d.chain_id IS NOT NULL OR s.chain_id IS NOT NULL
 ORDER BY l.source_selector, l.dest_selector`)
 	if err != nil {
 		return nil, store.Classify(err)
@@ -101,8 +103,9 @@ ORDER BY l.source_selector, l.dest_selector`)
 	var result []lane
 	for rows.Next() {
 		var source, dest string
+		var sourceID, destID *int64
 		var item lane
-		if err := rows.Scan(&source, &dest, &item.destID, &item.destName, &item.dataSource); err != nil {
+		if err := rows.Scan(&source, &dest, &sourceID, &destID, &item.destName, &item.dataSource); err != nil {
 			return nil, store.Classify(err)
 		}
 		item.source, err = core.ParseChainSelector(source)
@@ -112,6 +115,14 @@ ORDER BY l.source_selector, l.dest_selector`)
 		item.dest, err = core.ParseChainSelector(dest)
 		if err != nil {
 			return nil, err
+		}
+		if sourceID != nil {
+			item.sourceID = core.ChainID(*sourceID) // #nosec G115 -- chain ids are constrained positive by the schema.
+			item.sourceIndexed = true
+		}
+		if destID != nil {
+			item.destID = core.ChainID(*destID) // #nosec G115 -- chain ids are constrained positive by the schema.
+			item.destIndexed = true
 		}
 		result = append(result, item)
 	}
@@ -134,17 +145,17 @@ func (r *laneStatusRule) disabledLaneResult(item lane, source, dest sideStatus, 
 
 func (r *laneStatusRule) curseLaneResult(item lane, source, dest sideStatus, at time.Time) Result {
 	key := item.key()
-	// A global curse is represented once by chain:<selector>, not once for
-	// every lane. Keep an existing lane incident unchanged until the global
-	// answer is no longer true.
-	if source.globalCurse || dest.globalCurse {
-		return Result{Key: key, State: ResultUnknown}
-	}
 	if source.specificCurse || dest.specificCurse {
 		incident := laneIncident(r.kind, item, core.SeverityCritical,
 			"Lane is cursed", "A lane RMN gate reports the remote chain cursed",
 			[]core.Evidence{{Label: "rule", Value: core.RuleLaneStatus}}, at)
 		return Result{Key: key, State: ResultFinding, Incident: incident}
+	}
+	// A solely global curse is represented once by chain:<selector>, not once
+	// for every lane. A lane-specific finding on either side wins above even
+	// when the other side is globally cursed.
+	if source.globalCurse || dest.globalCurse {
+		return Result{Key: key, State: ResultUnknown}
 	}
 	if source.curseKnown && dest.curseKnown {
 		return Result{Key: key, State: ResultClear}
@@ -234,6 +245,15 @@ func summarizeSide(rows []statusRow, onramp bool) sideStatus {
 		}
 	}
 	return result
+}
+
+func summarizeExistingSide(rows []statusRow, onramp, exists bool) sideStatus {
+	if !exists {
+		// There is no gate to answer on a side whose chain is not indexed. It is
+		// neutral, not unknown, when combining the sides the lane actually has.
+		return sideStatus{disabledKnown: true, curseKnown: true}
+	}
+	return summarizeSide(rows, onramp)
 }
 
 func matchingStatus(rows []statusRow, local core.ChainSelector, role string, remote core.ChainSelector) []statusRow {

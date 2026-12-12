@@ -223,6 +223,9 @@ func TestChainRuleBoundaries(t *testing.T) {
 			{name: "threshold exactly", age: 2 * time.Minute, status: core.ChainLive, threshold: 2 * time.Minute, wantState: ResultClear},
 			{name: "exceeds by one second", age: 2*time.Minute + time.Second, status: core.ChainLive, threshold: 2 * time.Minute, wantState: ResultFinding},
 			{name: "degraded", age: time.Hour, status: core.ChainDegraded, threshold: 2 * time.Minute, wantState: ResultUnknown},
+			{name: "unknown", age: time.Hour, status: core.ChainUnknown, threshold: 2 * time.Minute, wantState: ResultUnknown},
+			{name: "syncing", age: time.Hour, status: core.ChainSyncing, threshold: 2 * time.Minute, wantState: ResultUnknown},
+			{name: "halted", age: time.Hour, status: core.ChainHalted, threshold: 2 * time.Minute, wantState: ResultUnknown},
 			{name: "switched off", age: time.Hour, status: core.ChainLive, threshold: 0, wantState: ResultClear},
 		}
 		for _, tt := range tests {
@@ -365,11 +368,33 @@ func TestDelayedCandidatesMatchAssessMessage(t *testing.T) {
 	}
 	thresholds := f.cfg.thresholds(testSource, testDest)
 	for i := range 200 {
-		headAge := time.Duration(rng.IntN(10_801)) * time.Second
+		headAge := time.Duration(rng.IntN(int((8*24*time.Hour)/time.Second))) * time.Second
 		observedAge := time.Duration(rng.IntN(10_801)) * time.Second
+		state := core.StateSourceFinalized
+		if i%2 == 1 {
+			state = core.StateFailed
+		}
+		version := core.Version20
+		if i%3 == 1 {
+			version = core.Version16
+		}
+		sentAt := f.seen.Add(-time.Duration(rng.IntN(12*60*60)) * time.Second)
+		switch i {
+		case 0:
+			sentAt = view.CoverageFrom
+			headAge = 2 * time.Hour
+			observedAge = 2 * time.Hour
+		case 1:
+			sentAt = view.CoverageFrom.Add(-time.Second)
+		case 2:
+			headAge = f.cfg.DelayedLookback
+			observedAge = 2 * time.Hour
+		case 3:
+			headAge = f.cfg.DelayedLookback + time.Second
+		}
 		seed := messageSeed{
-			id: uint64(1000 + i), version: core.Version20, state: core.StateSourceFinalized,
-			sentAt: f.seen.Add(-9 * time.Hour), readyHead: f.seen.Add(-headAge), readyAt: f.at.Add(-observedAge),
+			id: uint64(1000 + i), version: version, state: state,
+			sentAt: sentAt, readyHead: f.seen.Add(-headAge), readyAt: f.at.Add(-observedAge), execAt: f.seen.Add(-time.Minute),
 		}
 		insertMessage(t, f.pool, seed)
 		assessment := core.AssessMessage(core.AssessInput{
@@ -377,7 +402,9 @@ func TestDelayedCandidatesMatchAssessMessage(t *testing.T) {
 			Ready: true, ReadyHeadTime: seed.readyHead, ReadyObservedAt: seed.readyAt,
 			Destination: view, Thresholds: thresholds,
 		})
-		if assessment.Has(core.FlagDelayed) {
+		insideLookback := !seed.readyHead.Before(f.seen.Add(-f.cfg.DelayedLookback))
+		insideCoverage := !seed.sentAt.Before(view.CoverageFrom)
+		if insideLookback && insideCoverage && assessment.Has(core.FlagDelayed) {
 			expected = append(expected, expectedMessage{id: testHash(seed.id), readyHead: seed.readyHead})
 		}
 	}

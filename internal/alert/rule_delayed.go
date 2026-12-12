@@ -27,6 +27,34 @@ type delayedCandidate struct {
 	committedAt     time.Time
 }
 
+const (
+	delayedCandidatesQuery = `
+SELECT message_id, version, state, reorged, send_chain_id IS NOT NULL, sent_at,
+       source_ready, source_ready_head_time, source_ready_observed_at,
+       source_ready_witnessed, committed_at
+FROM messages
+WHERE source_selector = $1::numeric AND dest_selector = $2::numeric
+  AND source_ready AND state IN ('source_finalized', 'committed', 'failed')
+  AND source_ready_head_time <= $3
+  AND source_ready_observed_at <= $4
+  AND sent_at >= $5
+  AND source_ready_head_time >= $6
+ORDER BY source_ready_head_time, message_id
+LIMIT $7`
+	delayedExpiredCandidatesQuery = `
+SELECT message_id, version, state, reorged, send_chain_id IS NOT NULL, sent_at,
+       source_ready, source_ready_head_time, source_ready_observed_at,
+       source_ready_witnessed, committed_at
+FROM messages
+WHERE source_selector = $1::numeric AND dest_selector = $2::numeric
+  AND source_ready AND state IN ('source_finalized', 'committed', 'failed')
+  AND source_ready_head_time <= $3
+  AND source_ready_observed_at <= $4
+  AND sent_at >= $5
+ORDER BY source_ready_head_time, message_id
+LIMIT $6`
+)
+
 func (r *delayedRule) Evaluate(ctx context.Context, tx pgx.Tx, at time.Time) ([]Result, error) {
 	open, err := openKeys(ctx, tx, r.kind)
 	if err != nil {
@@ -77,8 +105,8 @@ func (r *delayedRule) Evaluate(ctx context.Context, tx pgx.Tx, at time.Time) ([]
 			results = append(results, Result{Key: item.key(), State: ResultFinding, Incident: incident})
 			continue
 		}
-		if dest.view.CatchingUp || limitReached {
-			results = append(results, Result{Key: item.key(), State: ResultUnknown})
+		if state := emptyMessageResultState(dest.view.CatchingUp, limitReached); state == ResultUnknown {
+			results = append(results, Result{Key: item.key(), State: state})
 			continue
 		}
 		result := Result{Key: item.key(), State: ResultClear}
@@ -99,6 +127,13 @@ func (r *delayedRule) Evaluate(ctx context.Context, tx pgx.Tx, at time.Time) ([]
 	return appendMissingOpen(results, open), nil
 }
 
+func emptyMessageResultState(catchingUp, limitReached bool) ResultState {
+	if catchingUp || limitReached {
+		return ResultUnknown
+	}
+	return ResultClear
+}
+
 func (r *delayedRule) candidates(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -107,26 +142,16 @@ func (r *delayedRule) candidates(
 	withLookback bool,
 	limit int,
 ) ([]delayedCandidate, bool, error) {
-	query := `
-SELECT message_id, version, state, reorged, send_chain_id IS NOT NULL, sent_at,
-       source_ready, source_ready_head_time, source_ready_observed_at,
-       source_ready_witnessed, committed_at
-FROM messages
-WHERE source_selector = $1::numeric AND dest_selector = $2::numeric
-  AND source_ready AND state IN ('source_finalized', 'committed', 'failed')
-  AND source_ready_head_time <= $3
-  AND source_ready_observed_at <= $4
-  AND sent_at >= $5`
+	query := delayedExpiredCandidatesQuery
 	args := []any{
 		dest.lane.source.String(), dest.lane.dest.String(),
 		dest.view.SeenUntil.Add(-thresholds.DelayedAfter),
 		dest.view.SeenAt.Add(-thresholds.DelayedAfter), dest.view.CoverageFrom,
 	}
 	if withLookback {
-		query += "\n  AND source_ready_head_time >= $6\nORDER BY source_ready_head_time, message_id\nLIMIT $7"
+		query = delayedCandidatesQuery
 		args = append(args, dest.view.SeenUntil.Add(-r.cfg.DelayedLookback), limit)
 	} else {
-		query += "\nORDER BY source_ready_head_time, message_id\nLIMIT $6"
 		args = append(args, limit)
 	}
 	rows, err := tx.Query(ctx, query, args...)
