@@ -1365,19 +1365,20 @@ func TestCompletedDeliveryRecordsOutcomeAfterShutdown(t *testing.T) {
 
 func TestAttemptDeadlineRetriesAndClaimLossIsNotAnError(t *testing.T) {
 	f := newFixture(t, []Channel{{Name: "ops", Type: ChannelWebhook, URL: Secret("http://127.0.0.1:1")}}, nil)
-	f.service.config.DeliveryTimeout = 20 * time.Millisecond
 	id := openIncident(t, f, incidentValue("attempt-timeout", core.SeverityInfo, core.DataLive, f.clock.Now()))
 	enqueueAlert(t, f, "attempt-timeout", alertEvent{
 		IncidentID: id, Transition: core.IncidentOpened, Severity: core.SeverityInfo, TransitionAt: f.clock.Now(),
 	})
 	message := claimOne(t, f.outbox, "timeout-sender", alertTopic("ops"))
+	attempt := newExpiringContext(f.clock.Now().Add(f.service.config.DeliveryTimeout))
 	deadlineSeen := false
 	f.service.client.Transport = roundTripperFunc(func(request *http.Request) (*http.Response, error) {
 		_, deadlineSeen = request.Context().Deadline()
+		attempt.expire()
 		<-request.Context().Done()
 		return nil, request.Context().Err()
 	})
-	if err := f.service.send(context.Background(), "timeout-sender", f.service.channels[0], message); err != nil {
+	if err := f.service.sendClaimed(context.Background(), attempt, "timeout-sender", f.service.channels[0], message); err != nil {
 		t.Fatal(err)
 	}
 	if !deadlineSeen {
@@ -1418,3 +1419,32 @@ func TestRunReturnsWhenContextEnds(t *testing.T) {
 		t.Fatalf("Run did not return after cancellation")
 	}
 }
+
+// expiringContext is an attempt's context whose deadline passes when the test
+// says so. A timed-out attempt then does not depend on how long the machine
+// takes to reach the request.
+type expiringContext struct {
+	context.Context
+	deadline time.Time
+	done     chan struct{}
+	once     sync.Once
+}
+
+func newExpiringContext(deadline time.Time) *expiringContext {
+	return &expiringContext{Context: context.Background(), deadline: deadline, done: make(chan struct{})}
+}
+
+func (c *expiringContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func (c *expiringContext) Done() <-chan struct{} { return c.done }
+
+func (c *expiringContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *expiringContext) expire() { c.once.Do(func() { close(c.done) }) }
