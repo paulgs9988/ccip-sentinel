@@ -16,14 +16,17 @@ const (
 )
 
 type rates struct {
-	Failure float64
-	Abandon float64
-	Reorg   float64
-	Curse   float64
+	Failure       float64
+	Abandon       float64
+	Reorg         float64
+	Curse         float64
+	CurseMinTicks uint64
 }
 
 type plannedAction struct {
-	Kind actionKind
+	Kind       actionKind
+	Variant    uint64
+	DelayTicks uint64
 }
 
 // plan is pure: a seed and tick always produce the same actions, with no
@@ -38,7 +41,16 @@ func plan(seed, tick uint64, configured rates) []plannedAction {
 		rate float64
 	}{{actionFailure, configured.Failure}, {actionAbandon, configured.Abandon}, {actionReorg, configured.Reorg}, {actionCurse, configured.Curse}} {
 		if random.Float64() < candidate.rate {
-			result = append(result, plannedAction{Kind: candidate.kind})
+			variant := (seed + tick) % 4
+			delay := uint64(0)
+			if candidate.kind == actionFailure {
+				delay = 1 + random.Uint64N(5)
+			}
+			if candidate.kind == actionCurse {
+				variant %= 2
+				delay = configured.CurseMinTicks + random.Uint64N(5)
+			}
+			result = append(result, plannedAction{Kind: candidate.kind, Variant: variant, DelayTicks: delay})
 		}
 	}
 	return result

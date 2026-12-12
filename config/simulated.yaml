@@ -1,7 +1,5 @@
 database:
   urlEnv: SENTINEL_DATABASE_URL
-http:
-  listen: 0.0.0.0:8080
 log: { level: info, format: json }
 
 chains:
@@ -16,6 +14,8 @@ chains:
     liveLagBlocks: 20
     headStallAfter: 0s
     expectedFinality: 10s
+    extraContracts:
+      - { address: "0xa513e6e4b8f2a923d98304ec87f64353c4d5c853", role: onramp, family: "1.6", remoteSelector: "3379446385462418247" }
     providers: [ { name: anvil, url: http://127.0.0.1:8545 } ]
   - name: local-b
     chainId: 31338
@@ -28,6 +28,8 @@ chains:
     liveLagBlocks: 20
     headStallAfter: 0s
     expectedFinality: 10s
+    extraContracts:
+      - { address: "0xa513e6e4b8f2a923d98304ec87f64353c4d5c853", role: onramp, family: "1.6", remoteSelector: "3379446385462418246" }
     providers: [ { name: anvil, url: http://127.0.0.1:8546 } ]
 
 alert:

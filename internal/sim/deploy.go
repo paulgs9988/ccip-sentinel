@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/paulgs9988/ccip-sentinel/internal/ccip"
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 	"github.com/paulgs9988/ccip-sentinel/internal/sim/artifacts"
 )
@@ -76,7 +77,7 @@ func (c *Client) Deploy(ctx context.Context, local, remote core.ChainSelector) (
 		return Deployment{}, err
 	}
 	var nonce string
-	if err := c.rpc(ctx, "eth_getTransactionCount", []any{c.from.Hex(), "latest"}, &nonce); err != nil {
+	if err := c.rpc(ctx, "eth_getTransactionCount", []any{c.account().Hex(), "latest"}, &nonce); err != nil {
 		return Deployment{}, err
 	}
 	parsedNonce, err := parseQuantity(nonce)
@@ -92,7 +93,7 @@ func (c *Client) Deploy(ctx context.Context, local, remote core.ChainSelector) (
 		want core.Address
 		args []abiValue
 	}{
-		{"SimRouter", expected.Router, []abiValue{wordAddress(expected.RouterRMN), wordAddress(c.from)}},
+		{"SimRouter", expected.Router, []abiValue{wordAddress(expected.RouterRMN), wordAddress(c.account())}},
 		{"SimRMN", expected.RampRMN, nil},
 		{"SimRMN", expected.RouterRMN, nil},
 		{"SimFeeQuoter", expected.FeeQuoter20, []abiValue{dynamicString("FeeQuoter 2.0.0")}},
@@ -141,7 +142,7 @@ func (c *Client) configure(ctx context.Context, d Deployment) error {
 		{"enable 2.0 FeeQuoter", d.FeeQuoter20, callData("setDestinationEnabled(uint64,bool)", remote, wordBool(true))},
 		{"enable 1.6 FeeQuoter", d.FeeQuoter16, callData("setDestinationEnabled(uint64,bool)", remote, wordBool(true))},
 		{"configure 2.0 OnRamp", d.OnRamp20, callData("setDestChainConfig(uint64,address,bytes)", remote, wordAddress(d.Router), dynamicBytes(d.OffRamp20.Bytes()))},
-		{"configure 1.6 OnRamp", d.OnRamp16, callData("setDestChainConfig(uint64,address,bool)", remote, wordAddress(d.Router), wordBool(false))},
+		{"configure 1.6 OnRamp", d.OnRamp16, callData("setDestChainConfig(uint64,address,bool)", remote, wordAddress(c.account()), wordBool(false))},
 		{"configure 2.0 OffRamp", d.OffRamp20, callData("setSourceChainConfig(uint64,address,bool,bytes[])", remote, wordAddress(d.Router), wordBool(true), dynamicArray(dynamicBytes(addressWord(d.OnRamp20))))},
 		{"configure 1.6 OffRamp", d.OffRamp16, callData("setSourceChainConfig(uint64,address,bool,bool,bytes)", remote, wordAddress(d.Router), wordBool(true), wordBool(false), dynamicBytes(addressWord(d.OnRamp16)))},
 		{"select 2.0 OnRamp", d.Router, callData("setOnRamp(uint64,address)", remote, wordAddress(d.OnRamp20))},
@@ -154,6 +155,45 @@ func (c *Client) configure(ctx context.Context, d Deployment) error {
 		}
 	}
 	return nil
+}
+
+// DeployOrAttach deploys on a fresh node or verifies and returns the existing
+// deterministic deployment. A partial or foreign deployment is rejected.
+func (c *Client) DeployOrAttach(ctx context.Context, local, remote core.ChainSelector) (Deployment, error) {
+	expected := expectedDeployment(local, remote)
+	addresses := []core.Address{
+		expected.Router, expected.RampRMN, expected.RouterRMN, expected.FeeQuoter20,
+		expected.FeeQuoter16, expected.OnRamp20, expected.OffRamp20, expected.OnRamp16,
+		expected.OffRamp16, expected.Receiver, expected.Forwarder,
+	}
+	present := 0
+	for _, address := range addresses {
+		code, err := c.Code(ctx, address, "latest")
+		if err != nil {
+			return Deployment{}, err
+		}
+		if len(code) != 0 {
+			present++
+		}
+	}
+	if present == 0 {
+		return c.Deploy(ctx, local, remote)
+	}
+	if present != len(addresses) {
+		return Deployment{}, fmt.Errorf("sim: deterministic deployment is partial: code exists at %d of %d addresses", present, len(addresses))
+	}
+	raw, err := c.Call(ctx, expected.Router, ccip.TypeAndVersionCall(), "latest")
+	if err != nil {
+		return Deployment{}, fmt.Errorf("sim: verify existing Router: %w", err)
+	}
+	version, err := ccip.DecodeTypeAndVersionReturn(raw)
+	if err != nil {
+		return Deployment{}, fmt.Errorf("sim: deterministic Router address contains an unexpected contract: %w", err)
+	}
+	if version != "Router 1.2.0" {
+		return Deployment{}, fmt.Errorf("sim: deterministic Router address contains an unexpected contract: version %q", version)
+	}
+	return expected, nil
 }
 
 func addressWord(address core.Address) []byte { return wordAddress(address).data }

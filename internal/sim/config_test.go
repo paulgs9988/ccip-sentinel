@@ -32,6 +32,17 @@ func TestSimulatedConfiguration(t *testing.T) {
 		if chain.NetworkType != config.NetworkLocal || chain.DataSource != core.DataSimulated {
 			t.Errorf("%s classification = %s/%s", chain.Name, chain.NetworkType, chain.DataSource)
 		}
+		if len(chain.ExtraContracts) != 1 {
+			t.Fatalf("%s extra contracts = %v", chain.Name, chain.ExtraContracts)
+		}
+		extra := chain.ExtraContracts[0]
+		if extra.Address != mustAddress(t, sim.OnRamp16Address) || extra.Role != "onramp" || extra.Family != core.Version16 {
+			t.Errorf("%s 1.6 extra contract = %#v", chain.Name, extra)
+		}
+		deployment := sim.DeterministicDeployment(chain.Selector, extra.RemoteSelector)
+		if extra.Address != deployment.OnRamp16 || extra.RemoteSelector != deployment.RemoteSelector {
+			t.Errorf("%s extra contract does not match deployment: %#v", chain.Name, extra)
+		}
 	}
 }
 

@@ -11,6 +11,8 @@ import (
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 )
 
+const receiptWaitTimeout = 30 * time.Second
+
 // Receipt is the mined result returned by every simulator write.
 type Receipt struct {
 	TransactionHash core.Hash
@@ -42,6 +44,8 @@ type rpcLog struct {
 }
 
 func (c *Client) waitReceipt(ctx context.Context, hash string) (Receipt, error) {
+	deadline := c.clock.NewTimer(receiptWaitTimeout)
+	defer deadline.Stop()
 	for {
 		var raw json.RawMessage
 		if err := c.rpc(ctx, "eth_getTransactionReceipt", []any{hash}, &raw); err != nil {
@@ -52,17 +56,21 @@ func (c *Client) waitReceipt(ctx context.Context, hash string) (Receipt, error) 
 			if err := json.Unmarshal(raw, &receipt); err != nil {
 				return Receipt{}, fmt.Errorf("sim: decode transaction receipt: %w", err)
 			}
-			result, err := convertReceipt(c.chainID, receipt)
+			result, err := convertReceipt(c.currentChainID(), receipt)
 			if err != nil {
 				return Receipt{}, err
 			}
-			if result.Status != 1 {
-				return result, fmt.Errorf("sim: transaction %s reverted in block %d", result.TransactionHash, result.BlockNumber)
-			}
 			return result, nil
 		}
-		if err := c.clock.Sleep(ctx, 10*time.Millisecond); err != nil {
-			return Receipt{}, fmt.Errorf("sim: wait for transaction %s: %w", hash, err)
+		poll := c.clock.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			poll.Stop()
+			return Receipt{}, fmt.Errorf("sim: wait for transaction %s: %w", hash, ctx.Err())
+		case <-deadline.C():
+			poll.Stop()
+			return Receipt{}, fmt.Errorf("sim: wait for transaction %s exceeded %s", hash, receiptWaitTimeout)
+		case <-poll.C():
 		}
 	}
 }
@@ -164,12 +172,16 @@ func (c *Client) MoveTime(ctx context.Context, delta time.Duration) error {
 	if err := c.rpc(ctx, "anvil_increaseTime", []any{uint64(delta / time.Second)}, nil); err != nil {
 		return err
 	}
+	if err := c.guard(ctx); err != nil {
+		return err
+	}
 	return c.rpc(ctx, "evm_mine", []any{}, nil)
 }
 
 type rpcBlock struct {
-	Number string `json:"number"`
-	Hash   string `json:"hash"`
+	Number    string `json:"number"`
+	Hash      string `json:"hash"`
+	Timestamp string `json:"timestamp"`
 }
 
 // Logs returns logs in an inclusive block range for the supplied addresses.
@@ -183,15 +195,56 @@ func (c *Client) Logs(ctx context.Context, from, to uint64, addresses []core.Add
 	if err := c.rpc(ctx, "eth_getLogs", []any{filter}, &raw); err != nil {
 		return nil, err
 	}
+	chainID, err := c.readChainID(ctx)
+	if err != nil {
+		return nil, err
+	}
 	result := make([]core.Log, len(raw))
 	for i, log := range raw {
-		converted, err := convertLog(c.chainID, log)
+		converted, err := convertLog(chainID, log)
 		if err != nil {
 			return nil, err
 		}
 		result[i] = converted
 	}
 	return result, nil
+}
+
+// LogsByBlockHash returns logs selected by one canonical block hash.
+func (c *Client) LogsByBlockHash(ctx context.Context, hash core.Hash, addresses []core.Address) ([]core.Log, error) {
+	encodedAddresses := make([]string, len(addresses))
+	for i, address := range addresses {
+		encodedAddresses[i] = address.Hex()
+	}
+	filter := map[string]any{"blockHash": hash.Hex(), "address": encodedAddresses}
+	var raw []rpcLog
+	if err := c.rpc(ctx, "eth_getLogs", []any{filter}, &raw); err != nil {
+		return nil, err
+	}
+	chainID, err := c.readChainID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]core.Log, len(raw))
+	for i, log := range raw {
+		result[i], err = convertLog(chainID, log)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+func (c *Client) readChainID(ctx context.Context) (uint64, error) {
+	var encoded string
+	if err := c.rpc(ctx, "eth_chainId", []any{}, &encoded); err != nil {
+		return 0, err
+	}
+	chainID, err := parseQuantity(encoded)
+	if err != nil {
+		return 0, fmt.Errorf("sim: eth_chainId: %w", err)
+	}
+	return chainID, nil
 }
 
 // HasBlockHash reports whether the node still knows a block by hash.
@@ -221,6 +274,18 @@ func (c *Client) Block(ctx context.Context, tag string) (core.BlockRef, error) {
 		return core.BlockRef{}, err
 	}
 	return core.BlockRef{Number: number, Hash: hash}, nil
+}
+
+// BlockTimestamp returns the timestamp of a block tag or quantity.
+func (c *Client) BlockTimestamp(ctx context.Context, tag string) (uint64, error) {
+	var block *rpcBlock
+	if err := c.rpc(ctx, "eth_getBlockByNumber", []any{tag, false}, &block); err != nil {
+		return 0, err
+	}
+	if block == nil {
+		return 0, fmt.Errorf("sim: block %s not found", tag)
+	}
+	return parseQuantity(block.Timestamp)
 }
 
 // AdvanceFinalizedTo mines until the node's finalized tag is exactly target.

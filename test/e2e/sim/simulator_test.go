@@ -3,6 +3,7 @@
 package sim_test
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -28,83 +29,126 @@ func TestHarnessScenarios(t *testing.T) {
 	})
 
 	t.Run("sends executions failures and retry", func(t *testing.T) {
-		sent20, err := a.client.Send20(t.Context(), deploymentA, localsim.SendOptions{Payload: []byte("twenty success")})
-		requireNoError(t, err)
-		executed20, err := b.client.Execute20(t.Context(), deploymentB, sent20, false)
-		requireNoError(t, err)
+		routers := []routerPair{{a.client, deploymentA}, {b.client, deploymentB}}
+		sent20 := stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return a.client.Send20(t.Context(), deploymentA, localsim.SendOptions{Payload: []byte("twenty success")})
+		})
+		executed20 := stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return b.client.Execute20(t.Context(), deploymentB, sent20, false)
+		})
 		if executed20.MessageID != sent20.MessageID || executed20.SequenceNumber != sent20.SequenceNumber {
 			t.Fatal("2.0 execution does not identify its send")
 		}
+		assertExecutionResult(t, executed20, 2)
 		state, err := b.client.ExecutionState20(t.Context(), deploymentB, sent20.MessageID, "latest")
 		requireNoError(t, err)
 		if state != 2 {
 			t.Fatalf("2.0 success state = %d", state)
 		}
 
-		failed20, err := a.client.Send20(t.Context(), deploymentA, localsim.SendOptions{Payload: []byte("twenty failure")})
-		requireNoError(t, err)
-		_, err = b.client.Execute20(t.Context(), deploymentB, failed20, true)
-		requireNoError(t, err)
+		failed20 := stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return a.client.Send20(t.Context(), deploymentA, localsim.SendOptions{Payload: []byte("twenty failure")})
+		})
+		failedExecution20 := stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return b.client.Execute20(t.Context(), deploymentB, failed20, true)
+		})
+		assertExecutionResult(t, failedExecution20, 3)
 		state, err = b.client.ExecutionState20(t.Context(), deploymentB, failed20.MessageID, "latest")
 		requireNoError(t, err)
 		if state != 3 {
 			t.Fatalf("2.0 failure state = %d", state)
 		}
-		_, err = b.client.Retry20(t.Context(), deploymentB, failed20)
-		requireNoError(t, err)
+		retry20 := stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return b.client.Retry20(t.Context(), deploymentB, failed20)
+		})
+		assertExecutionResult(t, retry20, 2)
 		state, err = b.client.ExecutionState20(t.Context(), deploymentB, failed20.MessageID, "latest")
 		requireNoError(t, err)
 		if state != 2 {
 			t.Fatalf("2.0 retry state = %d", state)
 		}
 
-		sent16, err := a.client.Send16(t.Context(), deploymentA, localsim.SendOptions{Payload: []byte("sixteen success")})
-		requireNoError(t, err)
-		committed16, err := b.client.CommitRange(t.Context(), deploymentB, sent16, sent16.SequenceNumber)
-		requireNoError(t, err)
+		sent16 := stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return a.client.Send16(t.Context(), deploymentA, localsim.SendOptions{Payload: []byte("sixteen success")})
+		})
+		committed16 := stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return b.client.CommitRange(t.Context(), deploymentB, sent16, sent16.SequenceNumber)
+		})
+		if committed16.RootIndex != 0 {
+			t.Fatalf("single root index = %d", committed16.RootIndex)
+		}
 		committedAt, err := b.client.CommitTimestamp(t.Context(), deploymentB, localsim.LocalASelector, committed16.Root, "latest")
 		requireNoError(t, err)
 		if committedAt == 0 {
 			t.Fatal("1.6 root is not visible")
 		}
-		_, err = b.client.Execute16(t.Context(), deploymentB, sent16, false)
-		requireNoError(t, err)
+		executed16 := stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return b.client.Execute16(t.Context(), deploymentB, sent16, false)
+		})
+		assertExecutionResult(t, executed16, 2)
+		assertMessageHash16(t, sent16, executed16)
 		state, err = b.client.ExecutionState16(t.Context(), deploymentB, localsim.LocalASelector, sent16.SequenceNumber, "latest")
 		requireNoError(t, err)
 		if state != 2 {
 			t.Fatalf("1.6 success state = %d", state)
 		}
 
-		failed16, err := a.client.Send16(t.Context(), deploymentA, localsim.SendOptions{Payload: []byte("sixteen failure")})
-		requireNoError(t, err)
-		_, err = b.client.CommitRange(t.Context(), deploymentB, failed16, failed16.SequenceNumber)
-		requireNoError(t, err)
-		_, err = b.client.Execute16(t.Context(), deploymentB, failed16, true)
-		requireNoError(t, err)
+		failed16 := stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return a.client.Send16(t.Context(), deploymentA, localsim.SendOptions{Payload: []byte("sixteen failure")})
+		})
+		_ = stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return b.client.CommitRange(t.Context(), deploymentB, failed16, failed16.SequenceNumber)
+		})
+		failedExecution16 := stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return b.client.Execute16(t.Context(), deploymentB, failed16, true)
+		})
+		assertExecutionResult(t, failedExecution16, 3)
+		assertMessageHash16(t, failed16, failedExecution16)
 		state, err = b.client.ExecutionState16(t.Context(), deploymentB, localsim.LocalASelector, failed16.SequenceNumber, "latest")
 		requireNoError(t, err)
 		if state != 3 {
 			t.Fatalf("1.6 failure state = %d", state)
 		}
-		_, err = b.client.Retry16(t.Context(), deploymentB, failed16)
-		requireNoError(t, err)
+		retry16 := stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return b.client.Retry16(t.Context(), deploymentB, failed16)
+		})
+		assertExecutionResult(t, retry16, 2)
+		assertMessageHash16(t, failed16, retry16)
 		state, err = b.client.ExecutionState16(t.Context(), deploymentB, localsim.LocalASelector, failed16.SequenceNumber, "latest")
 		requireNoError(t, err)
 		if state != 2 {
 			t.Fatalf("1.6 retry state = %d", state)
 		}
 
-		_, err = a.client.LeaveUnexecuted20(t.Context(), deploymentA, localsim.SendOptions{})
-		requireNoError(t, err)
-		unexecuted16, err := a.client.LeaveUnexecuted16(t.Context(), deploymentA, localsim.SendOptions{})
-		requireNoError(t, err)
-		next16, err := a.client.LeaveUnexecuted16(t.Context(), deploymentA, localsim.SendOptions{})
-		requireNoError(t, err)
-		roots, err := b.client.CommitRanges(t.Context(), deploymentB, []localsim.ActionResult{unexecuted16, next16})
-		requireNoError(t, err)
+		_ = stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return a.client.LeaveUnexecuted20(t.Context(), deploymentA, localsim.SendOptions{})
+		})
+		unexecuted16 := stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return a.client.LeaveUnexecuted16(t.Context(), deploymentA, localsim.SendOptions{})
+		})
+		next16 := stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return a.client.LeaveUnexecuted16(t.Context(), deploymentA, localsim.SendOptions{})
+		})
+		roots := stableAction(t, routers, func() ([]localsim.ActionResult, error) {
+			return b.client.CommitRanges(t.Context(), deploymentB, []localsim.ActionResult{unexecuted16, next16})
+		})
 		if len(roots) != 2 || roots[0].TransactionHash != roots[1].TransactionHash || roots[0].LogIndex != roots[1].LogIndex {
 			t.Fatalf("multi-root report = %#v", roots)
 		}
+		if roots[0].RootIndex != 0 || roots[1].RootIndex != 1 {
+			t.Fatalf("multi-root indexes = %d, %d", roots[0].RootIndex, roots[1].RootIndex)
+		}
+
+		removed16 := stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return a.client.Send16(t.Context(), deploymentA, localsim.SendOptions{Payload: []byte("removed sixteen")})
+		})
+		requireNoError(t, a.client.Reorganize(t.Context(), 1, nil))
+		if removed16.BlockNumber == 0 {
+			t.Fatal("removed 1.6 send did not identify its block")
+		}
+		_ = stableAction(t, routers, func() (localsim.ActionResult, error) {
+			return a.client.Send20(t.Context(), deploymentA, localsim.SendOptions{Payload: []byte("after sixteen reorg")})
+		})
 	})
 
 	t.Run("status controls", func(t *testing.T) {
@@ -115,17 +159,84 @@ func TestHarnessScenarios(t *testing.T) {
 		before, err := a.client.Block(t.Context(), "latest")
 		requireNoError(t, err)
 		requireNoError(t, a.client.MineBlocks(t.Context(), 2))
+		beforeTime, err := a.client.BlockTimestamp(t.Context(), "latest")
+		requireNoError(t, err)
 		requireNoError(t, a.client.MoveTime(t.Context(), 5*time.Second))
 		after, err := a.client.Block(t.Context(), "latest")
 		requireNoError(t, err)
 		if after.Number != before.Number+3 {
 			t.Fatalf("head moved from %d to %d", before.Number, after.Number)
 		}
+		afterTime, err := a.client.BlockTimestamp(t.Context(), "latest")
+		requireNoError(t, err)
+		if afterTime-beforeTime != 5 {
+			t.Fatalf("MoveTime advanced timestamp by %d seconds, want 5", afterTime-beforeTime)
+		}
 	})
 
 	t.Run("reorganization", func(t *testing.T) {
 		assertReorganizations(t, a.client, deploymentA)
 	})
+}
+
+type routerPair struct {
+	client     *localsim.Client
+	deployment localsim.Deployment
+}
+
+type routerSnapshot struct {
+	onRamp   core.Address
+	offRamps []ccip.OffRampRef
+}
+
+func stableAction[T any](t *testing.T, routers []routerPair, action func() (T, error)) T {
+	t.Helper()
+	before := make([]routerSnapshot, len(routers))
+	for i, router := range routers {
+		before[i] = readRouterSnapshot(t, router)
+	}
+	result, err := action()
+	requireNoError(t, err)
+	for i, router := range routers {
+		after := readRouterSnapshot(t, router)
+		if !reflect.DeepEqual(after, before[i]) {
+			t.Fatalf("Router %s changed: before %#v, after %#v", router.deployment.Router, before[i], after)
+		}
+	}
+	return result
+}
+
+func readRouterSnapshot(t *testing.T, router routerPair) routerSnapshot {
+	t.Helper()
+	onRamp, err := ccip.DecodeGetOnRampReturn(call(t.Context(), t, router.client, router.deployment.Router, ccip.GetOnRampCall(router.deployment.RemoteSelector), "latest"))
+	requireNoError(t, err)
+	offRamps, err := ccip.DecodeGetOffRampsReturn(call(t.Context(), t, router.client, router.deployment.Router, ccip.GetOffRampsCall(), "latest"))
+	requireNoError(t, err)
+	return routerSnapshot{onRamp: onRamp, offRamps: offRamps}
+}
+
+func assertExecutionResult(t *testing.T, result localsim.ActionResult, state uint8) {
+	t.Helper()
+	if result.State != state {
+		t.Fatalf("execution event state = %d, want %d", result.State, state)
+	}
+	if state == 2 && len(result.ReturnData) != 0 {
+		t.Fatalf("successful execution return data = %x", result.ReturnData)
+	}
+	if state == 3 && len(result.ReturnData) == 0 {
+		t.Fatal("failed execution event has empty return data")
+	}
+}
+
+func assertMessageHash16(t *testing.T, send, execution localsim.ActionResult) {
+	t.Helper()
+	if send.Message16 == nil {
+		t.Fatal("1.6 send did not return its decoded message")
+	}
+	want := localsim.MessageHash16(*send.Message16, send.Emitter)
+	if execution.MessageHash != want {
+		t.Fatalf("1.6 execution message hash = %s, want %s from decoded send", execution.MessageHash, want)
+	}
 }
 
 func assertDiscovery(t *testing.T, client *localsim.Client, deployment localsim.Deployment) {
@@ -281,8 +392,12 @@ func laneEnabled(t *testing.T, client *localsim.Client, deployment localsim.Depl
 
 func assertReorganizations(t *testing.T, client *localsim.Client, deployment localsim.Deployment) {
 	t.Helper()
-	disappears, err := client.Send20(t.Context(), deployment, localsim.SendOptions{Payload: []byte("disappears")})
+	routers := []routerPair{{client, deployment}}
+	stable, err := client.Block(t.Context(), "latest")
 	requireNoError(t, err)
+	disappears := stableAction(t, routers, func() (localsim.ActionResult, error) {
+		return client.Send20(t.Context(), deployment, localsim.SendOptions{Payload: []byte("disappears")})
+	})
 	requireNoError(t, client.Reorganize(t.Context(), 1, nil))
 	logs, err := client.Logs(t.Context(), disappears.BlockNumber, disappears.BlockNumber, []core.Address{deployment.OnRamp20})
 	requireNoError(t, err)
@@ -294,9 +409,20 @@ func assertReorganizations(t *testing.T, client *localsim.Client, deployment loc
 	if exists {
 		t.Fatal("removed block hash is still present")
 	}
-
-	reappears, err := client.Send20(t.Context(), deployment, localsim.SendOptions{Payload: []byte("reappears")})
+	logs, err = client.LogsByBlockHash(t.Context(), disappears.BlockHash, []core.Address{deployment.OnRamp20})
 	requireNoError(t, err)
+	if len(logs) != 0 {
+		t.Fatalf("removed block-hash filter returned %d logs", len(logs))
+	}
+	stableAfter, err := client.Block(t.Context(), blockTag(stable.Number))
+	requireNoError(t, err)
+	if stableAfter.Hash != stable.Hash {
+		t.Fatalf("block below reorganization changed from %s to %s", stable.Hash, stableAfter.Hash)
+	}
+
+	reappears := stableAction(t, routers, func() (localsim.ActionResult, error) {
+		return client.Send20(t.Context(), deployment, localsim.SendOptions{Payload: []byte("reappears")})
+	})
 	requireNoError(t, client.MineBlocks(t.Context(), 1))
 	requireNoError(t, client.Reorganize(t.Context(), 2, []localsim.Replay{{TransactionHash: reappears.TransactionHash, BlockIndex: 1}}))
 	logs, err = client.Logs(t.Context(), reappears.BlockNumber, reappears.BlockNumber+1, []core.Address{deployment.OnRamp20})
@@ -313,13 +439,19 @@ func assertReorganizations(t *testing.T, client *localsim.Client, deployment loc
 	if logs[0].BlockHash == reappears.BlockHash {
 		t.Fatal("replayed send kept its old block hash")
 	}
+	if logs[0].BlockNumber != reappears.BlockNumber+1 {
+		t.Fatalf("replayed send block = %d, want chosen replacement block %d", logs[0].BlockNumber, reappears.BlockNumber+1)
+	}
 
 	head, err := client.Block(t.Context(), "latest")
 	requireNoError(t, err)
 	finalized, err := client.Block(t.Context(), "finalized")
 	requireNoError(t, err)
-	depth := head.Number - finalized.Number + 1
-	if err := client.Reorganize(t.Context(), depth, nil); err == nil {
+	depth := head.Number - finalized.Number
+	if err := client.Reorganize(t.Context(), depth, nil); err != nil {
+		t.Fatalf("reorganization at finalized boundary was refused: %v", err)
+	}
+	if err := client.Reorganize(t.Context(), depth+1, nil); err == nil {
 		t.Fatalf("reorganization below finalized block %d was accepted", finalized.Number)
 	}
 }

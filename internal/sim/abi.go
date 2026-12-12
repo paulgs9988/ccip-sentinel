@@ -3,6 +3,7 @@ package sim
 import (
 	"encoding/binary"
 	"fmt"
+	"math/big"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 	"golang.org/x/crypto/sha3"
@@ -37,6 +38,14 @@ func wordAddress(v core.Address) abiValue {
 }
 
 func wordHash(v core.Hash) abiValue { return abiValue{data: v.Bytes()} }
+
+func wordBig(v *big.Int) abiValue {
+	word := make([]byte, abiWord)
+	if v != nil {
+		v.FillBytes(word)
+	}
+	return abiValue{data: word}
+}
 
 func wordFixed(v []byte) abiValue {
 	word := make([]byte, abiWord)

@@ -7,7 +7,7 @@ import (
 
 func TestPlanIsDeterministicAndCoversAllActions(t *testing.T) {
 	t.Parallel()
-	configured := rates{Failure: 0.13, Abandon: 0.07, Reorg: 0.03, Curse: 0.11}
+	configured := rates{Failure: 0.13, Abandon: 0.07, Reorg: 0.03, Curse: 0.11, CurseMinTicks: 61}
 	const ticks = 100_000
 	counts := make(map[actionKind]int)
 	for tick := uint64(0); tick < ticks; tick++ {
@@ -18,6 +18,12 @@ func TestPlanIsDeterministicAndCoversAllActions(t *testing.T) {
 		}
 		for _, action := range first {
 			counts[action.Kind]++
+			if action.Kind == actionFailure && action.DelayTicks == 0 {
+				t.Errorf("failure at tick %d retries in the same tick", tick)
+			}
+			if action.Kind == actionCurse && action.DelayTicks < configured.CurseMinTicks {
+				t.Errorf("curse at tick %d lasts %d ticks, want at least %d", tick, action.DelayTicks, configured.CurseMinTicks)
+			}
 		}
 	}
 	for _, kind := range []actionKind{actionSend20A, actionSend20B, actionSend16A, actionSend16B, actionFailure, actionAbandon, actionReorg, actionCurse} {
