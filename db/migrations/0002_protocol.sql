@@ -355,6 +355,10 @@ CREATE TABLE commit_roots (
 -- The roots that cover a sequence number: max_seq_nr >= n, then filter on
 -- min_seq_nr. Ranges of one lane do not overlap in normal operation.
 CREATE INDEX commit_roots_cover ON commit_roots (dest_selector, source_selector, max_seq_nr) WHERE canonical;
+-- The same lookup among the roots a reorganisation took back, which a
+-- message's history still shows until retention deletes them.
+CREATE INDEX commit_roots_orphaned_cover ON commit_roots (dest_selector, source_selector, max_seq_nr)
+    WHERE NOT canonical;
 CREATE INDEX commit_roots_tx ON commit_roots (tx_hash);
 CREATE INDEX commit_roots_not_final ON commit_roots (chain_id, block_number) WHERE canonical AND NOT final;
 CREATE INDEX commit_roots_time ON commit_roots (chain_id, block_time) WHERE canonical;
@@ -504,8 +508,11 @@ CREATE INDEX messages_commit_tx ON messages (commit_tx_hash) WHERE commit_tx_has
 -- lane; statistics over all lanes are computed lane by lane.
 CREATE INDEX messages_executed ON messages (source_selector, dest_selector, exec_time)
     WHERE state = 'executed';
-CREATE INDEX messages_ready_seen ON messages (source_selector, dest_selector, source_ready_head_time)
-    WHERE source_ready_witnessed;
+-- The flag comes before the time so that the messages whose readiness was
+-- witnessed and those whose readiness was not are each one range of a lane.
+CREATE INDEX messages_ready_seen
+    ON messages (source_selector, dest_selector, source_ready_witnessed, source_ready_head_time)
+    WHERE source_ready;
 CREATE INDEX messages_committed ON messages (source_selector, dest_selector, committed_at)
     WHERE committed_at IS NOT NULL;
 
