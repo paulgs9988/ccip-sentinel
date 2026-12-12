@@ -715,27 +715,67 @@ authoritative. The reconciler closes the gap: once blocks are final it reads the
 It runs inside the chain engine, under the same lease. For each pass:
 
 1. `from = verified + 1` (initially the live stream's `from_block`), `to = min(from + span - 1, finalized,
-   live.next_block - 1)`. Nothing to do when `from > to`.
-2. Read `Logs(filter, from, to)` and the log-block headers, as in 7.2, through `PinOther` so that the second read comes
-   from a different provider than the first. With a single usable provider (`ErrNoProvider`) the pinned one is read
-   again; the pass is then a check against what the provider says now that the range is final, which still covers the
-   case in 6.4.
+   live.next_block - 1, owed - 1)`, where `owed` is the lowest `next_block` among the chain's back-fill streams that
+   are not complete and end at or above `from`. Nothing to do when `from > to`. A range that a back-fill stream has
+   not read yet was stored without what that stream adds (7.5), and comparing it with the whole filter would report
+   the stream's own work as a difference: the reconciler follows behind back-fill. `span` is the reconciler's own;
+   it adapts by the rules of 7.6 and shares nothing with the live stream's.
+2. Read `Logs(filter, from, to)` and the log-block headers, as in 7.2, through `PinOther` avoiding the provider the
+   live stream reads with, so that this read comes from a different provider than the one the store was written
+   from. The read also takes the header of every height at which the store holds a canonical log of the filter and
+   the read returned none, and of the recorded finalized block when the range reaches it, so that every block hash
+   the store holds for the range can be compared with the chain's. With a single usable provider (`ErrNoProvider`)
+   the pinned one is read again; the pass is then a check against what the provider says now that the range is
+   final, which still covers the case in 6.4.
 3. Compare with the stored canonical logs of the range that match the filter (address and first topic), by identity
    (block hash, log index) and content. Stored logs of an address that has left the filter (21.2) are not the
    reconciler's business: the read does not return them, and their absence from it says nothing.
 4. If they are equal: record a `match` and move `verified` to `to`.
-5. If they differ: read the range a second time, again from another provider where possible. Only a difference present
-   in both reads is acted on. If the two reads disagree with each other, record `inconclusive`, change nothing, and
-   try the range again later; one bad answer from a provider must not be able to destroy good data.
-6. To repair, in one transaction that begins with `CheckFence`, locks the live cursor and compares its filter
-   fingerprint (7.5): every block hash that appears in a difference is **affected**. Mark all stored logs of affected block hashes that the chain does not have as non-canonical; insert
-   the chain's logs at the affected heights with source `reconcile`; call `LogSink.Project` once, with the affected
-   blocks as `Reverted` and the confirmed read of the whole range as the batch, so that the derived state of those
-   blocks is rebuilt from what the chain has; record a `repaired` run with the counts; open a
-   `reconciliation_mismatch` incident with the range and the log identities as evidence; move `verified` to `to`.
+5. If they differ: read the range a second time, through a provider other than that of the first read and, where
+   there is a choice, other than the live stream's (`PinOther` avoiding both, then avoiding the first; with no other
+   provider, the first again). Every other attempt at a range that ended `inconclusive` asks `PinOther` to avoid the
+   first only, so that the live stream's provider is heard as well.
+   - The second read equals the first: the difference is confirmed, and step 6 says what is done about it.
+   - The second read equals the store, came through another provider than the first, and every log of the first
+     read is one the store has: the record stands. Another provider has shown every stored log again, and the first
+     one left some out or altered them. `Distrust` the first provider, record a `match` and move `verified` to `to`.
+   - Anything else: record `inconclusive`, change nothing, and read the range again after `ReconcileInterval`, and
+     after twice as long each time it ends `inconclusive` again, up to 32 times the interval. This includes a first
+     read that holds a log which neither the store nor the second read has. Leaving a log out is the common fault
+     of a provider and inventing one is not, so such a log is neither added on one provider's word nor dismissed on
+     another's. One bad answer from a provider must not be able to destroy good data, nor to end the search for a
+     log that was missed.
+6. What is done about a confirmed difference depends on what it is.
+   - **Another block.** At some height the reads report another block hash than the store holds: that of a stored
+     canonical log, or that of the recorded finalized block. By 6.4 everything stored at or below the finalized
+     block is final, so this is not a gap in the record of a block: it is a reorganisation beyond finality that was
+     found late, and reconciliation never replaces a final block. Two providers contradict the record, or the only
+     one does, which is the last case of 7.4, and the engine does what it does there, except that there is no
+     observation to record in `reorgs`: in one transaction that begins with `CheckFence` and locks the live cursor
+     it halts the live stream (`halt_kind = 'finality_violation'`), sets the chain to `halted`, opens a
+     `reorg_beyond_finality` incident with each height, both of its hashes and the providers as evidence, and
+     records the run as `inconclusive`. Nothing in the range is repaired. `chain inspect` and `chain resume` (7.7)
+     are the way on, and the range is read again once the stream has been resumed.
+   - **The record of a block is incomplete or wrong**, and every block hash agrees. When the two reads came through
+     two different providers, the store is repaired as described below. When both came through the same provider,
+     only logs that the store lacks are added: a provider that answers incompletely twice must not be able to
+     remove what was stored. If such a pass also found a stored log that the chain does not have, or one with other
+     content, it records `inconclusive` and changes nothing.
+
+   The repair is one transaction that begins with `CheckFence`, locks the live cursor and compares its filter
+   fingerprint (7.5). Every block hash that appears in a difference is **affected**. Mark all stored logs of
+   affected block hashes that the chain does not have as non-canonical; insert the chain's logs at the affected
+   heights with source `reconcile`; call `LogSink.Project` once, with the affected blocks as `Reverted` and the
+   confirmed read of the whole range as the batch, so that the derived state of those blocks is rebuilt from what
+   the chain has; record a `repaired` run with the counts; open a `reconciliation_mismatch` incident with the range
+   and the log identities as evidence; move `verified` to `to`. What an affected block had derived from logs of an
+   address that has since left the filter is not rebuilt, because the read does not return those logs; the stored
+   logs stay as they are. This is a stated limit.
 
 `chain_state.verified_number` is therefore a statement about data quality: every block at or below it was read at least
 twice, at least once after it became final, and the store matches.
+The exception is what a back-fill stream stores at or below it afterwards: those logs were read once, after
+their blocks were final (7.5).
 
 Counting. A log whose identity is stored with other content counts once as missing and once as extra. A run that
 ends `inconclusive` records the counts of its first read against the store.
@@ -743,6 +783,8 @@ ends `inconclusive` records the counts of its first read against the store.
 A pass that fails (a read that cannot be made, a repair that does not commit) is retried with the pauses of section
 11 and a smaller range. It never counts against the live stream and never halts it. `verified_number` stays where it
 was, and its distance to the final block shows in the metrics of section 16.
+The pauses pass between passes: the live loop never waits for the reconciler, and the next pass is due when the
+pause is over. A read that a provider refuses for its size shrinks the reconciler's span and not the live stream's.
 
 ## 9. Coordination
 
@@ -907,7 +949,7 @@ interface; section 22 says how the message projector meets them.
 | A provider serves no history below some depth | The depth is remembered as that provider's history floor. It stays pinnable for the blocks above; a read at or below the floor goes to another provider, and fails as unsupported when no provider serves it. | 5.2. |
 | PostgreSQL loses acknowledged commits (failover to a replica that was behind) | All state moves back to the same earlier point together and ingestion repeats from there. A fencing token may be issued twice. Alerts already delivered may be delivered again. | Data, cursors and leases are in one database; the fence check compares the holder as well as the token (9.1); delivery is at-least-once (9.2). |
 | Delivery worker crashes after sending an alert | The alert is sent again after the visibility period. | At-least-once with an idempotency key (9.2). |
-| One provider returns a wrong answer for a final range | The second read disagrees; the pass is inconclusive and nothing changes. | Section 8, step 5. |
+| One provider returns a wrong answer for a final range | A second read through another provider contradicts it. When the wrong answer left out or altered what is stored, the provider is distrusted and the pass is a match. When a read holds a log that nobody else has, the pass is inconclusive and repeated. Nothing in the store changes. | Section 8, step 5. |
 
 ## 12. Time
 
@@ -1232,7 +1274,7 @@ Defaults for the parameters named in this document. Each is a field of the ownin
 | `ingest.HaltedRetryInterval` | 5m | How often a stream halted by a failing range tries it again. |
 | `ingest.LiveLagBlocks` | per chain | Below this lag the chain is `live`. |
 | `ingest.DegradedAfter`, `ingest.HeadStallAfter` | 1m, per chain | Status thresholds. |
-| `ingest.ReconcileInterval` | 30s | Delay between reconciliation passes when there is nothing to do. |
+| `ingest.ReconcileInterval` | 30s | Delay between reconciliation passes when there is nothing to do, and the first delay before a range that ended `inconclusive` is read again (section 8, step 5). |
 | `coord.LeaseTTL` | 30s | Renewed every third of it. |
 | `coord.StandbyInterval` | 5s | How often a process that does not hold a lease tries to acquire it; jittered by ±10%. |
 | `coord.TxStatementTimeout` | 10s | Statement timeout inside a protected transaction. |

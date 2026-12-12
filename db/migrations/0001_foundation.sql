@@ -114,6 +114,8 @@ CREATE TABLE raw_logs (
 CREATE INDEX raw_logs_canonical_position ON raw_logs (chain_id, block_number, log_index) WHERE canonical;
 CREATE INDEX raw_logs_canonical_event ON raw_logs (chain_id, address, topic0, block_number) WHERE canonical;
 CREATE INDEX raw_logs_tx ON raw_logs (chain_id, tx_hash);
+-- Retention deletes logs that are no longer canonical, oldest first (9.4).
+CREATE INDEX raw_logs_orphaned_age ON raw_logs (orphaned_at, chain_id, block_number, log_index, block_hash) WHERE NOT canonical;
 
 -- Ingestion progress. Each chain has one 'live' stream that follows the head,
 -- and any number of bounded 'backfill' streams that cover history for a filter
@@ -199,6 +201,8 @@ CREATE TABLE reconciliation_runs (
 );
 
 CREATE INDEX reconciliation_runs_chain_time ON reconciliation_runs (chain_id, checked_at DESC, id DESC);
+-- Retention deletes matched runs, oldest first (9.4).
+CREATE INDEX reconciliation_runs_match_age ON reconciliation_runs (checked_at, id) WHERE outcome = 'match';
 
 -- Latest health snapshot per RPC provider, written by the process that uses
 -- the provider so that any API replica can serve it.

@@ -858,7 +858,7 @@ export interface components {
              */
             extra: number;
             /**
-             * @description match: the stored logs equal the chain. repaired: a difference was confirmed by a second read and repaired. inconclusive: two reads disagreed, nothing was changed and the range will be read again.
+             * @description match: the stored logs equal the chain. repaired: a difference was confirmed by a second read and repaired. inconclusive: a difference was seen and not acted on, and nothing was changed: the reads did not agree, one provider alone could not justify removing a stored log, or a final block differs and the chain was halted.
              * @enum {string}
              */
             outcome: "match" | "repaired" | "inconclusive";
