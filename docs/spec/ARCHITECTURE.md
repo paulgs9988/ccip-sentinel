@@ -87,7 +87,7 @@ restarted without losing or duplicating state.
 | `internal/core/` | The contract: domain types, interfaces between packages, the error taxonomy. Imports only the standard library and pgx types. |
 | `internal/store/` | Connection pool, transaction helper, PostgreSQL error classification. `internal/store/migrate` is the migration runner. |
 | `internal/rpc/` | JSON-RPC client and the provider pool (section 5). Implements `core.ChainClient`, `core.Pinner`, `core.ProviderReporter`. Owns table `provider_status`. |
-| `internal/chain/` | Finality policy, chain observation, the stored block window (section 6). Implements `core.ChainView`, `core.BlockWindow`, `core.BlockWindowWriter`. Owns tables `blocks`, `chain_state`. |
+| `internal/chain/` | Finality policy, chain observation, the stored block window (section 6). Implements `core.ChainView`, `core.BlockWindow`, `core.BlockWindowWriter`. Owns tables `chains`, `blocks`, `chain_state`. |
 | `internal/ingest/` | The ingestion engine, the finality reconciler and the resume operation (sections 7 and 8). Owns tables `raw_logs`, `ingest_cursors`, `reorgs`, `reconciliation_runs`. |
 | `internal/coord/` | Leases with fencing tokens and the transactional outbox (section 9). Implements `core.LeaseManager`, `core.Outbox`. Owns tables `leases`, `outbox`. |
 | `internal/incident/` | Incident store. Implements `core.IncidentStore`. Owns table `incidents`. |
@@ -417,6 +417,12 @@ another.
 
 A `Reorg` beyond finality has no ancestor. Its `Orphaned` is `R` followed by every stored block, and its `OldTip` is the
 stored tip, or `R` when the window is empty.
+
+When the comparison of step 5 or 6 matched, the stored blocks at and below the compared one are the blocks the
+upstream serves by number, because each stored block names its parent. If one of them is at the height of the
+upstream's finalized block and has another hash, the upstream's two answers contradict each other: `KindInconsistent`,
+and no observation is returned. The check comes after the match and not before it. Before a match, a reorganisation
+that has since become final looks the same, and that is for steps 3 and 7 to find.
 
 Whatever path an observation took, if it reports no reorganisation beyond finality and the upstream's head is at or
 above `R`, it has compared `R`, or a stored block that descends from `R`, with what the upstream serves. 7.4 relies on
@@ -2910,7 +2916,8 @@ Validation reports every problem it finds, not the first.
 `internal/config` owns the file format and the presets. It maps the file onto the configuration structs of the other
 packages and is the only package that reads the environment.
 
-At start-up the indexer role writes the configured chains to table `chains`: the file is the source of truth. A
+At start-up the indexer role writes the configured chains to table `chains`, through `internal/chain`, which owns the
+table: the file is the source of truth. A
 stored chain that the file no longer names is kept with `enabled` false; its data stays, nothing follows it, and for
 25.1 it is not indexed. The role refuses to start when a stored chain's selector or finality policy differs from the
 file, unless `--accept-chain-change` is given: a changed policy changes what "final" meant for data that is already
