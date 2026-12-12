@@ -307,7 +307,8 @@ func (s *Server) flagCountsLane(ctx context.Context, tx pgx.Tx, pair lanePair, i
 		return laneFlagCounts{LowerBound: true}, nil
 	}
 	thresholds := s.config.thresholds(pair.Source + "-" + pair.Dest)
-	query, args := buildLaneFlagCandidateQuery(pair, view, thresholds, start, end, s.config.FlagScanLimit)
+	query, args := buildLaneFlagCandidateQuery(pair, view, thresholds, s.config.DelayedLookback,
+		start, end, s.config.FlagScanLimit)
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return laneFlagCounts{}, err
@@ -343,14 +344,14 @@ func (s *Server) flagCountsLane(ctx context.Context, tx pgx.Tx, pair lanePair, i
 }
 
 func buildLaneFlagCandidateQuery(pair lanePair, view core.DestinationView, thresholds core.LaneThresholds,
-	start time.Time, end *time.Time, limit int,
+	delayedLookback time.Duration, start time.Time, end *time.Time, limit int,
 ) (string, []any) {
 	query := messageSelect + ` WHERE m.source_selector = $1::numeric AND m.dest_selector = $2::numeric
 AND m.source_ready AND m.state IN ('source_finalized','committed','failed')
 AND m.source_ready_head_time <= $3 AND m.source_ready_observed_at <= $4
-AND m.sent_at >= $5`
+AND m.source_ready_head_time >= $5 AND m.sent_at >= $6`
 	args := []any{pair.Source, pair.Dest, view.SeenUntil.Add(-thresholds.DelayedAfter),
-		view.SeenAt.Add(-thresholds.DelayedAfter), view.CoverageFrom}
+		view.SeenAt.Add(-thresholds.DelayedAfter), view.SeenUntil.Add(-delayedLookback), view.CoverageFrom}
 	if !start.IsZero() {
 		args = append(args, start)
 		query += fmt.Sprintf(` AND m.ordering_time >= $%d`, len(args))

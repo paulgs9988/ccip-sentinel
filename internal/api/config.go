@@ -89,6 +89,8 @@ type Config struct {
 	Policies map[core.ChainID]PolicyConfig
 	// DefaultThresholds applies to lanes absent from LaneThresholds.
 	DefaultThresholds core.LaneThresholds
+	// DelayedLookback bounds messages_delayed candidates by readiness time.
+	DelayedLookback time.Duration
 	// LaneThresholds is keyed by "<source selector>-<destination selector>".
 	LaneThresholds map[string]core.LaneThresholds
 	AlertRules     []AlertRule
@@ -108,6 +110,7 @@ func DefaultConfig() Config {
 			DelayedAfter: 15 * time.Minute,
 			StalledAfter: 2 * time.Hour,
 		},
+		DelayedLookback: 7 * 24 * time.Hour,
 	}
 }
 
@@ -134,6 +137,9 @@ func (c Config) Validate() error {
 	if c.DefaultThresholds.DelayedAfter < 0 ||
 		c.DefaultThresholds.StalledAfter < c.DefaultThresholds.DelayedAfter {
 		return fmt.Errorf("api: invalid default lane thresholds")
+	}
+	if c.DelayedLookback <= 0 {
+		return fmt.Errorf("api: delayed lookback must be positive")
 	}
 	for lane, thresholds := range c.LaneThresholds {
 		if thresholds.DelayedAfter < 0 || thresholds.StalledAfter < thresholds.DelayedAfter {
@@ -216,6 +222,9 @@ func configWithDefaults(c Config) (Config, error) {
 	}
 	if c.DefaultThresholds == (core.LaneThresholds{}) {
 		c.DefaultThresholds = defaults.DefaultThresholds
+	}
+	if c.DelayedLookback == 0 {
+		c.DelayedLookback = defaults.DelayedLookback
 	}
 	if c.Policies == nil {
 		c.Policies = make(map[core.ChainID]PolicyConfig)

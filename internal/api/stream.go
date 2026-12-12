@@ -375,13 +375,17 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.stream.unsubscribe(client)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Connection", "keep-alive")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeProblem(w, r, requestID, http.StatusInternalServerError, "the request could not be completed")
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Connection", "keep-alive")
 	if err := s.setStreamWriteDeadline(w); err != nil {
 		return
 	}

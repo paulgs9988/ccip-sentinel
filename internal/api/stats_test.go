@@ -144,6 +144,31 @@ WHERE message_id = $1`, fixedBytes(74)); err != nil {
 	})
 }
 
+func TestFlagCountsApplyConfiguredDelayedLookback(t *testing.T) {
+	pool, _, httpServer, clock := newMessageTestServerWithConfig(t, func(config *Config) {
+		config.DelayedLookback = time.Hour
+	})
+	if _, err := pool.Exec(context.Background(), `UPDATE ingest_cursors
+SET from_block_time = $1 WHERE chain_id = 42161 AND stream = 'live'`,
+		clock.Now().Add(-20*24*time.Hour)); err != nil {
+		t.Fatalf("extend destination coverage: %v", err)
+	}
+	sender := append(make([]byte, 19), byte(0x81))
+	receiver := append(make([]byte, 12), sender...)
+	seedMessage(t, pool, 81, clock.Now().Add(-10*24*time.Hour), sender, receiver)
+	seedMessage(t, pool, 82, clock.Now().Add(-2*24*time.Hour), sender, receiver)
+	seedMessage(t, pool, 83, clock.Now().Add(-2*time.Hour), sender, receiver)
+	if _, err := pool.Exec(context.Background(), `UPDATE messages
+SET send_block_number = NULL, finality_mode = NULL WHERE message_id = $1`, fixedBytes(83)); err != nil {
+		t.Fatalf("make incomplete send pointer: %v", err)
+	}
+	overview := getObject(t, httpServer.Client(), httpServer.URL+"/api/v1/stats/overview", http.StatusOK)
+	if overview["delayed"].(map[string]any)["count"] != float64(0) ||
+		overview["stalled"].(map[string]any)["count"] != float64(0) {
+		t.Fatalf("lookback-excluded flags = %#v", overview)
+	}
+}
+
 func TestFlagCountIncludesLimitRowAndUsesLaneThresholds(t *testing.T) {
 	t.Run("scan limit row", func(t *testing.T) {
 		pool, server, httpServer, clock := newMessageTestServer(t)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/paulgs9988/ccip-sentinel/db"
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 )
 
@@ -20,7 +21,7 @@ func (s *Server) getMeta(_ context.Context, _ pgx.Tx, r *http.Request) (queryRes
 	return queryResult{Status: http.StatusOK, Body: object{
 		"name":          "ccip-sentinel",
 		"version":       s.config.Meta.Version,
-		"schemaVersion": expectedSchemaVersion(),
+		"schemaVersion": expectedSchemaVersion(db.Migrations),
 		"commit":        s.config.Meta.Commit,
 		"builtAt":       timestamp(s.config.Meta.BuiltAt),
 		"startedAt":     timestamp(s.config.Meta.StartedAt),

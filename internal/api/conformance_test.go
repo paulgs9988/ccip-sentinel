@@ -11,6 +11,7 @@ import (
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/paulgs9988/ccip-sentinel/db"
 )
 
 func TestOpenAPIResponseSchemas(t *testing.T) {
@@ -163,7 +164,7 @@ func TestReadinessUnavailableResponse(t *testing.T) {
 	pool, _, _, _ := newMessageTestServer(t)
 	request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/readyz?ignored=true", nil)
 	recorder := httptest.NewRecorder()
-	ReadinessHandler(pool, expectedSchemaVersion()+1, time.Second).ServeHTTP(recorder, request)
+	ReadinessHandler(pool, expectedSchemaVersion(db.Migrations)+1, time.Second).ServeHTTP(recorder, request)
 	response := recorder.Result()
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusServiceUnavailable ||

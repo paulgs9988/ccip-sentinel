@@ -75,7 +75,7 @@ func TestPlanLargeAPITables(t *testing.T) {
 		SeenAt: now, LiveFrom: start, CoverageFrom: start}
 	flagQuery, flagArgs := buildLaneFlagCandidateQuery(pair, view,
 		core.LaneThresholds{DelayedAfter: 15 * time.Minute, StalledAfter: 2 * time.Hour},
-		time.Time{}, nil, 10_000)
+		7*24*time.Hour, time.Time{}, nil, 10_000)
 	cases = append(cases, planCase{"flag_candidates", flagQuery, flagArgs, []string{"messages_ready_pending"}})
 	countsQuery, countsArgs := buildLaneStoredCountsQuery(pair, start, end)
 	cases = append(cases, planCase{"lane_counts", countsQuery, countsArgs, []string{"messages_lane_order"}})

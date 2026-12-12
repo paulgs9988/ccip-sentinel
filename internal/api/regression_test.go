@@ -8,7 +8,10 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
+
+	"github.com/paulgs9988/ccip-sentinel/db"
 )
 
 func TestStoredChainWithoutConfiguredPolicy(t *testing.T) {
@@ -140,27 +143,57 @@ func TestStrictParametersAndAPIErrors(t *testing.T) {
 			assertProblemResponse(t, response, http.StatusNotFound)
 		}()
 	}
-	request, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
-		httpServer.URL+"/api/v1/messages", nil)
-	if err != nil {
-		t.Fatalf("new POST request: %v", err)
+	for _, path := range []string{"/api/v1/messages", "/api/v1/stream"} {
+		request, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+			httpServer.URL+path, nil)
+		if err != nil {
+			t.Fatalf("new POST request: %v", err)
+		}
+		response, err := httpServer.Client().Do(request)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		if response.Header.Get("Allow") != "GET, HEAD" {
+			t.Fatalf("%s Allow = %q", path, response.Header.Get("Allow"))
+		}
+		assertProblemResponse(t, response, http.StatusMethodNotAllowed)
+		_ = response.Body.Close()
 	}
-	response, err := httpServer.Client().Do(request)
-	if err != nil {
-		t.Fatalf("POST messages: %v", err)
+	for _, path := range []string{"/api/v1/messages", "/api/v1/stream"} {
+		request, err := http.NewRequestWithContext(context.Background(), http.MethodHead,
+			httpServer.URL+path, nil)
+		if err != nil {
+			t.Fatalf("new HEAD request: %v", err)
+		}
+		response, err := httpServer.Client().Do(request)
+		if err != nil {
+			t.Fatalf("HEAD %s: %v", path, err)
+		}
+		body, readErr := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if readErr != nil || response.StatusCode != http.StatusOK || len(body) != 0 {
+			t.Fatalf("HEAD %s = %d body %q read error %v", path, response.StatusCode, body, readErr)
+		}
 	}
-	defer func() { _ = response.Body.Close() }()
-	if response.Header.Get("Allow") != http.MethodGet {
-		t.Fatalf("Allow = %q", response.Header.Get("Allow"))
-	}
-	assertProblemResponse(t, response, http.StatusMethodNotAllowed)
 }
 
 func TestMetaSchemaVersionComesFromMigrations(t *testing.T) {
 	_, _, httpServer, _ := newMessageTestServer(t)
 	meta := getObject(t, httpServer.Client(), httpServer.URL+"/api/v1/meta", http.StatusOK)
-	if meta["schemaVersion"] != float64(expectedSchemaVersion()) || expectedSchemaVersion() == 0 {
-		t.Fatalf("meta schema version = %#v, embedded = %d", meta["schemaVersion"], expectedSchemaVersion())
+	embedded := expectedSchemaVersion(db.Migrations)
+	if meta["schemaVersion"] != float64(embedded) || embedded == 0 {
+		t.Fatalf("meta schema version = %#v, embedded = %d", meta["schemaVersion"], embedded)
+	}
+}
+
+func TestExpectedSchemaVersionUsesGivenFilesystem(t *testing.T) {
+	migrations := fstest.MapFS{
+		"migrations/0003_first.sql": &fstest.MapFile{Data: []byte("SELECT 3")},
+		"migrations/0017_last.sql":  &fstest.MapFile{Data: []byte("SELECT 17")},
+		"migrations/0099_note.txt":  &fstest.MapFile{Data: []byte("not a migration")},
+	}
+	if got := expectedSchemaVersion(migrations); got != 17 {
+		t.Fatalf("schema version = %d, want 17", got)
 	}
 }
 

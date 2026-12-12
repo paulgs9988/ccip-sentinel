@@ -158,6 +158,70 @@ func TestMessagePagingFiltersAndAssessment(t *testing.T) {
 		url.QueryEscape(cursor), http.StatusBadRequest)
 }
 
+func TestComputedFlagFetchesNoMoreThanPageNeeds(t *testing.T) {
+	seedPool, databaseURL := testkit.NewDBURL(t)
+	now := time.Date(2026, 12, 11, 10, 45, 0, 0, time.UTC)
+	testkit.SeedChain(t, seedPool, testkit.ChainSeed{ChainID: 1, Selector: testSourceSelector,
+		Name: "source", DisplayName: "Source", DataSource: "live", FinalityMode: core.FinalityByTag,
+		SafeTag: true, UpdatedAt: now})
+	testkit.SeedChain(t, seedPool, testkit.ChainSeed{ChainID: 42161, Selector: testDestSelector,
+		Name: "dest", DisplayName: "Dest", DataSource: "live", FinalityMode: core.FinalityByTag,
+		SafeTag: true, UpdatedAt: now})
+	seedAPIState(t, seedPool, now)
+	sender := append(make([]byte, 19), byte(0x83))
+	receiver := append(make([]byte, 12), sender...)
+	for number := byte(83); number < 88; number++ {
+		seedMessage(t, seedPool, number, now.Add(-4*time.Hour), sender, receiver)
+	}
+
+	tracer := &queryPlanTracer{}
+	poolConfig, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		t.Fatalf("parse traced pool config: %v", err)
+	}
+	poolConfig.ConnConfig.Tracer = tracer
+	pool, err := pgxpool.NewWithConfig(context.Background(), poolConfig)
+	if err != nil {
+		t.Fatalf("open traced pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	config := DefaultConfig()
+	config.Policies = map[core.ChainID]PolicyConfig{
+		1:     {Source: "preset", ExpectedFinalitySeconds: 900},
+		42161: {Source: "preset", ExpectedFinalitySeconds: 900},
+	}
+	server, err := New(pool, testkit.NewClock(now), config, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatalf("new traced server: %v", err)
+	}
+	t.Cleanup(server.Close)
+	httpServer := httptest.NewServer(server)
+	t.Cleanup(httpServer.Close)
+
+	page := getObject(t, httpServer.Client(), httpServer.URL+
+		"/api/v1/messages?limit=1&flag=delayed", http.StatusOK)
+	if len(page["items"].([]any)) != 1 {
+		t.Fatalf("flag page = %#v", page)
+	}
+	fetches := 0
+	for _, query := range tracer.snapshot() {
+		if !strings.Contains(query.SQL, "ORDER BY m.ordering_time DESC, m.message_id DESC") {
+			continue
+		}
+		fetches++
+		if len(query.Args) == 0 {
+			t.Fatalf("message fetch has no limit argument: %s", query.SQL)
+		}
+		limit, ok := query.Args[len(query.Args)-1].(int)
+		if !ok || limit > 2 {
+			t.Fatalf("message fetch limit = %#v, want at most 2", query.Args[len(query.Args)-1])
+		}
+	}
+	if fetches == 0 {
+		t.Fatal("no computed-flag message fetch was captured")
+	}
+}
+
 func TestSeededAssessMessageAgreement(t *testing.T) {
 	pool, server, httpServer, clock := newMessageTestServer(t)
 	// #nosec G404 -- deterministic test data is intentional.
@@ -258,6 +322,12 @@ func TestMessageSummaryEveryAssessmentReason(t *testing.T) {
 }
 
 func newMessageTestServer(t *testing.T) (*pgxpool.Pool, *Server, *httptest.Server, *testkit.Clock) {
+	return newMessageTestServerWithConfig(t, nil)
+}
+
+func newMessageTestServerWithConfig(t *testing.T, configure func(*Config)) (
+	*pgxpool.Pool, *Server, *httptest.Server, *testkit.Clock,
+) {
 	t.Helper()
 	pool := testkit.NewDB(t)
 	now := time.Date(2026, 12, 11, 10, 45, 0, 0, time.UTC)
@@ -274,6 +344,9 @@ func newMessageTestServer(t *testing.T) (*pgxpool.Pool, *Server, *httptest.Serve
 	config.Policies = map[core.ChainID]PolicyConfig{
 		1:     {Source: "preset", ExpectedFinalitySeconds: 900},
 		42161: {Source: "preset", ExpectedFinalitySeconds: 900},
+	}
+	if configure != nil {
+		configure(&config)
 	}
 	server, err := New(pool, clock, config, prometheus.NewRegistry())
 	if err != nil {

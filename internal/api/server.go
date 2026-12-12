@@ -94,8 +94,7 @@ func (s *Server) routes() {
 	s.query("/api/v1/stats/overview", s.getStatsOverview)
 	s.query("/api/v1/stats/latency", s.getStatsLatency)
 	s.query("/api/v1/alerts/rules", s.listAlertRules)
-	s.mux.Handle("GET /api/v1/stream", s.measured("/api/v1/stream", true, http.HandlerFunc(s.serveStream)))
-	s.mux.Handle("/api/v1/stream", s.methodNotAllowed("/api/v1/stream"))
+	s.mux.Handle("/api/v1/stream", s.getOnly("/api/v1/stream", true, http.HandlerFunc(s.serveStream)))
 	s.mux.Handle("/api/v1/", s.measured("/api/v1/*", false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestID := prepareResponse(w)
 		writeProblem(w, r, requestID, http.StatusNotFound, "no API operation matches this path")
@@ -106,23 +105,35 @@ func (s *Server) routes() {
 	})))
 	s.mux.Handle("GET /healthz", s.measured("/healthz", false, HealthHandler()))
 	s.mux.Handle("GET /readyz", s.measured("/readyz", false,
-		ReadinessHandler(s.pool, expectedSchemaVersion(), s.config.QueryTimeout)))
+		ReadinessHandler(s.pool, expectedSchemaVersion(db.Migrations), s.config.QueryTimeout)))
 }
 
 func (s *Server) query(route string, handler queryHandler) {
-	s.mux.Handle("GET "+route, s.measured(route, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.mux.Handle(route, s.getOnly(route, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.serveQuery(w, r, handler)
 	})))
-	s.mux.Handle(route, s.methodNotAllowed(route))
 }
 
-func (s *Server) methodNotAllowed(route string) http.Handler {
-	return s.measured(route, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestID := prepareResponse(w)
-		w.Header().Set("Allow", http.MethodGet)
-		writeProblem(w, r, requestID, http.StatusMethodNotAllowed, "this operation only supports GET")
+func (s *Server) getOnly(route string, stream bool, next http.Handler) http.Handler {
+	return s.measured(route, stream, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			next.ServeHTTP(w, r)
+		case http.MethodHead:
+			next.ServeHTTP(&headResponseWriter{ResponseWriter: w}, r)
+		default:
+			requestID := prepareResponse(w)
+			w.Header().Set("Allow", http.MethodGet+", "+http.MethodHead)
+			writeProblem(w, r, requestID, http.StatusMethodNotAllowed, "this operation only supports GET and HEAD")
+		}
 	}))
 }
+
+type headResponseWriter struct {
+	http.ResponseWriter
+}
+
+func (*headResponseWriter) Write(body []byte) (int, error) { return len(body), nil }
 
 type statusWriter struct {
 	http.ResponseWriter
@@ -204,8 +215,8 @@ func (s *Server) serveQuery(w http.ResponseWriter, r *http.Request, handler quer
 	writeJSON(w, result.Status, result.Body)
 }
 
-func expectedSchemaVersion() int {
-	paths, err := fs.Glob(db.Migrations, "migrations/*.sql")
+func expectedSchemaVersion(migrations fs.FS) int {
+	paths, err := fs.Glob(migrations, "migrations/*.sql")
 	if err != nil {
 		return 0
 	}
