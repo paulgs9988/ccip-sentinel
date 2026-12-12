@@ -29,7 +29,7 @@ type Client struct {
 }
 
 // NewClient constructs a client. The chain id is deliberately checked before
-// every transaction and development-node mutation.
+// every transaction and every call that changes the state of a development node.
 func NewClient(url string, developmentChainIDs []uint64, clock core.Clock, random *rand.Rand) (*Client, error) {
 	if url == "" {
 		return nil, errors.New("sim: node URL is empty")
