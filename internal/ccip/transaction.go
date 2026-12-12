@@ -54,9 +54,9 @@ type Execute20Details struct {
 	GasLimitOverride bool
 }
 
-// DecodeExecute20Call decodes execute(bytes,address[],bytes[],uint32).
-// DecodeExecute20Call decodes the answer. Malformed data gives a *DecodeError with reason
-// layout.
+// DecodeExecute20Call decodes the calldata of a direct OffRamp 2.0 call
+// execute(bytes,address[],bytes[],uint32). Malformed calldata gives a
+// *DecodeError with reason layout.
 func DecodeExecute20Call(input []byte) (Execute20Details, error) {
 	v, err := decodeExecute20Call(input)
 	return v, viewError("execute call", err)

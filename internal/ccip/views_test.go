@@ -533,3 +533,34 @@ func distinctValueArray(count, n int) []byte {
 	}
 	return encodeDynamicTestArray(values...)
 }
+
+func TestOffRampSourceConfigJudgesFamilyBeforeData(t *testing.T) {
+	inputs := map[string][]byte{
+		"no data":        nil,
+		"one word":       make([]byte, 32),
+		"offset outside": append(make([]byte, 31), 0xff),
+	}
+	for name, data := range inputs {
+		t.Run(name, func(t *testing.T) {
+			_, err := DecodeOffRampSourceChainConfigReturn(data, core.MessageVersion("bogus"))
+			if err == nil {
+				t.Fatal("an unsupported family was accepted")
+			}
+			var decodeErr *DecodeError
+			if errors.As(err, &decodeErr) {
+				t.Fatalf("an unsupported family was reported as malformed return data: %v", err)
+			}
+			if !strings.Contains(err.Error(), "unsupported OffRamp family") {
+				t.Fatalf("error = %v, want the unsupported family named", err)
+			}
+		})
+	}
+	// The same data under a supported family is malformed return data.
+	for _, family := range []core.MessageVersion{core.Version16, core.Version20} {
+		_, err := DecodeOffRampSourceChainConfigReturn(nil, family)
+		var decodeErr *DecodeError
+		if !errors.As(err, &decodeErr) || decodeErr.Reason != ReasonLayout {
+			t.Fatalf("family %s, no data: error = %v, want a layout decode error", family, err)
+		}
+	}
+}

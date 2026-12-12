@@ -579,6 +579,11 @@ func DecodeOffRampSourceChainConfigReturn(data []byte, family core.MessageVersio
 }
 
 func decodeOffRampSourceChainConfigReturn(data []byte, family core.MessageVersion) (OffRampSourceConfig, error) {
+	// The family is the caller's argument: it is judged before the data, so
+	// that a wrong argument is never reported as malformed return data.
+	if family != core.Version16 && family != core.Version20 {
+		return OffRampSourceConfig{}, fmt.Errorf("unsupported OffRamp family %q", family)
+	}
 	d := abiDecoder{data: data}
 	base, err := d.relativeOffset(0, 0)
 	if err != nil {
