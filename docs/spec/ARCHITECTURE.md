@@ -3020,9 +3020,13 @@ which allows copying and non-production use; a copy would remain under that lice
 repository that is otherwise MIT, and the project prefers one licence throughout. Chainlink's codec libraries and
 client interfaces are MIT and could have been reused with their notices; they are not, so that the harness and the
 decoders (20.8) do not share code that could hide the same mistake in both. What the project's contracts have in
-common with Chainlink's is the signatures of events and functions, which they must have to stand in for them. Whether
-a declaration of such a signature is a derivative work is a legal question this document does not answer; it is
-listed for the publication decision (`docs/research/chainlink-local.md` section 6, `docs/adr/0021`).
+common with Chainlink's is what they must have to stand in for them: the signatures of events and functions, and
+the formats those carry, each written again from its definition: the packed message of 20.2, the message id of 20.5,
+and the hash of an executed 1.6 message, whose preimage follows Chainlink's field for field because the event
+carries that hash. The rules the contracts enforce are the project's own model of the rules Chainlink's enforce,
+written after reading them. Whether a declaration of such a signature, or the same hash computed over the same
+fields, is a derivative work is a legal question this document does not answer; it is listed for the publication
+decision (`docs/research/chainlink-local.md` section 6, `docs/adr/0021`).
 
 Chainlink Local was considered and does not fit (same note, sections 4 and 5). Its local mode runs both sides in one
 transaction on one chain, without ramps, and emits neither `CCIPMessageSent` nor `ExecutionStateChanged`. Its fork

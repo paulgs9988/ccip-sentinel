@@ -54,8 +54,10 @@ Better:
 - Every scenario of §32.3 is scripted and deterministic: failures, retries, curses, disabled lanes and reorganisations
   happen when the test says.
 - The demo runs offline, from a fixed deployment whose Router addresses are constants (§32.2).
-- No source of Chainlink's enters the repository, so the repository has one licence. The contracts have only event
-  and function signatures in common with Chainlink's (§32.1). Chainlink's MIT codec libraries and interfaces could
+- No source of Chainlink's enters the repository, so the repository has one licence. The contracts have event and
+  function signatures in common with Chainlink's, and the formats those carry, written again from their
+  definitions: the packed 2.0 message, the 1.6 message id and the hash of an executed 1.6 message, whose preimage
+  follows Chainlink's field for field (§32.1). Chainlink's MIT codec libraries and interfaces could
   have been reused with their notices and are not, so that the harness and the decoders share no code that could hide
   the same mistake in both.
 
@@ -68,7 +70,8 @@ Worse, stated without softening:
   fixture is captured, the simulator will keep emitting the old one and every local test will pass.
 - The contracts are the project's own model of the on-chain rules (§20.4, §20.5, §21.3). Where that model is wrong,
   the indexer and the simulator can agree with each other and both disagree with the protocol.
-- Whether declaring the same event and function signatures as a BUSL-licensed source is itself a derivative use is a
-  legal question this record does not answer. It is listed for the publication decision
+- Whether declaring the same event and function signatures as a BUSL-licensed source, or computing the same hash
+  over the same fields, is itself a derivative use is a legal question this record does not answer. It is listed
+  for the publication decision
   (`docs/research/chainlink-local.md` §7 question 6).
 - `contracts/` is a second toolchain (Foundry) in the repository, with its own build and its own tests.
