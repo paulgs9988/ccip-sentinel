@@ -20,3 +20,11 @@ condition = "AND"
 paths = ['''^fixtures/golden/''']
 regexTarget = "line"
 regexes = ['''^\s*"[A-Za-z0-9_]+"\s*:\s*"(0x[0-9a-fA-F]*|[0-9]+)",?\s*$''']
+
+[[allowlists]]
+description = "Examples in the API description name token contracts by their public on-chain addresses. A quoted hex value in a field whose name ends in Token is an address, not a credential."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^api/openapi\.yaml$''']
+regexTarget = "line"
+regexes = ['''^\s*[A-Za-z]*Token:\s*"0x[0-9a-f]{40}([0-9a-f]{24})?"\s*$''']
