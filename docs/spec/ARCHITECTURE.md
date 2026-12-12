@@ -2561,7 +2561,9 @@ with the highest severity the incident had while it was open (9.3): a severity c
 and a channel that was told an incident opened or escalated is told that it ended.
 
 Both stages work within the time of 9.2. It runs from the claim and covers reading the incident, the request and
-reading the response. Each worker's consumer name contains a token drawn when its process starts, so that the name
+reading the response. For a webhook, a status that arrived in that time decides the outcome: the rest of the
+response is read only up to `delivery.MaxResponseBytes` and to the end of that time, and changes nothing.
+Each worker's consumer name contains a token drawn when its process starts, so that the name
 belongs to one worker of one process run.
 
 A message that can never be routed or delivered is buried at once, in either stage: one whose payload cannot be
