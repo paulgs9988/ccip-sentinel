@@ -64,6 +64,10 @@ test: ## Run all tests once with race detection and shuffled order.
 
 verify: fmt-check vet lint build test ## Run the Go acceptance gate.
 
+.PHONY: plans
+plans: ## Run the query-plan tests, one package at a time: each fills tables with enough rows for the planner's choice to matter.
+	SENTINEL_TEST_PLANS=1 $(GO) test -count=1 -p 1 -run Plan ./internal/...
+
 web-install: ## Install the dashboard's locked dependencies.
 	cd web && $(NPM) ci --no-audit --no-fund
 

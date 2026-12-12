@@ -44,6 +44,10 @@ jobs:
         env:
           SENTINEL_TEST_DATABASE_URL: postgres://sentinel:sentinel@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/sentinel?sslmode=disable
         run: make verify
+      - name: Query plans
+        env:
+          SENTINEL_TEST_DATABASE_URL: postgres://sentinel:sentinel@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/sentinel?sslmode=disable
+        run: make plans
 
   web:
     runs-on: ubuntu-latest
