@@ -101,7 +101,7 @@ func SyncConfiguredChains(
 	for _, chain := range configured {
 		byID[chain.ChainID] = chain
 	}
-	if err := validateKeyExchanges(stored, byID); err != nil {
+	if err := validateStoredKeyTakeovers(stored, byID); err != nil {
 		return nil, err
 	}
 
@@ -320,7 +320,7 @@ func validateFinalRegistry(stored []storedChain, configured map[core.ChainID]Con
 	return nil
 }
 
-func validateKeyExchanges(stored []storedChain, configured map[core.ChainID]ConfiguredChain) error {
+func validateStoredKeyTakeovers(stored []storedChain, configured map[core.ChainID]ConfiguredChain) error {
 	nameOwners := make(map[string]storedChain, len(stored))
 	selectorOwners := make(map[core.ChainSelector]storedChain, len(stored))
 	for _, row := range stored {
@@ -329,22 +329,6 @@ func validateKeyExchanges(stored []storedChain, configured map[core.ChainID]Conf
 	}
 
 	var problems []string
-	seen := make(map[string]struct{})
-	add := func(field string, first, second storedChain) {
-		low, high := first.ChainID, second.ChainID
-		if low > high {
-			low, high = high, low
-			first, second = second, first
-		}
-		key := fmt.Sprintf("%s:%d:%d", field, low, high)
-		if _, exists := seen[key]; exists {
-			return
-		}
-		seen[key] = struct{}{}
-		problems = append(problems, fmt.Sprintf(
-			"chains %q (id %s) and %q (id %s) cannot exchange %s in one start; make the change in two steps",
-			first.Name, first.ChainID, second.Name, second.ChainID, field))
-	}
 	for _, row := range stored {
 		desired, named := configured[row.ChainID]
 		if !named {
@@ -352,16 +336,16 @@ func validateKeyExchanges(stored []storedChain, configured map[core.ChainID]Conf
 		}
 		if desired.Name != row.Name {
 			if owner, exists := nameOwners[desired.Name]; exists && owner.ChainID != row.ChainID {
-				if ownerDesired, moving := configured[owner.ChainID]; moving && ownerDesired.Name == row.Name {
-					add("names", row, owner)
-				}
+				problems = append(problems, fmt.Sprintf(
+					"chain %q (id %s) cannot take stored name %q from chain %q (id %s) in one start; make the change in two steps",
+					row.Name, row.ChainID, desired.Name, owner.Name, owner.ChainID))
 			}
 		}
 		if desired.Selector != row.Selector {
 			if owner, exists := selectorOwners[desired.Selector]; exists && owner.ChainID != row.ChainID {
-				if ownerDesired, moving := configured[owner.ChainID]; moving && ownerDesired.Selector == row.Selector {
-					add("selectors", row, owner)
-				}
+				problems = append(problems, fmt.Sprintf(
+					"chain %q (id %s) cannot take stored selector %s from chain %q (id %s) in one start; make the change in two steps",
+					row.Name, row.ChainID, desired.Selector, owner.Name, owner.ChainID))
 			}
 		}
 	}

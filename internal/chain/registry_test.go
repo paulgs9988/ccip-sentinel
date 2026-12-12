@@ -185,36 +185,100 @@ func TestSyncConfiguredChainsRejectsConflictsWithRetainedDisabledRows(t *testing
 	}
 }
 
-func TestSyncConfiguredChainsRefusesStoredNameAndSelectorExchangesBeforeWriting(t *testing.T) {
-	for _, field := range []string{"names", "selectors"} {
+func TestSyncConfiguredChainsRefusesEveryStoredNameAndSelectorTakeoverBeforeWriting(t *testing.T) {
+	tests := []struct {
+		name        string
+		storedCount int
+		change      func([]ConfiguredChain)
+		reverse     bool
+		want        string
+	}{
+		{
+			name: "two name exchange", storedCount: 2,
+			change: func(chains []ConfiguredChain) { chains[0].Name, chains[1].Name = chains[1].Name, chains[0].Name },
+			want:   `chain "a" (id 1) cannot take stored name "b" from chain "b" (id 2)`,
+		},
+		{
+			name: "two selector exchange", storedCount: 2,
+			change: func(chains []ConfiguredChain) {
+				chains[0].Selector, chains[1].Selector = chains[1].Selector, chains[0].Selector
+			},
+			want: `chain "a" (id 1) cannot take stored selector 102 from chain "b" (id 2)`,
+		},
+		{
+			name: "three name rotation", storedCount: 3,
+			change: func(chains []ConfiguredChain) {
+				chains[0].Name, chains[1].Name, chains[2].Name = chains[1].Name, chains[2].Name, chains[0].Name
+			},
+			want: `chain "a" (id 1) cannot take stored name "b" from chain "b" (id 2)`,
+		},
+		{
+			name: "three selector rotation", storedCount: 3,
+			change: func(chains []ConfiguredChain) {
+				chains[0].Selector, chains[1].Selector, chains[2].Selector =
+					chains[1].Selector, chains[2].Selector, chains[0].Selector
+			},
+			want: `chain "a" (id 1) cannot take stored selector 102 from chain "b" (id 2)`,
+		},
+		{
+			name: "takeover without cycle configured forward", storedCount: 2,
+			change: func(chains []ConfiguredChain) { chains[0].Name, chains[1].Name = "b", "c" },
+			want:   `chain "a" (id 1) cannot take stored name "b" from chain "b" (id 2)`,
+		},
+		{
+			name: "takeover without cycle configured reverse", storedCount: 2, reverse: true,
+			change: func(chains []ConfiguredChain) { chains[0].Name, chains[1].Name = "b", "c" },
+			want:   `chain "a" (id 1) cannot take stored name "b" from chain "b" (id 2)`,
+		},
+	}
+	for _, tc := range tests {
 		for _, accept := range []bool{false, true} {
-			t.Run(field+fmt.Sprintf("/accept_%t", accept), func(t *testing.T) {
+			t.Run(tc.name+fmt.Sprintf("/accept_%t", accept), func(t *testing.T) {
 				pool := testkit.NewDB(t)
-				one := registryConfig(1, 101, "a")
-				two := registryConfig(2, 102, "b")
-				testkit.SeedChain(t, pool, registrySeed(one, storeTestTime, false))
-				testkit.SeedChain(t, pool, registrySeed(two, storeTestTime, false))
+				stored := []ConfiguredChain{
+					registryConfig(1, 101, "a"), registryConfig(2, 102, "b"), registryConfig(3, 103, "c"),
+				}[:tc.storedCount]
+				for _, chain := range stored {
+					testkit.SeedChain(t, pool, registrySeed(chain, storeTestTime, false))
+				}
 				before := tableJSON(t, pool, `SELECT * FROM chains ORDER BY chain_id`)
-				if field == "names" {
-					one.Name, two.Name = two.Name, one.Name
-				} else {
-					one.Selector, two.Selector = two.Selector, one.Selector
+				configured := slices.Clone(stored)
+				tc.change(configured)
+				if tc.reverse {
+					slices.Reverse(configured)
 				}
 
-				err := syncRegistryError(pool, []ConfiguredChain{one, two}, accept, storeTestTime.Add(time.Hour))
+				err := syncRegistryError(pool, configured, accept, storeTestTime.Add(time.Hour))
 				if core.KindOf(err) != core.KindInvalidRequest {
 					t.Fatalf("SyncConfiguredChains() error = %v, want KindInvalidRequest", err)
 				}
-				for _, fragment := range []string{`"a"`, `"b"`, field, "two steps"} {
+				for _, fragment := range []string{tc.want, "two steps"} {
 					if !strings.Contains(err.Error(), fragment) {
 						t.Errorf("error %q does not contain %q", err, fragment)
 					}
 				}
 				if after := tableJSON(t, pool, `SELECT * FROM chains ORDER BY chain_id`); after != before {
-					t.Fatalf("rejected exchange wrote rows\nbefore: %s\nafter:  %s", before, after)
+					t.Fatalf("rejected key takeover wrote rows\nbefore: %s\nafter:  %s", before, after)
 				}
 			})
 		}
+	}
+}
+
+func TestSyncConfiguredChainsAcceptsPlainRenameToUnusedName(t *testing.T) {
+	pool := testkit.NewDB(t)
+	stored := registryConfig(1, 101, "a")
+	testkit.SeedChain(t, pool, registrySeed(stored, storeTestTime, false))
+	configured := stored
+	configured.Name = "unused"
+
+	changes := syncRegistry(t, pool, []ConfiguredChain{configured}, true, storeTestTime.Add(time.Hour))
+	if len(changes) != 1 || changes[0].Kind != ChainUpdated || !slices.Contains(changes[0].Fields, "name") {
+		t.Fatalf("accepted rename changes = %#v, want one name update", changes)
+	}
+	row := readRegistryRows(t, pool)[0]
+	if row.Name != configured.Name {
+		t.Fatalf("stored name = %q, want %q", row.Name, configured.Name)
 	}
 }
 
