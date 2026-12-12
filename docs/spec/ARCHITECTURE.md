@@ -1455,14 +1455,17 @@ Decoding is strict, because every value becomes a row that other conclusions are
   have zero bytes above its width.
 - A dynamic value is padded with zero bytes to a whole word, and the data holds nothing after the furthest part its
   layout reaches. Bytes left over are refused for every event alike.
-- The elements of an array of tuples lie inside the data, each after the one before it, and no two share bytes. An
-  encoding whose offsets name one element twice, or go back, is refused, although a lenient reader could follow it:
-  no encoder writes one, and it is how a short log could be made to stand for a long one. The cost of reading a log
-  is thereby bounded by its length.
+- Where an array locates its elements by offsets (an array of `bytes`, or of tuples with a dynamic member), the
+  elements lie inside the data in the order of the array: the first begins at or after the end of the offsets, and
+  each of the others at or after the end of the one before it, counted with its dynamic members and their padding.
+  An encoding whose offsets name one element twice, go back, or let two elements share bytes is refused, although a
+  lenient reader could follow it: no encoder writes one, and it is how a short input could be made to stand for a
+  long one. The cost of reading an input is thereby bounded by its length.
 - Sequence numbers above `2^63 - 1` are refused: they are stored as signed 64-bit integers, and no lane will reach
   them.
-- No input makes the decoder panic, read outside the log, or allocate more than a small multiple of the log's size.
-  This is a fuzz target.
+- No input makes a decoder panic, read outside its input, or allocate more than a small multiple of the input's
+  size. This holds for the logs and for the return data of the view calls of section 21, which the same rules
+  decode, and both are fuzz targets.
 
 A decode that fails returns a `*ccip.DecodeError` with one of these reasons. The reason is also the `reason` column of
 the quarantine (20.7) and the label of its metric.
@@ -1517,7 +1520,8 @@ The quarantine holds canonical logs only: a row goes when its block is reverted 
 when the chain has no quarantined log left.
 
 `ccip.DecoderVersion` is an untyped integer constant (`const DecoderVersion = 1`) that is raised with every change to
-decoding behaviour.
+the decoding behaviour of a released version: it tells the rows of the quarantine apart by the decoder that wrote
+them, and no row exists that an unreleased decoder wrote. It is 1 in the first release.
 
 Errors of any other kind (the database, a violated invariant in the projector itself) still fail the call and are
 handled by 7.3.
@@ -1546,7 +1550,9 @@ single state of the chain.
 3. `Router.getOnRamp(selector)` for every candidate destination: the **watched selectors** (the selectors of the other
    configured chains and the chain's configured `remoteSelectors`) and every source selector that step 2 returned,
    since lanes usually exist in both directions. The zero address means that there is no lane.
-4. `typeAndVersion()` of every ramp found, parsed as `<Type> <major>.<minor>.<patch>[-suffix]`. The type is judged
+4. `typeAndVersion()` of every ramp found, parsed as `<Type> <major>.<minor>.<patch>[-suffix]`: the type is what
+   precedes the first space and the version what follows it, and a version that holds white space does not parse.
+   The type is judged
    for the role in which the Router named the address: `OnRamp` for an address that `getOnRamp` returned, `OffRamp`
    for one in the list of `getOffRamps`. A number is decimal digits without a leading zero, and one that does not
    fit in 64 bits does not parse. The suffix is whatever
