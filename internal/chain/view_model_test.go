@@ -738,6 +738,24 @@ func assertModelBeyondFinalityWithClient(
 	if observation.Reorg == nil || !observation.Reorg.BeyondFinality {
 		t.Fatalf("finality case observation = %#v, want BeyondFinality", observation)
 	}
+	// docs/spec/ARCHITECTURE.md section 6.3: no ancestor, the recorded
+	// finalized block followed by every stored block, and the stored tip, or
+	// the recorded block when nothing is stored, as the old tip.
+	latest, err := client.HeaderByTag(context.Background(), core.TagLatest)
+	if err != nil {
+		t.Fatalf("finality case latest: %v", err)
+	}
+	want := core.Reorg{
+		ChainID: client.ChainID(), DetectedAt: storeTestTime,
+		Orphaned: append([]core.BlockRef{window.position.Finalized}, blockRefs(window.headers)...),
+		OldTip:   window.position.Finalized, NewHead: latest.Ref(), BeyondFinality: true,
+	}
+	if len(window.headers) > 0 {
+		want.OldTip = window.headers[len(window.headers)-1].Ref()
+	}
+	if !sameModelReorg(observation.Reorg, &want) {
+		t.Fatalf("finality case reorg = %#v, want %#v", observation.Reorg, want)
+	}
 }
 
 func applySparseModelObservation(

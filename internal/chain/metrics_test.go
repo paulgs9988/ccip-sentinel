@@ -194,6 +194,41 @@ func TestStoreCollectorBoundsAQueryBlockedByAHeldRowTransaction(t *testing.T) {
 	}
 }
 
+func TestStoreCollectorBoundsAQueryThatWaitsForATableLock(t *testing.T) {
+	pool := testkit.NewDB(t)
+	testkit.SeedChain(t, pool, testkit.ChainSeed{ChainID: 717, Name: "locked-metric"})
+	registry := prometheus.NewRegistry()
+	if _, err := NewStore(pool, registry); err != nil {
+		t.Fatalf("NewStore(): %v", err)
+	}
+	// A row lock does not make a plain read wait. An exclusive lock on the
+	// table does, so here the collector's query itself cannot finish.
+	held, err := pool.Begin(context.Background())
+	if err != nil {
+		t.Fatalf("Begin(): %v", err)
+	}
+	t.Cleanup(func() { _ = held.Rollback(context.Background()) })
+	if _, err := held.Exec(context.Background(), `LOCK TABLE chain_state IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatalf("lock chain_state: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, gatherErr := registry.Gather()
+		done <- gatherErr
+	}()
+	bound, cancel := context.WithTimeout(context.Background(), stateCollectionTimeout+time.Second)
+	defer cancel()
+	select {
+	case gatherErr := <-done:
+		if gatherErr == nil {
+			t.Fatal("Gather() error = nil, want invalid metric after collection deadline")
+		}
+	case <-bound.Done():
+		t.Fatal("Collect did not return within its two-second query deadline")
+	}
+}
+
 func metricFamiliesByName(families []*dto.MetricFamily) map[string]*dto.MetricFamily {
 	result := make(map[string]*dto.MetricFamily, len(families))
 	for _, family := range families {

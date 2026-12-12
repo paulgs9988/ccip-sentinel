@@ -119,6 +119,105 @@ func TestViewBehindReturnsUpstreamFinalizedAtOrBelowTheMatchingStoredBlock(t *te
 	}
 }
 
+func TestViewBehindReturnsUpstreamFinalizedUpToTheHeightOfTheMatchingStoredBlock(t *testing.T) {
+	// docs/spec/ARCHITECTURE.md section 6.3 step 5: the upstream's finalized
+	// block stands "at or below the stored block that matched". Block 4 is
+	// stored and matches, so its own height is the boundary.
+	cases := []struct {
+		name          string
+		chainFinal    uint64
+		wantFinalized int
+	}{
+		{name: "at the matched height", chainFinal: 7, wantFinalized: 4},
+		{name: "one above the matched height", chainFinal: 8, wantFinalized: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+			headers := mineHeaders(f.chain, 10)
+			recordPosition(t, f, headers[10], headers[2], nil)
+			appendWindow(t, f, headers[4], headers[9], headers[10])
+			// Lag subtracts from tag heights as well as latest: the upstream
+			// reports head 7 and a finalized block three below the chain's.
+			f.chain.SetFinalized(tc.chainFinal)
+			client := f.chain.Client()
+			client.Lag(3)
+
+			observation := requireObservation(t, f.view, client)
+			want := headers[tc.wantFinalized]
+			if observation.Reorg != nil || observation.Finalized.Ref() != want.Ref() ||
+				observation.Finalized.Time != want.Time {
+				t.Fatalf("observation = %#v, want no reorg and finalized header %#v", observation, want)
+			}
+		})
+	}
+}
+
+func TestViewReorgFoundFromBehindReturnsUpstreamFinalizedOnlyUpToTheAncestor(t *testing.T) {
+	// Blocks 4, 6, 9 and 10 are stored. The upstream forked at 5 and its head
+	// is 7', so block 6 is compared and differs and block 4 is the ancestor.
+	// Above block 4 the upstream is on another fork (section 6.3 step 5).
+	cases := []struct {
+		name          string
+		chainFinal    uint64
+		wantFinalized int
+	}{
+		{name: "below the ancestor", chainFinal: 3, wantFinalized: 3},
+		{name: "at the ancestor", chainFinal: 4, wantFinalized: 4},
+		{name: "between the ancestor and the compared block", chainFinal: 5, wantFinalized: 2},
+		{name: "above the compared block", chainFinal: 7, wantFinalized: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+			headers := mineHeaders(f.chain, 10)
+			recordPosition(t, f, headers[10], headers[2], nil)
+			appendWindow(t, f, headers[4], headers[6], headers[9], headers[10])
+			f.chain.Reorg(6, emptyBlocks(3)...)
+			f.chain.SetFinalized(tc.chainFinal)
+
+			observation := requireObservation(t, f.view, f.chain.Client())
+			assertReorg(t, observation.Reorg, headers[4].Ref(),
+				[]core.BlockRef{headers[6].Ref(), headers[9].Ref(), headers[10].Ref()}, 6)
+			want := headers[tc.wantFinalized]
+			if observation.Finalized.Ref() != want.Ref() || observation.Finalized.Time != want.Time {
+				t.Fatalf("finalized = %#v, want %#v", observation.Finalized, want)
+			}
+		})
+	}
+}
+
+func TestViewReorgFoundFromBehindWithoutStoredAncestorKeepsRecordedFinalized(t *testing.T) {
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+	headers := mineHeaders(f.chain, 10)
+	recordPosition(t, f, headers[10], headers[2], nil)
+	appendWindow(t, f, headers[6], headers[9], headers[10])
+	f.chain.Reorg(8, emptyBlocks(5)...)
+	f.chain.SetFinalized(5)
+
+	observation := requireObservation(t, f.view, f.chain.Client())
+	assertReorg(t, observation.Reorg, headers[2].Ref(),
+		[]core.BlockRef{headers[6].Ref(), headers[9].Ref(), headers[10].Ref()}, 8)
+	if observation.Finalized.Ref() != headers[2].Ref() || observation.Finalized.Time != headers[2].Time {
+		t.Fatalf("finalized = %#v, want recorded finalized header %#v", observation.Finalized, headers[2])
+	}
+}
+
+func TestViewNotBehindReturnsUpstreamFinalizedAboveTheStoredTip(t *testing.T) {
+	// Section 6.3 step 5 restricts an observation from behind only. At or
+	// above the stored tip the upstream's finalized block stands.
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+	headers := mineHeaders(f.chain, 14)
+	recordPosition(t, f, headers[10], headers[2], nil)
+	appendWindow(t, f, headers[9], headers[10])
+	f.chain.SetFinalized(12)
+
+	observation := requireObservation(t, f.view, f.chain.Client())
+	if observation.Reorg != nil || observation.Finalized != headers[12] {
+		t.Fatalf("observation = %#v, want no reorg and finalized header %#v", observation, headers[12])
+	}
+}
+
 func TestViewChecksRecordedFinalizedWhenHeadIsExactlyAtItsHeight(t *testing.T) {
 	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
 	headers := mineHeaders(f.chain, 5)
@@ -282,6 +381,25 @@ func TestViewRejectsZeroHashesFromTagNumberAndBatchReads(t *testing.T) {
 		}
 		assertObserveKind(t, f.view, client, core.KindInconsistent)
 	})
+}
+
+func TestViewRejectsAWalkBatchHeaderAtTheWrongHeight(t *testing.T) {
+	f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+	headers := mineHeaders(f.chain, 5)
+	recordPosition(t, f, headers[5], headers[0], nil)
+	appendWindow(t, f, headers[3], headers[4], headers[5])
+	f.chain.Reorg(2, emptyBlocks(2)...)
+	base := f.chain.Client()
+	client := &overriddenClient{ChainClient: base}
+	client.byNumbers = func(ctx context.Context, numbers []uint64) ([]core.Header, error) {
+		result, err := base.HeadersByNumbers(ctx, numbers)
+		if err != nil || len(result) == 0 {
+			return result, err
+		}
+		result[0], err = base.HeaderByNumber(ctx, numbers[0]-1)
+		return result, err
+	}
+	assertObserveKind(t, f.view, client, core.KindInconsistent)
 }
 
 func TestViewRejectsZeroHashFromTheSafeTagRead(t *testing.T) {
@@ -453,6 +571,16 @@ func TestViewStoredThroughUsesOneWindowQuery(t *testing.T) {
 	wantCalls := []descendingCall{{below: 10, limit: 4}}
 	if !slices.Equal(window.calls, wantCalls) {
 		t.Fatalf("Descending calls = %#v, want one query %#v", window.calls, wantCalls)
+	}
+}
+
+func TestViewStoredThroughRejectsAWindowAnswerThatDoesNotDescend(t *testing.T) {
+	headers := mineHeaders(testkit.NewChain(t, 920), 10)
+	window := &recordingDescendingWindow{headers: []core.Header{headers[6], headers[8]}}
+	view := &View{chain: 920, window: window}
+	got, err := view.storedThrough(context.Background(), headers[10], 6)
+	if core.KindOf(err) != core.KindInconsistent {
+		t.Fatalf("storedThrough() = %#v, %v; want %s", got, err, core.KindInconsistent)
 	}
 }
 
