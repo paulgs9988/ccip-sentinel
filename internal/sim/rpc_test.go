@@ -51,6 +51,53 @@ func TestGuardRefusesUnknownChainBeforeTransaction(t *testing.T) {
 	}
 }
 
+func TestRPCRejectsNonOKHTTPStatus(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x1","hash":"0x0000000000000000000000000000000000000000000000000000000000000001"}}`))
+	}))
+	t.Cleanup(server.Close)
+	// #nosec G404 -- this test requires a deterministic source.
+	client, err := sim.NewClient(server.URL, []uint64{31337}, core.SystemClock{}, rand.New(rand.NewPCG(7, 8)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Block(t.Context(), "latest"); err == nil || !strings.Contains(err.Error(), "HTTP 503") {
+		t.Fatalf("Block error = %v, want HTTP status rejection", err)
+	}
+}
+
+func TestRPCRejectsMismatchedResponseID(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			ID uint64 `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      request.ID + 1,
+			"result": map[string]any{
+				"number": "0x1",
+				"hash":   "0x0000000000000000000000000000000000000000000000000000000000000001",
+			},
+		})
+	}))
+	t.Cleanup(server.Close)
+	// #nosec G404 -- this test requires a deterministic source.
+	client, err := sim.NewClient(server.URL, []uint64{31337}, core.SystemClock{}, rand.New(rand.NewPCG(9, 10)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Block(t.Context(), "latest"); err == nil || !strings.Contains(err.Error(), "response id") {
+		t.Fatalf("Block error = %v, want response id rejection", err)
+	}
+}
+
 func TestReceiptWaitHasInjectedClockBoundAndDoesNotReplayPendingCall(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex

@@ -49,13 +49,17 @@ func main() {
 		slog.Error("positional arguments are not accepted")
 		os.Exit(2)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signalContext(context.Background())
 	err := run(ctx, options, core.SystemClock{})
 	stop()
 	if err != nil && !errors.Is(err, context.Canceled) {
 		slog.Error("simulator stopped", "error", err)
 		os.Exit(1)
 	}
+}
+
+func signalContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 }
 
 func run(ctx context.Context, options options, clock core.Clock) error {
@@ -109,7 +113,7 @@ func run(ctx context.Context, options options, clock core.Clock) error {
 				continue
 			}
 			var scheduled []pendingAction
-			scheduled, err = drainHeld(ctx, tick, lane, held, a, b, deploymentA, deploymentB)
+			scheduled, err = drainHeld(ctx, tick, lane, held, a, b, deploymentA, deploymentB, activeCurses)
 			if err != nil {
 				return fmt.Errorf("tick %d resume lane %d: %w", tick, lane, err)
 			}
@@ -119,10 +123,9 @@ func run(ctx context.Context, options options, clock core.Clock) error {
 			for _, action := range plan(options.seed, tick, configured) {
 				slog.Info("simulator action", "tick", tick, "kind", action.Kind, "variant", action.Variant, "delayTicks", action.DelayTicks)
 				if action.Kind != actionCurse {
-					lane := plannedLane(action)
-					if activeCurses[lane] {
+					if lane, blocked := plannedActionBlockedBy(action, activeCurses); blocked {
 						held[lane] = append(held[lane], deferredWork{plannedTick: tick, planned: &action})
-						slog.Info("simulator action held by lane curse", "tick", tick, "kind", action.Kind, "lane", lane)
+						slog.Info("simulator action held by lane curse", "tick", tick, "kind", action.Kind, "lane", lane, "actionLane", plannedLane(action))
 						continue
 					}
 				}
@@ -172,22 +175,23 @@ func applyPending(ctx context.Context, tick uint64, pending []pendingAction, act
 		}
 		switch action.kind {
 		case actionFailure:
-			if activeCurses[action.lane] {
+			blockedLane := destinationLane(action.lane)
+			if activeCurses[blockedLane] {
 				copyOfAction := action
-				held[action.lane] = append(held[action.lane], deferredWork{retry: &copyOfAction})
-				slog.Info("simulator retry held by lane curse", "tick", tick, "lane", action.lane, "messageID", action.send.MessageID)
+				held[blockedLane] = append(held[blockedLane], deferredWork{retry: &copyOfAction})
+				slog.Info("simulator retry held by lane curse", "tick", tick, "lane", blockedLane, "actionLane", action.lane, "messageID", action.send.MessageID)
 				continue
 			}
 			if err := executeRetry(ctx, tick, action); err != nil {
 				return nil, err
 			}
 		case actionCurse:
-			lift, err := action.destination.SetCurse(ctx, action.deployment, sim.CurseRouterRMN, action.deployment.RemoteSelector, false, false)
+			lift, err := action.destination.SetCurse(ctx, action.deployment, sim.CurseRampRMN, action.deployment.RemoteSelector, false, false)
 			if err != nil {
 				return nil, err
 			}
 			delete(activeCurses, action.variant)
-			slog.Info("simulator delayed action", "tick", tick, "kind", "lift", "variant", action.variant, "lane", action.variant, "blockNumber", lift.BlockNumber)
+			slog.Info("simulator delayed action", "tick", tick, "kind", "lift", "variant", action.variant, "lane", action.variant, "source", action.deployment.ChainSelector, "transactionHash", lift.TransactionHash, "blockNumber", lift.BlockNumber)
 		case actionSend20A, actionSend20B, actionSend16A, actionSend16B, actionAbandon, actionReorg:
 			return nil, fmt.Errorf("unknown delayed action %q", action.kind)
 		}
@@ -195,26 +199,34 @@ func applyPending(ctx context.Context, tick uint64, pending []pendingAction, act
 	return remaining, nil
 }
 
-func drainHeld(ctx context.Context, tick, lane uint64, held map[uint64][]deferredWork, a, b *sim.Client, deploymentA, deploymentB sim.Deployment) ([]pendingAction, error) {
+func drainHeld(ctx context.Context, tick, lane uint64, held map[uint64][]deferredWork, a, b *sim.Client, deploymentA, deploymentB sim.Deployment, activeCurses map[uint64]bool) ([]pendingAction, error) {
 	work := held[lane]
 	delete(held, lane)
 	var scheduled []pendingAction
 	for _, item := range work {
 		if item.retry != nil {
+			if blockedLane := destinationLane(item.retry.lane); activeCurses[blockedLane] {
+				held[blockedLane] = append(held[blockedLane], item)
+				continue
+			}
 			if err := executeRetry(ctx, tick, *item.retry); err != nil {
 				return nil, err
 			}
-			slog.Info("simulator held action resumed", "tick", tick, "kind", "retry", "lane", lane, "originalTick", item.retry.due, "messageID", item.retry.send.MessageID)
+			slog.Info("simulator held action resumed", "tick", tick, "kind", "retry", "lane", lane, "actionLane", item.retry.lane, "originalTick", item.retry.due, "messageID", item.retry.send.MessageID)
 			continue
 		}
-		result, err := apply(ctx, tick, *item.planned, a, b, deploymentA, deploymentB, map[uint64]bool{})
+		if blockedLane, blocked := plannedActionBlockedBy(*item.planned, activeCurses); blocked {
+			held[blockedLane] = append(held[blockedLane], item)
+			continue
+		}
+		result, err := apply(ctx, tick, *item.planned, a, b, deploymentA, deploymentB, activeCurses)
 		if err != nil {
 			return nil, err
 		}
 		if result != nil {
 			scheduled = append(scheduled, *result)
 		}
-		slog.Info("simulator held action resumed", "tick", tick, "kind", item.planned.Kind, "lane", lane, "originalTick", item.plannedTick)
+		slog.Info("simulator held action resumed", "tick", tick, "kind", item.planned.Kind, "lane", lane, "actionLane", plannedLane(*item.planned), "originalTick", item.plannedTick)
 	}
 	return scheduled, nil
 }
@@ -268,12 +280,12 @@ func apply(ctx context.Context, tick uint64, action plannedAction, a, b *sim.Cli
 			return nil, nil
 		}
 		source, _, sourceDeployment, _, _ := route(action.Variant, a, b, deploymentA, deploymentB)
-		curse, err := source.SetCurse(ctx, sourceDeployment, sim.CurseRouterRMN, sourceDeployment.RemoteSelector, false, true)
+		curse, err := source.SetCurse(ctx, sourceDeployment, sim.CurseRampRMN, sourceDeployment.RemoteSelector, false, true)
 		if err != nil {
 			return nil, err
 		}
 		activeCurses[action.Variant] = true
-		slog.Info("simulator curse", "tick", tick, "lane", action.Variant, "source", sourceDeployment.ChainSelector, "blockNumber", curse.BlockNumber)
+		slog.Info("simulator curse", "tick", tick, "lane", action.Variant, "source", sourceDeployment.ChainSelector, "transactionHash", curse.TransactionHash, "blockNumber", curse.BlockNumber)
 		return &pendingAction{due: tick + action.DelayTicks, kind: actionCurse, variant: action.Variant, destination: source, deployment: sourceDeployment}, nil
 	default:
 		return nil, fmt.Errorf("unknown action %q", action.Kind)
@@ -291,6 +303,27 @@ func plannedLane(action plannedAction) uint64 {
 	default:
 		return 0
 	}
+}
+
+func plannedActionBlockedBy(action plannedAction, activeCurses map[uint64]bool) (uint64, bool) {
+	sourceLane := plannedLane(action)
+	if activeCurses[sourceLane] {
+		return sourceLane, true
+	}
+	switch action.Kind {
+	case actionSend20A, actionSend20B, actionSend16A, actionSend16B, actionFailure:
+		destination := destinationLane(sourceLane)
+		return destination, activeCurses[destination]
+	case actionAbandon, actionReorg:
+		return sourceLane, false
+	case actionCurse:
+		return sourceLane, false
+	}
+	return sourceLane, false
+}
+
+func destinationLane(sourceLane uint64) uint64 {
+	return (sourceLane + 1) % 2
 }
 
 func heldCount(held map[uint64][]deferredWork) int {
@@ -397,7 +430,7 @@ func finalizeSourceSend(ctx context.Context, source *sim.Client, send sim.Action
 }
 
 func logExecution(tick uint64, source, destination sim.Deployment, send sim.ActionResult, finalized core.BlockRef, execution sim.ActionResult, version core.MessageVersion) {
-	slog.Info("simulator execution", "tick", tick, "version", version, "source", source.ChainSelector, "destination", destination.ChainSelector, "messageID", send.MessageID, "sendBlock", send.BlockNumber, "finalBlock", finalized.Number, "finalHash", finalized.Hash, "executionBlock", execution.BlockNumber, "state", execution.State)
+	slog.Info("simulator execution", "tick", tick, "version", version, "source", source.ChainSelector, "destination", destination.ChainSelector, "messageID", send.MessageID, "sendBlock", send.BlockNumber, "finalBlock", finalized.Number, "finalHash", finalized.Hash, "transactionHash", execution.TransactionHash, "executionBlock", execution.BlockNumber, "state", execution.State)
 }
 
 func reorganizeTraffic(ctx context.Context, tick, lane uint64, source *sim.Client, deployment sim.Deployment) error {

@@ -71,8 +71,10 @@ func TestHarnessScenarios(t *testing.T) {
 		sent16 := stableAction(t, routers, func() (localsim.ActionResult, error) {
 			return a.client.Send16(t.Context(), deploymentA, localsim.SendOptions{Payload: []byte("sixteen success")})
 		})
+		commitDestination := deploymentB
+		commitDestination.OnRamp16 = deploymentB.Receiver
 		committed16 := stableAction(t, routers, func() (localsim.ActionResult, error) {
-			return b.client.CommitRange(t.Context(), deploymentB, sent16, sent16.SequenceNumber)
+			return b.client.CommitRange(t.Context(), commitDestination, sent16, sent16.SequenceNumber)
 		})
 		if committed16.RootIndex != 0 {
 			t.Fatalf("single root index = %d", committed16.RootIndex)

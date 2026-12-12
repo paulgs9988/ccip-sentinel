@@ -21,11 +21,16 @@ import (
 func TestTrafficGeneratorExercisesFullPlanAndAttaches(t *testing.T) {
 	a := startNode(t, 31337, 101)
 	b := startNode(t, 31338, 202)
+	deploymentA := localsim.DeterministicDeployment(localsim.LocalASelector, localsim.LocalBSelector)
+	deploymentB := localsim.DeterministicDeployment(localsim.LocalBSelector, localsim.LocalASelector)
+	recorder := newTrafficRPCRecorder()
+	proxyA := startTrafficProxy(t, recorder, a, b, deploymentA)
+	proxyB := startTrafficProxy(t, recorder, b, a, deploymentB)
 	root, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	requireNoError(t, err)
 	// #nosec G204 -- all arguments are local URLs selected by this test and fixed literals.
 	command := exec.CommandContext(t.Context(), "go", "run", "./cmd/simulator",
-		"-node-a", a.url, "-node-b", b.url,
+		"-node-a", proxyA, "-node-b", proxyB,
 		"-chain-id-a", "31337", "-chain-id-b", "31338",
 		"-seed", "77", "-ticks", "24", "-tick", "1ms", "-curse-min-duration", "4ms",
 		"-failure-rate", "1", "-unexecuted-rate", "1", "-reorg-rate", "1", "-curse-rate", "0.1")
@@ -42,8 +47,6 @@ func TestTrafficGeneratorExercisesFullPlanAndAttaches(t *testing.T) {
 		}
 	}
 
-	deploymentA := localsim.DeterministicDeployment(localsim.LocalASelector, localsim.LocalBSelector)
-	deploymentB := localsim.DeterministicDeployment(localsim.LocalBSelector, localsim.LocalASelector)
 	nodes := map[core.ChainSelector]*localsim.Client{localsim.LocalASelector: a.client, localsim.LocalBSelector: b.client}
 	deployments := map[core.ChainSelector]localsim.Deployment{localsim.LocalASelector: deploymentA, localsim.LocalBSelector: deploymentB}
 	counts := trafficCounts{}
@@ -60,9 +63,10 @@ func TestTrafficGeneratorExercisesFullPlanAndAttaches(t *testing.T) {
 
 	executions := records(outputText, "simulator execution")
 	assertExecutionEvidence(t, executions, nodes, deployments, counts)
+	assertTransactionsObservedSourceFinality(t, recorder, nodes, deployments)
 	assertAbandonEvidence(t, records(outputText, "simulator abandon"), nodes, deployments)
 	assertReorganizationEvidence(t, records(outputText, "simulator reorganization"), nodes, deployments)
-	assertLaneCurseEvidence(t, outputText, executions)
+	assertLaneCurseEvidence(t, outputText, executions, recorder, nodes, deployments)
 
 	// A second process must attach only to the exact deployment instead of
 	// trying to deploy again on nodes whose account nonce is no longer zero.
@@ -108,7 +112,7 @@ func assertExecutionEvidence(t *testing.T, records []logRecord, nodes map[core.C
 		for _, log := range logs {
 			event, decodeErr := ccip.Decode(log)
 			execution, ok := event.(ccip.Execution)
-			if decodeErr == nil && ok && execution.MessageID.Hex() == record["messageID"] && uint64(execution.State) == record.uint64(t, "state") && string(execution.Version) == record["version"] {
+			if decodeErr == nil && ok && execution.MessageID.Hex() == record["messageID"] && log.TxHash.Hex() == record["transactionHash"] && uint64(execution.State) == record.uint64(t, "state") && string(execution.Version) == record["version"] {
 				found = true
 				break
 			}
@@ -117,6 +121,95 @@ func assertExecutionEvidence(t *testing.T, records []logRecord, nodes map[core.C
 			t.Errorf("message %s has no matching execution event in destination block %d", record["messageID"], executionBlock)
 		}
 	}
+}
+
+type trafficSend struct {
+	event ccip.Send
+	log   core.Log
+}
+
+func assertTransactionsObservedSourceFinality(t *testing.T, recorder *trafficRPCRecorder, nodes map[core.ChainSelector]*localsim.Client, deployments map[core.ChainSelector]localsim.Deployment) {
+	t.Helper()
+	sends := make(map[core.Hash]trafficSend)
+	var commits, executions []core.Log
+	commitReports := make(map[core.Hash]ccip.CommitReport)
+	for selector, client := range nodes {
+		head, err := client.Block(t.Context(), "latest")
+		requireNoError(t, err)
+		deployment := deployments[selector]
+		logs, err := client.Logs(t.Context(), 0, head.Number, []core.Address{deployment.OnRamp20, deployment.OnRamp16, deployment.OffRamp20, deployment.OffRamp16})
+		requireNoError(t, err)
+		for _, log := range logs {
+			event, decodeErr := ccip.Decode(log)
+			requireNoError(t, decodeErr)
+			switch value := event.(type) {
+			case ccip.Send:
+				sends[value.MessageID] = trafficSend{event: value, log: log}
+			case ccip.CommitReport:
+				commits = append(commits, log)
+				commitReports[log.TxHash] = value
+			case ccip.Execution:
+				executions = append(executions, log)
+			}
+		}
+	}
+	if len(commits) == 0 || len(executions) == 0 {
+		t.Fatalf("transaction-boundary evidence has %d commits and %d executions", len(commits), len(executions))
+	}
+	for _, log := range commits {
+		report := commitReports[log.TxHash]
+		for _, root := range report.Roots {
+			matched := false
+			for _, send := range sends {
+				if send.event.Version != core.Version16 || send.event.SourceSelector != root.SourceSelector || send.event.SequenceNumber < root.MinSequence || send.event.SequenceNumber > root.MaxSequence || !bytes.Equal(root.OnRamp, paddedAddress(send.log.Address)) {
+					continue
+				}
+				assertObservedSourceFinality(t, recorder, nodes, log, send)
+				matched = true
+			}
+			if !matched {
+				t.Errorf("commit transaction %s root %s has no canonical source send", log.TxHash, root.Root)
+			}
+		}
+	}
+	for _, log := range executions {
+		event, err := ccip.Decode(log)
+		requireNoError(t, err)
+		execution := event.(ccip.Execution)
+		send, ok := sends[execution.MessageID]
+		if !ok {
+			t.Errorf("execution transaction %s message %s has no canonical source send", log.TxHash, execution.MessageID)
+			continue
+		}
+		assertObservedSourceFinality(t, recorder, nodes, log, send)
+	}
+}
+
+func assertObservedSourceFinality(t *testing.T, recorder *trafficRPCRecorder, nodes map[core.ChainSelector]*localsim.Client, destinationLog core.Log, send trafficSend) {
+	t.Helper()
+	observed, ok := recorder.transaction(destinationLog.TxHash)
+	if !ok {
+		t.Errorf("destination transaction %s was not observed at its RPC boundary", destinationLog.TxHash)
+		return
+	}
+	if observed.destination != send.event.DestinationSelector || observed.source != send.event.SourceSelector {
+		t.Errorf("transaction %s boundary = %d -> %d, send = %d -> %d", destinationLog.TxHash, observed.source, observed.destination, send.event.SourceSelector, send.event.DestinationSelector)
+	}
+	if observed.sourceFinalized.Number < send.log.BlockNumber {
+		t.Errorf("transaction %s was submitted with source finalized block %d below send block %d", destinationLog.TxHash, observed.sourceFinalized.Number, send.log.BlockNumber)
+		return
+	}
+	canonical, err := nodes[send.event.SourceSelector].Block(t.Context(), quantity(observed.sourceFinalized.Number))
+	requireNoError(t, err)
+	if canonical.Hash != observed.sourceFinalized.Hash {
+		t.Errorf("transaction %s observed source finalized hash %s, canonical hash is %s", destinationLog.TxHash, observed.sourceFinalized.Hash, canonical.Hash)
+	}
+}
+
+func paddedAddress(address core.Address) []byte {
+	result := make([]byte, 32)
+	copy(result[12:], address[:])
+	return result
 }
 
 func assertAbandonEvidence(t *testing.T, records []logRecord, nodes map[core.ChainSelector]*localsim.Client, deployments map[core.ChainSelector]localsim.Deployment) {
@@ -193,13 +286,14 @@ func assertPayloadSend(t *testing.T, logs []core.Log, record logRecord, prefix s
 	t.Errorf("no matching payload send for message %s transaction %s", record["messageID"], record["transactionHash"])
 }
 
-func assertLaneCurseEvidence(t *testing.T, output string, executions []logRecord) {
+func assertLaneCurseEvidence(t *testing.T, output string, executions []logRecord, recorder *trafficRPCRecorder, nodes map[core.ChainSelector]*localsim.Client, deployments map[core.ChainSelector]localsim.Deployment) {
 	t.Helper()
 	curses := records(output, "simulator curse")
 	lifts := recordsWhere(output, "simulator delayed action", "kind", "lift")
 	if len(curses) == 0 || len(curses) != len(lifts) {
 		t.Fatalf("curse records = %d, lift records = %d", len(curses), len(lifts))
 	}
+	assertCurseGateAndEventEvidence(t, curses, lifts, recorder, nodes, deployments)
 	resumed := records(output, "simulator held action resumed")
 	held := heldRecords(output)
 	if len(held) == 0 || len(resumed) != len(held) {
@@ -228,7 +322,8 @@ func assertLaneCurseEvidence(t *testing.T, output string, executions []logRecord
 	for _, lift := range lifts {
 		liftsByLane[lift["lane"]] = append(liftsByLane[lift["lane"]], lift)
 	}
-	continuedReverse := false
+	continuedUncursedSource := false
+	abandons := records(output, "simulator abandon")
 	for _, curse := range curses {
 		lane := curse["lane"]
 		if len(liftsByLane[lane]) == 0 {
@@ -236,49 +331,120 @@ func assertLaneCurseEvidence(t *testing.T, output string, executions []logRecord
 		}
 		lift := liftsByLane[lane][0]
 		liftsByLane[lane] = liftsByLane[lane][1:]
-		curseBlock := curse.uint64(t, "blockNumber")
-		liftBlock := lift.uint64(t, "blockNumber")
-		for _, execution := range executions {
-			block := execution.uint64(t, "executionBlock")
-			if execution["destination"] == curse["source"] && block > curseBlock && block < liftBlock {
-				continuedReverse = true
+		curseHash, err := core.ParseHash(curse["transactionHash"])
+		requireNoError(t, err)
+		liftHash, err := core.ParseHash(lift["transactionHash"])
+		requireNoError(t, err)
+		curseTransaction, curseOK := recorder.transaction(curseHash)
+		liftTransaction, liftOK := recorder.transaction(liftHash)
+		if !curseOK || !liftOK {
+			t.Errorf("curse/lift transaction order is missing for lane %s", lane)
+			continue
+		}
+		for _, abandon := range abandons {
+			if abandon["source"] == curse["source"] {
+				continue
+			}
+			abandonHash, parseErr := core.ParseHash(abandon["transactionHash"])
+			requireNoError(t, parseErr)
+			abandonTransaction, ok := recorder.transaction(abandonHash)
+			if ok && curseTransaction.order < abandonTransaction.order && abandonTransaction.order < liftTransaction.order {
+				continuedUncursedSource = true
 			}
 		}
 	}
-	if !continuedReverse {
-		t.Error("no reverse-lane execution continued while the other lane was cursed")
+	if !continuedUncursedSource {
+		t.Error("no source-only action continued on the uncursed ramp while the other ramp was cursed")
 	}
-	abandons := records(output, "simulator abandon")
 	reorganizations := records(output, "simulator reorganization")
 	usedExecutions := map[int]bool{}
 	usedAbandons := map[int]bool{}
 	usedReorganizations := map[int]bool{}
 	for _, resumedAction := range resumed {
-		liftBlock, ok := matchingLiftBlock(t, lifts, resumedAction)
+		lift, ok := matchingLift(lifts, resumedAction)
 		if !ok {
 			t.Errorf("resumed action %v has no same-tick lane lift", resumedAction)
 			continue
 		}
-		if !hasResumedEvidence(t, resumedAction, liftBlock, executions, abandons, reorganizations, usedExecutions, usedAbandons, usedReorganizations) {
-			t.Errorf("resumed action %v has no on-chain action after lift block %d", resumedAction, liftBlock)
+		if !hasResumedEvidence(t, resumedAction, lift, executions, abandons, reorganizations, recorder, usedExecutions, usedAbandons, usedReorganizations) {
+			t.Errorf("resumed action %v has no on-chain action after lift %s", resumedAction, lift["transactionHash"])
 		}
 	}
 }
 
-func matchingLiftBlock(t *testing.T, lifts []logRecord, resumed logRecord) (uint64, bool) {
+func assertCurseGateAndEventEvidence(t *testing.T, curses, lifts []logRecord, recorder *trafficRPCRecorder, nodes map[core.ChainSelector]*localsim.Client, deployments map[core.ChainSelector]localsim.Deployment) {
 	t.Helper()
+	seenCurse := make(map[core.ChainSelector]bool)
+	seenLift := make(map[core.ChainSelector]bool)
+	for _, item := range []struct {
+		records []logRecord
+		kind    string
+		topic   core.Hash
+	}{{curses, "curse", topicHash("Cursed(bytes16[])")}, {lifts, "lift", topicHash("Uncursed(bytes16[])")}} {
+		for _, record := range item.records {
+			source := record.selector(t, "source")
+			deployment, ok := deployments[source]
+			if !ok {
+				t.Errorf("%s record has unknown source %d", item.kind, source)
+				continue
+			}
+			hash, err := core.ParseHash(record["transactionHash"])
+			requireNoError(t, err)
+			snapshot, ok := recorder.curseSnapshot(hash)
+			if !ok {
+				t.Errorf("%s transaction %s has no gate snapshot", item.kind, hash)
+				continue
+			}
+			if snapshot.chain != source || snapshot.kind != item.kind {
+				t.Errorf("%s transaction %s snapshot identifies chain %d kind %q", item.kind, hash, snapshot.chain, snapshot.kind)
+			}
+			if item.kind == "curse" {
+				seenCurse[source] = true
+				if !snapshot.lane || snapshot.otherLane || snapshot.rampGlobal || snapshot.routerGlobal {
+					t.Errorf("chain %d curse gates = lane:%v other:%v ramp-global:%v router-global:%v", source, snapshot.lane, snapshot.otherLane, snapshot.rampGlobal, snapshot.routerGlobal)
+				}
+			} else {
+				seenLift[source] = true
+				if snapshot.lane || snapshot.otherLane || snapshot.rampGlobal || snapshot.routerGlobal {
+					t.Errorf("chain %d gates after lift = lane:%v other:%v ramp-global:%v router-global:%v", source, snapshot.lane, snapshot.otherLane, snapshot.rampGlobal, snapshot.routerGlobal)
+				}
+			}
+			block := record.uint64(t, "blockNumber")
+			logs, err := nodes[source].Logs(t.Context(), block, block, []core.Address{deployment.RampRMN})
+			requireNoError(t, err)
+			found := false
+			for _, log := range logs {
+				if log.TxHash == hash && len(log.Topics) == 1 && log.Topics[0] == item.topic {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("%s transaction %s has no matching RampRMN event", item.kind, hash)
+			}
+		}
+	}
+	for selector := range deployments {
+		if !seenCurse[selector] || !seenLift[selector] {
+			t.Errorf("chain %d curse/lift gate observations = %v/%v", selector, seenCurse[selector], seenLift[selector])
+		}
+	}
+}
+
+func matchingLift(lifts []logRecord, resumed logRecord) (logRecord, bool) {
 	for _, lift := range lifts {
 		if lift["lane"] == resumed["lane"] && lift["tick"] == resumed["tick"] {
-			return lift.uint64(t, "blockNumber"), true
+			return lift, true
 		}
 	}
-	return 0, false
+	return nil, false
 }
 
-func hasResumedEvidence(t *testing.T, resumed logRecord, liftBlock uint64, executions, abandons, reorganizations []logRecord, usedExecutions, usedAbandons, usedReorganizations map[int]bool) bool {
+func hasResumedEvidence(t *testing.T, resumed, lift logRecord, executions, abandons, reorganizations []logRecord, recorder *trafficRPCRecorder, usedExecutions, usedAbandons, usedReorganizations map[int]bool) bool {
 	t.Helper()
+	liftBlock := lift.uint64(t, "blockNumber")
 	source := strconv.FormatUint(uint64(localsim.LocalASelector), 10)
-	if resumed["lane"] == "1" {
+	if resumed["actionLane"] == "1" {
 		source = strconv.FormatUint(uint64(localsim.LocalBSelector), 10)
 	}
 	for i, execution := range executions {
@@ -290,7 +456,7 @@ func hasResumedEvidence(t *testing.T, resumed logRecord, liftBlock uint64, execu
 		}
 		switch resumed["kind"] {
 		case "retry":
-			if execution["messageID"] == resumed["messageID"] && execution["state"] == "2" && execution.uint64(t, "executionBlock") > liftBlock {
+			if execution["messageID"] == resumed["messageID"] && execution["state"] == "2" && transactionAfter(t, recorder, lift["transactionHash"], execution["transactionHash"]) {
 				usedExecutions[i] = true
 				return true
 			}
@@ -330,6 +496,29 @@ func hasResumedEvidence(t *testing.T, resumed logRecord, liftBlock uint64, execu
 		}
 	}
 	return false
+}
+
+func transactionAfter(t *testing.T, recorder *trafficRPCRecorder, earlierEncoded, laterEncoded string) bool {
+	t.Helper()
+	earlierHash, err := core.ParseHash(earlierEncoded)
+	requireNoError(t, err)
+	laterHash, err := core.ParseHash(laterEncoded)
+	requireNoError(t, err)
+	earlier, ok := recorder.transaction(earlierHash)
+	if !ok {
+		t.Errorf("transaction %s was not recorded", earlierHash)
+		return false
+	}
+	later, ok := recorder.transaction(laterHash)
+	if !ok {
+		t.Errorf("transaction %s was not recorded", laterHash)
+		return false
+	}
+	if later.order <= earlier.order {
+		t.Errorf("transaction %s call order %d is not after %s call order %d", laterHash, later.order, earlierHash, earlier.order)
+		return false
+	}
+	return true
 }
 
 func heldRecords(output string) []logRecord {
@@ -490,13 +679,13 @@ func assertTrafficCoverage(t *testing.T, client *localsim.Client, deployment loc
 	t.Helper()
 	head, err := client.Block(t.Context(), "latest")
 	requireNoError(t, err)
-	logs, err := client.Logs(t.Context(), 0, head.Number, []core.Address{deployment.OnRamp20, deployment.OnRamp16, deployment.OffRamp20, deployment.OffRamp16, deployment.RouterRMN})
+	logs, err := client.Logs(t.Context(), 0, head.Number, []core.Address{deployment.OnRamp20, deployment.OnRamp16, deployment.OffRamp20, deployment.OffRamp16, deployment.RampRMN})
 	requireNoError(t, err)
 	counts := trafficCounts{executions: map[core.MessageVersion]map[uint8]int{core.Version20: {}, core.Version16: {}}}
 	cursedTopic := topicHash("Cursed(bytes16[])")
 	uncursedTopic := topicHash("Uncursed(bytes16[])")
 	for _, log := range logs {
-		if log.Address == deployment.RouterRMN {
+		if log.Address == deployment.RampRMN {
 			if len(log.Topics) > 0 && log.Topics[0] == cursedTopic {
 				counts.curses++
 			}
