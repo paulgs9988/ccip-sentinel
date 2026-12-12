@@ -1252,8 +1252,9 @@ Defaults for the parameters named in this document. Each is a field of the ownin
 | `alert.CommitExecutionBudget`, `alert.CommitLookback` | 1h, 7 days | `commit_unexecuted` (25.4). |
 | `alert.EvidenceLimit` | 20 | Message ids listed in an incident. |
 | `alert.ScanLimit` | 10,000 | Candidates a message rule reads per lane and evaluation (25.3). |
-| `api.QueryTimeout` | 5s | Per request. |
+| `api.QueryTimeout` | 5s | Per request, and per write to a client of the event stream (28.6). |
 | `api.FlagScanLimit` | 10,000 | Candidates examined for a flag filter or a flag count (28.2). |
+| `api.CommitRootLimit` | 20 | The most commit roots of each kind (in force, and taken back by a reorganisation) that a message's detail reads, the newest first. Further ones are not shown. |
 | `api.StreamCoalesce` | 500ms | Hints for one object within this time are sent once (28.6). |
 | `api.StreamMaxClients` | 200 | Open event streams per process. |
 
@@ -2839,7 +2840,8 @@ How a hint travels:
    | `messages` | `{"topic": "messages", "source": "<selector>", "dest": "<selector>", "count": 3, "ids": ["0x..."]}` |
 
 2. Each API process holds one connection that listens on the channel. It merges hints for the same topic and key that
-   arrive within `api.StreamCoalesce`, and sends each client the events it subscribed to (`topics`).
+   arrive within `api.StreamCoalesce`, and sends each client the events it subscribed to (`topics`). A write to a client that does not finish within
+   `api.QueryTimeout` ends that client's stream; the client connects again by itself.
 
 | Event | Sent when | Data |
 |---|---|---|
