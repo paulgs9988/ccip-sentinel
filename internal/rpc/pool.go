@@ -210,6 +210,12 @@ var _ core.ChainClient = (*pinnedClient)(nil)
 
 func (c *pinnedClient) ChainID() core.ChainID { return c.pool.chain }
 
+var _ core.ProviderNamer = (*pinnedClient)(nil)
+
+// ProviderName returns the configured name of the provider this client is
+// bound to.
+func (c *pinnedClient) ProviderName() string { return c.provider.name }
+
 func (c *pinnedClient) HeaderByNumber(ctx context.Context, number uint64) (core.Header, error) {
 	return executePool(ctx, c.pool, requestRequirement{method: "eth_getBlockByNumber", hasBlock: true,
 		blockLow: number, blockHigh: number}, c.provider,

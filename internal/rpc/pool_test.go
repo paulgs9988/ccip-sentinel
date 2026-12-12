@@ -448,3 +448,33 @@ func TestPoolBatchConsumesOneTokenPerCall(t *testing.T) {
 		t.Fatalf("request weights=%v", weights)
 	}
 }
+
+func TestPinnedClientsNameTheirProvider(t *testing.T) {
+	clock := testkit.NewClock(poolTestStart)
+	pool := newTestPool(t, clock, PoolConfig{}, defaultScript(1, poolTestStart), defaultScript(1, poolTestStart))
+	first, release, err := pool.Pin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	other, releaseOther, err := pool.PinOther(context.Background(), first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseOther()
+	firstNamer, ok := first.(core.ProviderNamer)
+	if !ok {
+		t.Fatal("a pinned client does not name its provider")
+	}
+	otherNamer, ok := other.(core.ProviderNamer)
+	if !ok {
+		t.Fatal("a second opinion does not name its provider")
+	}
+	if firstNamer.ProviderName() == "" || firstNamer.ProviderName() == otherNamer.ProviderName() {
+		t.Fatalf("provider names = %q and %q, want two different configured names",
+			firstNamer.ProviderName(), otherNamer.ProviderName())
+	}
+	if firstNamer.ProviderName() != providerName(first) {
+		t.Fatalf("ProviderName = %q, want the configured name %q", firstNamer.ProviderName(), providerName(first))
+	}
+}

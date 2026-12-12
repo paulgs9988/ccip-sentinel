@@ -386,3 +386,12 @@ type ProviderStatus struct {
 type ProviderReporter interface {
 	ProviderStatuses() []ProviderStatus
 }
+
+// ProviderNamer is implemented by a ChainClient that is bound to one
+// configured provider, such as the clients a Pinner returns. The name is the
+// provider's configured name: stable across restarts, and never its URL,
+// which may carry a credential. It is for evidence and log lines; a client
+// that does not implement it is reported without a name.
+type ProviderNamer interface {
+	ProviderName() string
+}
