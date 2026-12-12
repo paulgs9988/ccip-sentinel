@@ -184,9 +184,12 @@ RETURNING topic`, id, consumer, o.clock.Now(), reason).Scan(&topic)
 	return nil
 }
 
+var _ core.PruneFunc = PruneOutbox
+
 // PruneOutbox removes a bounded batch of old delivered messages in the
-// caller's transaction.
-func PruneOutbox(ctx context.Context, tx pgx.Tx, cutoff time.Time, limit int) (int, error) {
+// caller's transaction. It is a core.PruneFunc; it changes no row that it
+// keeps, so it has no use for the time of the call.
+func PruneOutbox(ctx context.Context, tx pgx.Tx, _, cutoff time.Time, limit int) (int, error) {
 	if limit <= 0 {
 		return 0, nil
 	}

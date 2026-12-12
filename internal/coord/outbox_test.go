@@ -250,7 +250,7 @@ UPDATE outbox SET buried_at = $1 WHERE dedup_key = 'buried'`, clock.Now()); err 
 	}
 	rollbackTx := tx
 	t.Cleanup(func() { _ = rollbackTx.Rollback(context.Background()) })
-	deleted, err := PruneOutbox(context.Background(), tx, bound, 2)
+	deleted, err := PruneOutbox(context.Background(), tx, bound.Add(time.Hour), bound, 2)
 	if err != nil || deleted != 2 {
 		t.Fatalf("PruneOutbox = %d, %v", deleted, err)
 	}
@@ -270,7 +270,7 @@ UPDATE outbox SET buried_at = $1 WHERE dedup_key = 'buried'`, clock.Now()); err 
 	}
 	commitTx := tx
 	t.Cleanup(func() { _ = commitTx.Rollback(context.Background()) })
-	deleted, err = PruneOutbox(context.Background(), tx, bound, 100)
+	deleted, err = PruneOutbox(context.Background(), tx, bound.Add(time.Hour), bound, 100)
 	if err != nil || deleted != 3 {
 		t.Fatalf("committed PruneOutbox = %d, %v", deleted, err)
 	}

@@ -484,7 +484,8 @@ The engine for a chain runs this loop while it holds the chain's lease.
 8. If the stream is at the head, sleep for the poll interval (jittered); otherwise continue immediately.
 
 While the range lies entirely at or below the recorded finalized block the engine is reading history: it skips steps 2
-and 3 except for a periodic refresh, compares nothing with stored blocks in step 6, and appends nothing to the window.
+and 3, except that it observes again once the chain's `PollInterval` has passed since its last observation, compares
+nothing with stored blocks in step 6, and appends nothing to the window.
 
 ### 7.3 The write transaction
 
@@ -522,7 +523,9 @@ Either all of this happens or none of it. A crash before the commit leaves the c
 read again on restart; because inserts are keyed by the log's identity and the sink is idempotent, reading a range twice
 changes nothing. This is how at-least-once reading becomes exactly-once state.
 
-A failed cycle is retried with capped exponential backoff and jitter, whatever the error. What differs is whether the
+A failed cycle is retried, whatever the error, after a pause drawn evenly from `[0, min(10s, 200ms * 2^n)]`, where n
+counts the failures in a row: full jitter as in 5.2, with bounds that are constants of the engine and not settings. So
+are the pauses of steps 1 and 2. What differs is whether the
 failure counts against the range. A failure that says nothing about the range does not count: `KindTransient`,
 `KindRateLimited` and `KindCanceled` (the database or a provider is unavailable, or the process is shutting down); if it
 persists the chain becomes `degraded` (7.7). Any other failure of the write transaction or of the sink counts,
@@ -803,12 +806,14 @@ deletes what is past its period, at most `RetentionBatch` rows per transaction s
 
 Everything else is kept: reorganisations, incidents, buried messages, and reconciliation runs that repaired something or
 were inconclusive are the record of what went wrong. Each owning package exposes the delete for its own table as a
-`core.PruneFunc`, a function that runs in the caller's transaction and takes the cutoff time and the batch limit:
-`coord.PruneOutbox(ctx, tx, cutoff, limit) (deleted int, err error)`, and likewise `ingest.PruneReconciliationRuns`,
+`core.PruneFunc`, a function that runs in the caller's transaction and takes the time of the call, the cutoff time and
+the batch limit: `coord.PruneOutbox(ctx, tx, now, cutoff, limit) (deleted int, err error)`, and likewise
+`ingest.PruneReconciliationRuns`,
 `ingest.PruneOrphanedLogs` and `lifecycle.PruneOrphaned`. `internal/maintenance` imports none of those packages: the
 program's wiring hands it the four functions, each with the name of its table and its retention period. It runs them
 in a fixed order, event rows before the raw logs of the same age, each call in a transaction of its own that begins
-with `CheckFence` on the retention lease.
+with `CheckFence` on the retention lease. The job reads its clock once per call: `now` is that reading and `cutoff` is
+`now` less the retention period. A function that changes a row it keeps stamps the change with `now` (22.6).
 
 A pass begins every `RetentionInterval`. Within a pass a function is called again, each time in a new transaction,
 until a call deletes fewer rows than `RetentionBatch`, so a backlog of any size is worked off in bounded
@@ -1693,9 +1698,9 @@ func (p *Projector) Project(ctx context.Context, tx pgx.Tx, change core.Change) 
 // RetryLogs is core.LogRetrier: quarantined logs that are due to be decoded again (20.7).
 func (p *Projector) RetryLogs(ctx context.Context, tx pgx.Tx, retry core.LogRetry) (more bool, err error)
 
-// PruneOrphaned deletes event rows that stopped being canonical before cutoff (22.6). Its method
-// value is a core.PruneFunc.
-func (p *Projector) PruneOrphaned(ctx context.Context, tx pgx.Tx, cutoff time.Time, limit int) (deleted int, err error)
+// PruneOrphaned deletes event rows that stopped being canonical before cutoff (22.6); now is the
+// time it gives to a summary that changes. Its method value is a core.PruneFunc.
+func (p *Projector) PruneOrphaned(ctx context.Context, tx pgx.Tx, now, cutoff time.Time, limit int) (deleted int, err error)
 
 // RequestRetry marks every quarantined log of a chain to be decoded again (20.7).
 func RequestRetry(ctx context.Context, tx pgx.Tx, chain core.ChainID) (marked int, err error)
@@ -1969,7 +1974,9 @@ what the detector of 25.4 looks for.
 Event rows that are not canonical are deleted `maintenance.OrphanedLogRetention` after they were orphaned, like the raw
 logs they came from (9.4). `PruneOrphaned` selects at most `limit` such rows in `(chain_id, block_number, log_index)`
 order with `FOR UPDATE SKIP LOCKED`, deletes them, and runs steps 6 and 7 for their messages, so a summary whose last
-row disappears is deleted with it and one that keeps canonical rows loses its `reorged` mark. Deleting rows that are
+row disappears is deleted with it and one that keeps canonical rows loses its `reorged` mark. A summary that changes
+this way gets the `now` of the call as its `updated_at`, and step 8 announces the lanes whose summaries changed or
+disappeared. Deleting rows that are
 not canonical cannot change which root covers which message, so it needs no lane lock. Quarantined logs (20.7) go when
 their raw log goes.
 
@@ -2848,7 +2855,8 @@ Validation reports every problem it finds, not the first.
 - Every interval, timeout, period, lookback and threshold is a duration above zero, and every limit, batch size,
   span, count of workers or attempts, rate, burst and concurrency is at least one. A zero would stop the work the
   value bounds, not bound it. The two exceptions are values for which zero has a meaning: `headStallAfter` (zero
-  switches the rule off) and `tagOffset`. `ingest.initialSpan` is at most `ingest.maxSpan`.
+  switches the rule off) and `tagOffset`. `ingest.initialSpan` is at most `ingest.maxSpan`, and
+  `lifecycle.maxObservationGap` is at least twice the largest poll interval of the configured chains (22.3).
 - A chain needs at least one provider that is not optional, or one optional provider whose variable is set.
 - For every lane, `delayedAfter` is at least one minute and at most `stalledAfter`. `alert.delayedLookback` is longer
   than every `stalledAfter`, `alert.failedLookback` longer than `alert.failedAfter`, and `alert.commitLookback` longer
@@ -2871,6 +2879,11 @@ stored.
 
 In addition to section 16. `source` and `dest` are chain names where the chain is configured and decimal selectors
 otherwise; both are bounded by the lanes of the indexed chains.
+
+A counter of work done inside a transaction moves when the work is done, not when the transaction commits: the
+functions that do the work run in a transaction their caller commits (section 10). A transaction that then fails to
+commit is rare (a lost lease, a lost connection); its work is done again and counted again, so such a counter can run
+ahead of the tables by the work of failed transactions. The tables are the record. The counters show rates.
 
 | Metric | Type | Labels | Counts or measures |
 |---|---|---|---|
@@ -2913,7 +2926,8 @@ Every chain is configured as `live` (a public network) or `simulated` (a local d
 The label is stored with the chain and follows everything derived from it:
 
 - a message, a lane, a reorganisation, a provider status and an incident carry the `dataSource` of their chain; a
-  message or lane with one simulated side is simulated;
+  message or lane with one simulated side is simulated, and a side whose chain is not configured has no label of its
+  own, so the configured side decides;
 - `GET /api/v1/meta` reports `dataMode`: `live`, `simulated`, or `mixed` when chains of both kinds are configured;
 - alert notifications carry it, and a channel can be limited to one kind (section 26);
 - the dashboard shows it on every page, not only where it is convenient: a banner while any simulated data is in
