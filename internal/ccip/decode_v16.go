@@ -2,8 +2,10 @@ package ccip
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
@@ -29,7 +31,6 @@ type message16 struct {
 	extraArgs           []byte
 	feeToken            core.Address
 	feeTokenAmount      *big.Int
-	feeValueJuels       *big.Int
 	tokens              []token16
 }
 
@@ -46,7 +47,7 @@ func decodeSend16(log core.Log) (Event, error) {
 		return nil, topicSequenceError(err)
 	}
 
-	d := abiDecoder{data: log.Data}
+	d := eventDecoder(log.Data)
 	base, err := d.relativeOffset(0, 0)
 	if err != nil {
 		return nil, layoutError("message tuple", err)
@@ -61,6 +62,9 @@ func decodeSend16(log core.Log) (Event, error) {
 		}
 		return nil, layoutError("message", err)
 	}
+	if err := d.requireExhausted(); err != nil {
+		return nil, layoutError("send", err)
+	}
 	if m.destinationSelector != topicDest || m.sequence != topicSequence {
 		return nil, decodeErr(ReasonMismatch, "message header differs from indexed topics")
 	}
@@ -72,7 +76,10 @@ func decodeSend16(log core.Log) (Event, error) {
 		return nil, decodeErr(ReasonMessageID, "computed %s does not equal %s", computed, m.messageID)
 	}
 
-	transfers := make([]TokenTransfer, len(m.tokens))
+	var transfers []TokenTransfer
+	if len(m.tokens) != 0 {
+		transfers = make([]TokenTransfer, len(m.tokens))
+	}
 	for i, t := range m.tokens {
 		transfers[i] = TokenTransfer{
 			SourcePool:               t.sourcePool.Bytes(),
@@ -120,13 +127,13 @@ func decodeMessage16(d abiDecoder, base int) (message16, error) {
 	if m.sender, err = d.address(base + 5*abiWord); err != nil {
 		return m, err
 	}
-	if m.data, _, err = d.dynamicBytesView(base+6*abiWord, base); err != nil {
+	if m.data, err = d.dynamicBytesView(base+6*abiWord, base); err != nil {
 		return m, err
 	}
-	if m.receiver, _, err = d.dynamicBytesView(base+7*abiWord, base); err != nil {
+	if m.receiver, err = d.dynamicBytesView(base+7*abiWord, base); err != nil {
 		return m, err
 	}
-	if m.extraArgs, _, err = d.dynamicBytesView(base+8*abiWord, base); err != nil {
+	if m.extraArgs, err = d.dynamicBytesView(base+8*abiWord, base); err != nil {
 		return m, err
 	}
 	if m.feeToken, err = d.address(base + 9*abiWord); err != nil {
@@ -135,43 +142,68 @@ func decodeMessage16(d abiDecoder, base int) (message16, error) {
 	if m.feeTokenAmount, err = d.bigInt(base + 10*abiWord); err != nil {
 		return m, err
 	}
-	if m.feeValueJuels, err = d.bigInt(base + 11*abiWord); err != nil {
-		return m, err
-	}
-	elements, err := d.dynamicArrayElements(base+12*abiWord, base)
+	// Word 11, feeValueJuels, is a uint256 that takes any value and is
+	// neither hashed nor kept; the head check of the caller places it
+	// inside the data.
+	elements, err := d.tupleArrayElements(base+12*abiWord, base, 5)
 	if err != nil {
 		return m, err
 	}
-	m.tokens = make([]token16, len(elements))
+	if len(elements) != 0 {
+		m.tokens = make([]token16, len(elements))
+	}
 	for i, element := range elements {
-		if element > len(d.data)-5*abiWord {
-			return m, fmt.Errorf("%w: token amount head outside input", errABI)
-		}
 		t := &m.tokens[i]
 		if t.sourcePool, err = d.address(element); err != nil {
 			return m, err
 		}
-		if t.destinationToken, _, err = d.dynamicBytesView(element+abiWord, element); err != nil {
+		if t.destinationToken, err = d.dynamicBytesView(element+abiWord, element); err != nil {
 			return m, err
 		}
-		if t.extraData, _, err = d.dynamicBytesView(element+2*abiWord, element); err != nil {
+		if t.extraData, err = d.dynamicBytesView(element+2*abiWord, element); err != nil {
 			return m, err
 		}
 		if t.amount, err = d.bigInt(element + 3*abiWord); err != nil {
 			return m, err
 		}
-		if t.destinationExecutionData, _, err = d.dynamicBytesView(element+4*abiWord, element); err != nil {
+		if t.destinationExecutionData, err = d.dynamicBytesView(element+4*abiWord, element); err != nil {
 			return m, err
 		}
 	}
-	retained := len(m.receiver)
-	for _, token := range m.tokens {
-		retained += len(token.destinationToken) + len(token.extraData) + len(token.destinationExecutionData)
-		if retained > 4*len(d.data) {
-			return m, fmt.Errorf("%w: decoded values exceed input allocation budget", errABI)
-		}
+	// Byte values may share their encoding, so what the decoder copies and
+	// encodes again can exceed the log. One budget bounds both: the bytes
+	// the Send keeps and the canonical encoding of tokenAmounts that the
+	// message id hashes. In a log laid out by abi.encode each byte value is
+	// present once and the token amounts take as many bytes as their
+	// canonical encoding less one word, so such a log never needs more than
+	// twice its size here.
+	if retained16(m) > allocationBudget16(len(d.data)) {
+		return m, fmt.Errorf("%w: %w", errABI, errAllocationBudget)
 	}
 	return m, nil
+}
+
+var errAllocationBudget = errors.New("decoded values exceed the allocation budget")
+
+// allocationBudget16 is the number of bytes a 1.6 send may copy and encode
+// again for a log with n bytes of data.
+func allocationBudget16(n int) int { return 2*n + 2*abiWord }
+
+// retained16 is the number of bytes the decode of m copies (the receiver and
+// the byte values of every token) plus the size of the canonical encoding of
+// its token amounts. It saturates at the largest int.
+func retained16(m message16) int {
+	canonicalSize, ok := tokenAmounts16Size(m.tokens)
+	// The token values sum to no more than canonicalSize, which holds them
+	// padded, so the total is at most twice it plus the receiver.
+	if !ok || canonicalSize > (math.MaxInt-len(m.receiver))/2 {
+		return math.MaxInt
+	}
+	retained := canonicalSize + len(m.receiver)
+	for _, token := range m.tokens {
+		retained += len(token.destinationToken) + len(token.extraData) + len(token.destinationExecutionData)
+	}
+	return retained
 }
 
 func messageID16(m message16, onRamp core.Address) (core.Hash, error) {
@@ -217,43 +249,78 @@ func messageID16(m message16, onRamp core.Address) (core.Hash, error) {
 // encodeTokenAmounts16 returns abi.encode(tokenAmounts), including the
 // top-level offset for the single dynamic argument.
 func encodeTokenAmounts16(tokens []token16) ([]byte, error) {
-	elements := make([][]byte, len(tokens))
+	size, ok := tokenAmounts16Size(tokens)
+	if !ok {
+		return nil, fmt.Errorf("token amount encoding is too large")
+	}
+	out := make([]byte, size)
+	putUint64Word(out, 0, abiWord)
+	putIntWord(out, abiWord, len(tokens))
+	elementOff := 2*abiWord + len(tokens)*abiWord
 	for i, t := range tokens {
+		putIntWord(out, 2*abiWord+i*abiWord, elementOff-2*abiWord)
+		destinationSize, _ := paddedSize(len(t.destinationToken))
+		extraSize, _ := paddedSize(len(t.extraData))
+		execSize, _ := paddedSize(len(t.destinationExecutionData))
+		copy(out[elementOff+12:elementOff+abiWord], t.sourcePool[:])
+		putUint64Word(out, elementOff+abiWord, 5*abiWord)
+		putIntWord(out, elementOff+2*abiWord, 6*abiWord+destinationSize)
 		amount, err := bigWord(t.amount)
 		if err != nil {
 			return nil, err
 		}
-		destination := encodeBytes(t.destinationToken)
-		extra := encodeBytes(t.extraData)
-		exec := encodeBytes(t.destinationExecutionData)
-		headSize := 5 * abiWord
-		elements[i] = encodeTuple([][]byte{
-			addressWord(t.sourcePool),
-			offsetWord(headSize),
-			offsetWord(headSize + len(destination)),
-			amount,
-			offsetWord(headSize + len(destination) + len(extra)),
-		}, [][]byte{destination, extra, exec})
+		copy(out[elementOff+3*abiWord:], amount)
+		putIntWord(out, elementOff+4*abiWord, 7*abiWord+destinationSize+extraSize)
+		writeDynamicBytes(out, elementOff+5*abiWord, t.destinationToken)
+		writeDynamicBytes(out, elementOff+6*abiWord+destinationSize, t.extraData)
+		writeDynamicBytes(out, elementOff+7*abiWord+destinationSize+extraSize, t.destinationExecutionData)
+		elementOff += 8*abiWord + destinationSize + extraSize + execSize
 	}
-	arrayHead := abiWord + len(elements)*abiWord
-	array := make([]byte, 0, arrayHead)
-	array = append(array, uint64Word(uint64(len(elements)))...)
-	off := len(elements) * abiWord
-	for _, element := range elements {
-		array = append(array, offsetWord(off)...)
-		off += len(element)
+	return out, nil
+}
+
+func tokenAmounts16Size(tokens []token16) (int, bool) {
+	if len(tokens) > (int(^uint(0)>>1)-2*abiWord)/abiWord {
+		return 0, false
 	}
-	for _, element := range elements {
-		array = append(array, element...)
+	size := 2*abiWord + len(tokens)*abiWord
+	for _, token := range tokens {
+		destination, ok := paddedSize(len(token.destinationToken))
+		if !ok {
+			return 0, false
+		}
+		extra, ok := paddedSize(len(token.extraData))
+		if !ok {
+			return 0, false
+		}
+		exec, ok := paddedSize(len(token.destinationExecutionData))
+		if !ok || size > int(^uint(0)>>1)-(8*abiWord+destination+extra+exec) {
+			return 0, false
+		}
+		size += 8*abiWord + destination + extra + exec
 	}
-	return append(offsetWord(abiWord), array...), nil
+	return size, true
+}
+
+func putIntWord(out []byte, off, value int) {
+	// #nosec G115 -- callers pass offsets and lengths of in-memory slices, which are non-negative.
+	putUint64Word(out, off, uint64(value))
+}
+
+func putUint64Word(out []byte, off int, value uint64) {
+	binary.BigEndian.PutUint64(out[off+24:off+abiWord], value)
+}
+
+func writeDynamicBytes(out []byte, off int, value []byte) {
+	putIntWord(out, off, len(value))
+	copy(out[off+abiWord:], value)
 }
 
 func decodeCommit16(log core.Log) (Event, error) {
 	if len(log.Topics) != 1 {
 		return nil, decodeErr(ReasonTopics, "CommitReportAccepted has %d topics, want 1", len(log.Topics))
 	}
-	d := abiDecoder{data: log.Data}
+	d := eventDecoder(log.Data)
 	if len(log.Data) < 3*abiWord {
 		return nil, decodeErr(ReasonLayout, "commit report head outside input")
 	}
@@ -268,25 +335,25 @@ func decodeCommit16(log core.Log) (Event, error) {
 	if err := validatePriceUpdates16(d, 2*abiWord); err != nil {
 		return nil, layoutError("price updates", err)
 	}
+	if err := d.requireExhausted(); err != nil {
+		return nil, layoutError("commit report", err)
+	}
 	return CommitReport{Roots: append(blessed, unblessed...)}, nil
 }
 
 func decodeRoots16(d abiDecoder, wordOff int, blessed bool) ([]MerkleRoot, error) {
-	elements, err := d.dynamicArrayElements(wordOff, 0)
+	elements, err := d.tupleArrayElements(wordOff, 0, 5)
 	if err != nil {
 		return nil, layoutError("Merkle roots", err)
 	}
 	roots := make([]MerkleRoot, len(elements))
 	retained := 0
 	for i, base := range elements {
-		if base > len(d.data)-5*abiWord {
-			return nil, decodeErr(ReasonLayout, "Merkle root head outside input")
-		}
 		source, err := d.uint64(base)
 		if err != nil {
 			return nil, layoutError("root source selector", err)
 		}
-		onRampView, _, err := d.dynamicBytesView(base+abiWord, base)
+		onRampView, err := d.dynamicBytesView(base+abiWord, base)
 		if err != nil {
 			return nil, layoutError("root OnRamp", err)
 		}

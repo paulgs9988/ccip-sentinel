@@ -173,15 +173,16 @@ func DecodeTypeAndVersionReturn(data []byte) (string, error) {
 
 // ClassifyTypeAndVersion decodes and classifies a typeAndVersion return. A
 // revert is represented by the caller as an unreadable classification.
-func ClassifyTypeAndVersion(data []byte) TypeAndVersion {
+func ClassifyTypeAndVersion(data []byte, role ContractRole) TypeAndVersion {
 	value, err := DecodeTypeAndVersionReturn(data)
 	if err != nil {
-		return TypeAndVersion{Reason: UnsupportedUnreadable}
+		return TypeAndVersion{Role: role, Reason: UnsupportedUnreadable}
 	}
-	return ParseTypeAndVersion(value)
+	return classifyRampTypeAndVersion(ParseTypeAndVersion(value), role)
 }
 
-// ParseTypeAndVersion applies the classification table in section 21.1.
+// ParseTypeAndVersion parses the typeAndVersion grammar without assigning a
+// discovery role or deciding whether that role supports the reported type.
 func ParseTypeAndVersion(value string) TypeAndVersion {
 	out := TypeAndVersion{Raw: value}
 	typeName, version, ok := strings.Cut(value, " ")
@@ -190,7 +191,7 @@ func ParseTypeAndVersion(value string) TypeAndVersion {
 		return out
 	}
 	base, suffix, hasSuffix := strings.Cut(version, "-")
-	if hasSuffix && (suffix == "" || strings.Contains(suffix, "-")) {
+	if hasSuffix && suffix == "" {
 		out.Reason = UnsupportedUnreadable
 		return out
 	}
@@ -201,7 +202,7 @@ func ParseTypeAndVersion(value string) TypeAndVersion {
 	}
 	values := []*uint64{&out.Major, &out.Minor, &out.Patch}
 	for i, part := range parts {
-		if part == "" {
+		if part == "" || (len(part) > 1 && part[0] == '0') {
 			out.Reason = UnsupportedUnreadable
 			return out
 		}
@@ -220,46 +221,82 @@ func ParseTypeAndVersion(value string) TypeAndVersion {
 	}
 	out.Type = typeName
 	out.Suffix = suffix
-	switch typeName {
-	case "Router":
-		out.Role = RoleRouter
-		out.Supported = true
-	case "OnRamp", "OffRamp":
-		if typeName == "OnRamp" {
-			out.Role = RoleOnRamp
-		} else {
-			out.Role = RoleOffRamp
-		}
-		switch {
-		case out.Major < 1 || (out.Major == 1 && out.Minor < 6):
-			out.Reason = UnsupportedOlderVersion
-		case out.Major == 1 && out.Minor == 6:
-			out.Supported = true
-			out.Family = core.Version16
-		case out.Major == 2 && out.Minor == 0:
-			out.Supported = true
-			out.Family = core.Version20
-		default:
-			out.Reason = UnsupportedUnknownVersion
-		}
-	case "EVM2EVMOnRamp", "EVM2EVMOffRamp":
-		out.Reason = UnsupportedOlderVersion
-	case "FeeQuoter":
-		out.Role = RoleFeeQuoter
-		switch {
-		case out.Major == 1 && out.Minor == 6:
-			out.Supported = true
-			out.Family = core.Version16
-		case out.Major == 2 && out.Minor == 0:
-			out.Supported = true
-			out.Family = core.Version20
-		default:
-			out.Reason = UnsupportedUnknownVersion
-		}
-	default:
-		out.Reason = UnsupportedUnknownVersion
-	}
 	return out
+}
+
+func classifyRampTypeAndVersion(parsed TypeAndVersion, role ContractRole) TypeAndVersion {
+	parsed.Role = role
+	if parsed.Reason == UnsupportedUnreadable {
+		return parsed
+	}
+	if role == RoleRouter {
+		if parsed.Type == "Router" {
+			parsed.Supported = true
+		} else {
+			parsed.Reason = UnsupportedUnknownVersion
+		}
+		return parsed
+	}
+	if role != RoleOnRamp && role != RoleOffRamp {
+		parsed.Reason = UnsupportedUnknownVersion
+		return parsed
+	}
+	expected := string(role)
+	legacy := "EVM2EVM" + expected
+	if parsed.Type != expected && parsed.Type != legacy {
+		parsed.Reason = UnsupportedUnknownVersion
+		return parsed
+	}
+	if parsed.Major < 1 || (parsed.Major == 1 && parsed.Minor < 6) {
+		parsed.Reason = UnsupportedOlderVersion
+		return parsed
+	}
+	if parsed.Type == legacy {
+		parsed.Reason = UnsupportedUnknownVersion
+		return parsed
+	}
+	switch {
+	case parsed.Major == 1 && parsed.Minor == 6:
+		parsed.Supported = true
+		parsed.Family = core.Version16
+	case parsed.Major == 2 && parsed.Minor == 0:
+		parsed.Supported = true
+		parsed.Family = core.Version20
+	default:
+		parsed.Reason = UnsupportedUnknownVersion
+	}
+	return parsed
+}
+
+// ClassifyFeeQuoterTypeAndVersion checks whether a FeeQuoter response is
+// callable by an OnRamp of rampFamily.
+func ClassifyFeeQuoterTypeAndVersion(data []byte, rampFamily core.MessageVersion) TypeAndVersion {
+	value, err := DecodeTypeAndVersionReturn(data)
+	if err != nil {
+		return TypeAndVersion{Role: RoleFeeQuoter, Reason: UnsupportedUnreadable}
+	}
+	parsed := ParseTypeAndVersion(value)
+	parsed.Role = RoleFeeQuoter
+	if parsed.Reason == UnsupportedUnreadable {
+		return parsed
+	}
+	if parsed.Type != "FeeQuoter" {
+		parsed.Reason = UnsupportedUnknownVersion
+		return parsed
+	}
+	is16 := parsed.Major == 1 && parsed.Minor == 6
+	is20 := parsed.Major == 2 && parsed.Minor == 0
+	if (rampFamily == core.Version16 && (is16 || is20)) || (rampFamily == core.Version20 && is20) {
+		parsed.Supported = true
+		if is16 {
+			parsed.Family = core.Version16
+		} else {
+			parsed.Family = core.Version20
+		}
+		return parsed
+	}
+	parsed.Reason = UnsupportedUnknownVersion
+	return parsed
 }
 
 func DecodeGetOffRampsReturn(data []byte) ([]OffRampRef, error) {
@@ -454,12 +491,12 @@ func DecodeOnRampDestChainConfigReturn(data []byte, family core.MessageVersion) 
 			return core.Address{}, err
 		}
 		if err := validateAddressArray(d, base+8*abiWord, base); err != nil {
-			return core.Address{}, err
+			return core.Address{}, fmt.Errorf("laneMandatedCCVs: %w", err)
 		}
 		if err := validateAddressArray(d, base+9*abiWord, base); err != nil {
-			return core.Address{}, err
+			return core.Address{}, fmt.Errorf("defaultCCVs: %w", err)
 		}
-		if _, _, err := d.dynamicBytes(base+10*abiWord, base); err != nil {
+		if _, err := d.dynamicBytes(base+10*abiWord, base); err != nil {
 			return core.Address{}, err
 		}
 		return router, nil
@@ -501,7 +538,7 @@ func DecodeOffRampSourceChainConfigReturn(data []byte, family core.MessageVersio
 		if _, err := d.boolean(base + 3*abiWord); err != nil {
 			return OffRampSourceConfig{}, err
 		}
-		onRamp, _, err := d.dynamicBytes(base+4*abiWord, base)
+		onRamp, err := d.dynamicBytes(base+4*abiWord, base)
 		if err != nil {
 			return OffRampSourceConfig{}, err
 		}
@@ -548,6 +585,7 @@ func decodeBytesArray(d abiDecoder, wordOff, base int) ([][]byte, error) {
 		if !ok || padded > len(d.data) || !allZero(d.data[end:padded]) {
 			return nil, fmt.Errorf("%w: bytes array element padding", errABI)
 		}
+		d.mark(padded)
 		out[i] = bytes.Clone(d.data[start:end])
 	}
 	return out, nil

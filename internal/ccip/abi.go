@@ -16,12 +16,37 @@ const abiWord = 32
 
 var errABI = errors.New("malformed ABI data")
 
-type abiDecoder struct{ data []byte }
+type abiDecoder struct {
+	data     []byte
+	furthest *int
+}
+
+func eventDecoder(data []byte) abiDecoder {
+	end := 0
+	return abiDecoder{data: data, furthest: &end}
+}
+
+func (d abiDecoder) mark(end int) {
+	if d.furthest != nil && end > *d.furthest {
+		*d.furthest = end
+	}
+}
+
+func (d abiDecoder) requireExhausted() error {
+	if d.furthest == nil {
+		return nil
+	}
+	if *d.furthest != len(d.data) {
+		return fmt.Errorf("%w: event data leaves %d bytes", errABI, len(d.data)-*d.furthest)
+	}
+	return nil
+}
 
 func (d abiDecoder) word(off int) ([]byte, error) {
 	if off < 0 || off > len(d.data)-abiWord {
 		return nil, fmt.Errorf("%w: word at %d outside %d bytes", errABI, off, len(d.data))
 	}
+	d.mark(off + abiWord)
 	return d.data[off : off+abiWord], nil
 }
 
@@ -153,38 +178,39 @@ func (d abiDecoder) relativeOffset(wordOff, base int) (int, error) {
 	return base + int(v), nil
 }
 
-func (d abiDecoder) dynamicBytes(wordOff, base int) ([]byte, int, error) {
-	b, end, err := d.dynamicBytesView(wordOff, base)
+func (d abiDecoder) dynamicBytes(wordOff, base int) ([]byte, error) {
+	b, err := d.dynamicBytesView(wordOff, base)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	return bytes.Clone(b), end, nil
+	return bytes.Clone(b), nil
 }
 
-func (d abiDecoder) dynamicBytesView(wordOff, base int) ([]byte, int, error) {
+func (d abiDecoder) dynamicBytesView(wordOff, base int) ([]byte, error) {
 	off, err := d.relativeOffset(wordOff, base)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	n, err := d.uint64(off)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	start := off + abiWord
 	// #nosec G115 -- the non-negative input length always fits uint64.
 	if start > len(d.data) || n > uint64(len(d.data)-start) {
-		return nil, 0, fmt.Errorf("%w: byte length %d outside %d bytes", errABI, n, len(d.data))
+		return nil, fmt.Errorf("%w: byte length %d outside %d bytes", errABI, n, len(d.data))
 	}
 	// #nosec G115 -- n is bounded by the remaining input length above.
 	end := start + int(n)
 	padded, ok := paddedSize(end)
 	if !ok || padded > len(d.data) {
-		return nil, 0, fmt.Errorf("%w: padded bytes outside input", errABI)
+		return nil, fmt.Errorf("%w: padded bytes outside input", errABI)
 	}
 	if !allZero(d.data[end:padded]) {
-		return nil, 0, fmt.Errorf("%w: non-zero byte padding", errABI)
+		return nil, fmt.Errorf("%w: non-zero byte padding", errABI)
 	}
-	return d.data[start:end], padded, nil
+	d.mark(padded)
+	return d.data[start:end], nil
 }
 
 func (d abiDecoder) array(wordOff, base, minWordsPerItem int) (start, count int, err error) {
@@ -239,8 +265,36 @@ func (d abiDecoder) dynamicArrayElements(wordOff, base int) (elements []int, err
 	return elements, nil
 }
 
+var (
+	errTupleHeadOutside = errors.New("tuple head outside input")
+	errTupleHeadOrder   = errors.New("tuple heads overlap or are out of order")
+)
+
+// tupleArrayElements returns the head offsets of a dynamic array of tuples
+// whose heads are headWords long. Every head must lie inside the data, and
+// the heads must follow one another without overlapping, as abi.encode lays
+// them out. Refusing shared heads keeps the number of decoded elements, and so
+// the memory a decode allocates, proportional to the size of the log
+// (docs/spec/ARCHITECTURE.md 20.6).
+func (d abiDecoder) tupleArrayElements(wordOff, base, headWords int) ([]int, error) {
+	elements, err := d.dynamicArrayElements(wordOff, base)
+	if err != nil {
+		return nil, err
+	}
+	headSize := headWords * abiWord
+	for i, element := range elements {
+		if element > len(d.data)-headSize {
+			return nil, fmt.Errorf("%w: %w", errABI, errTupleHeadOutside)
+		}
+		if i != 0 && element < elements[i-1]+headSize {
+			return nil, fmt.Errorf("%w: %w", errABI, errTupleHeadOrder)
+		}
+	}
+	return elements, nil
+}
+
 func (d abiDecoder) string(wordOff, base int) (string, error) {
-	b, _, err := d.dynamicBytes(wordOff, base)
+	b, err := d.dynamicBytes(wordOff, base)
 	if err != nil {
 		return "", err
 	}

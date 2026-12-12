@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/big"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/ccip"
@@ -165,7 +166,11 @@ func (g *Generator) send20(cfg Config) (Generated, error) {
 	sender := g.address()
 	feeToken := g.address()
 	sequence := g.uint63()
-	amount := new(big.Int).SetUint64(g.random.Uint64())
+	requestedAmount := new(big.Int).SetUint64(g.random.Uint64())
+	destinationAmount := new(big.Int).SetUint64(g.random.Uint64())
+	if destinationAmount.Cmp(requestedAmount) == 0 {
+		destinationAmount.Xor(destinationAmount, big.NewInt(1))
+	}
 	fee := new(big.Int).SetUint64(g.random.Uint64())
 	var finality [4]byte
 	switch g.random.uintN(4) {
@@ -195,7 +200,7 @@ func (g *Generator) send20(cfg Config) (Generated, error) {
 	if g.random.uintN(2) == 1 {
 		packed.TokenTransfer = &ccip.PackedTokenTransfer{
 			Version:          1,
-			Amount:           new(big.Int).Set(amount),
+			Amount:           new(big.Int).Set(destinationAmount),
 			SourcePool:       paddedAddress(g.address()),
 			SourceToken:      paddedAddress(g.address()),
 			DestinationToken: g.address().Bytes(),
@@ -203,7 +208,7 @@ func (g *Generator) send20(cfg Config) (Generated, error) {
 			ExtraData:        g.bytes(40),
 		}
 	} else {
-		amount.SetUint64(0)
+		requestedAmount.SetUint64(0)
 	}
 	encoded, err := ccip.EncodePackedMessage(packed)
 	if err != nil {
@@ -217,7 +222,7 @@ func (g *Generator) send20(cfg Config) (Generated, error) {
 	headSize := 5 * wordSize
 	data := encodeTuple([][]byte{
 		addressWord(feeToken),
-		bigWord(amount),
+		bigWord(requestedAmount),
 		offsetWord(headSize),
 		offsetWord(headSize + len(encodedTail)),
 		offsetWord(headSize + len(encodedTail) + len(receipts)),
@@ -250,7 +255,7 @@ func (g *Generator) send20(cfg Config) (Generated, error) {
 			DestinationToken:     bytes.Clone(t.DestinationToken),
 			Receiver:             bytes.Clone(t.Receiver),
 			Amount:               new(big.Int).Set(t.Amount),
-			AmountBeforePoolFees: new(big.Int).Set(amount),
+			AmountBeforePoolFees: new(big.Int).Set(requestedAmount),
 			ExtraData:            bytes.Clone(t.ExtraData),
 		}}
 	}
@@ -284,7 +289,10 @@ func (g *Generator) send16(cfg Config) (Generated, error) {
 		topicUint64(uint64(cfg.DestinationSelector)),
 		topicUint64(sequence),
 	}, eventData)
-	transfers := make([]ccip.TokenTransfer, len(tokens))
+	var transfers []ccip.TokenTransfer
+	if len(tokens) != 0 {
+		transfers = make([]ccip.TokenTransfer, len(tokens))
+	}
 	for i, token := range tokens {
 		transfers[i] = ccip.TokenTransfer{
 			SourcePool:               token.sourcePool.Bytes(),
@@ -601,8 +609,8 @@ func (g *Generator) log(chain core.ChainID, address core.Address, topics []core.
 		BlockNumber: g.random.Uint64() >> 1,
 		BlockHash:   g.hash(),
 		TxHash:      g.hash(),
-		TxIndex:     g.random.Uint32(),
-		LogIndex:    g.random.Uint32(),
+		TxIndex:     g.random.Uint32() & math.MaxInt32,
+		LogIndex:    g.random.Uint32() & math.MaxInt32,
 		Address:     address,
 		Topics:      append([]core.Hash(nil), topics...),
 		Data:        bytes.Clone(data),

@@ -20,7 +20,34 @@ type goldenFixture struct {
 		Topics  []string `json:"topics"`
 		Data    string   `json:"data"`
 	} `json:"log"`
-	Decoded goldenDecoded `json:"decoded"`
+	Decoded       goldenDecoded       `json:"decoded"`
+	PackedMessage goldenPackedMessage `json:"packedMessage"`
+}
+
+type goldenPackedMessage struct {
+	Version             string `json:"version"`
+	SourceSelector      string `json:"sourceChainSelector"`
+	DestinationSelector string `json:"destChainSelector"`
+	MessageNumber       string `json:"messageNumber"`
+	ExecutionGasLimit   string `json:"executionGasLimit"`
+	CCIPReceiveGasLimit string `json:"ccipReceiveGasLimit"`
+	Finality            string `json:"finality"`
+	CCVAndExecutorHash  string `json:"ccvAndExecutorHash"`
+	OnRamp              string `json:"onRampAddress"`
+	OffRamp             string `json:"offRampAddress"`
+	Sender              string `json:"sender"`
+	Receiver            string `json:"receiver"`
+	DestinationBlob     string `json:"destBlob"`
+	Data                string `json:"data"`
+	TokenTransfer       *struct {
+		Version          string `json:"version"`
+		Amount           string `json:"amount"`
+		SourcePool       string `json:"sourcePoolAddress"`
+		SourceToken      string `json:"sourceTokenAddress"`
+		DestinationToken string `json:"destTokenAddress"`
+		Receiver         string `json:"tokenReceiver"`
+		ExtraData        string `json:"extraData"`
+	} `json:"tokenTransfer"`
 }
 
 type goldenDecoded struct {
@@ -96,7 +123,7 @@ func TestGoldenFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Decode: %v", err)
 			}
-			assertGoldenEvent(t, event, fixture.Decoded)
+			assertGoldenEvent(t, event, fixture.Decoded, fixture.PackedMessage)
 		})
 	}
 }
@@ -170,7 +197,7 @@ func goldenLog(t *testing.T, fixture goldenFixture) core.Log {
 	return core.Log{Address: a, Topics: topics, Data: hexBytes(t, fixture.Log.Data)}
 }
 
-func assertGoldenEvent(t *testing.T, event Event, want goldenDecoded) {
+func assertGoldenEvent(t *testing.T, event Event, want goldenDecoded, packed goldenPackedMessage) {
 	t.Helper()
 	switch got := event.(type) {
 	case Send:
@@ -182,7 +209,7 @@ func assertGoldenEvent(t *testing.T, event Event, want goldenDecoded) {
 			t.Errorf("MessageID = %s, want %s", got.MessageID, wantID)
 		}
 		if got.Version == core.Version20 {
-			assertSend20(t, got, want)
+			assertSend20(t, got, want, packed)
 		} else {
 			assertSend16(t, got, want)
 		}
@@ -211,14 +238,15 @@ func assertGoldenEvent(t *testing.T, event Event, want goldenDecoded) {
 	}
 }
 
-func assertSend20(t *testing.T, got Send, want goldenDecoded) {
+func assertSend20(t *testing.T, got Send, want goldenDecoded, wantPacked goldenPackedMessage) {
 	t.Helper()
 	packedBytes := hexBytes(t, want.EncodedMessage)
 	packed, err := DecodePackedMessage(packedBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reencoded, err := EncodePackedMessage(packed)
+	expected := packedFromGolden(t, wantPacked)
+	reencoded, err := EncodePackedMessage(expected)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,18 +261,91 @@ func assertSend20(t *testing.T, got Send, want goldenDecoded) {
 		}
 		fee.Add(fee, v)
 	}
-	if got.DestinationSelector.String() != want.DestinationSelector || got.SourceSelector != packed.SourceSelector || got.SequenceNumber != packed.MessageNumber || got.Sender.Hex() != want.Sender || got.FeeToken.Hex() != want.FeeToken || got.FeeAmount.Cmp(fee) != 0 || !bytes.Equal(got.Receiver, packed.Receiver) || got.PayloadLength != len(packed.Data) || !got.BodyDecoded {
+	if !equalPackedMessage(packed, expected) {
+		t.Errorf("packed message mismatch:\n got: %#v\nwant: %#v", packed, expected)
+	}
+	wantFinality := ParseRequestedFinality(expected.Finality)
+	if got.Version != core.Version20 || got.DestinationSelector != expected.DestinationSelector {
+		t.Errorf("2.0 send version or destination: %#v", got)
+	}
+	if got.DestinationSelector.String() != want.DestinationSelector || got.SourceSelector != expected.SourceSelector || got.SequenceNumber != expected.MessageNumber || got.Sender.Hex() != want.Sender || got.FeeToken.Hex() != want.FeeToken || got.FeeAmount.Cmp(fee) != 0 || !bytes.Equal(got.Receiver, expected.Receiver) || got.PayloadLength != len(expected.Data) || got.RequestedFinality.Mode != wantFinality.Mode || got.RequestedFinality.Depth != wantFinality.Depth || !bytes.Equal(got.RequestedFinality.Raw, wantFinality.Raw) || !got.BodyDecoded {
 		t.Errorf("2.0 send mismatch: %#v", got)
 	}
-	if len(got.TokenTransfers) != boolInt(packed.TokenTransfer != nil) {
+	if len(got.TokenTransfers) != boolInt(expected.TokenTransfer != nil) {
 		t.Fatalf("token transfers = %d", len(got.TokenTransfers))
 	}
-	if packed.TokenTransfer != nil {
+	if expected.TokenTransfer == nil && got.TokenTransfers != nil {
+		t.Fatal("tokenless 2.0 send has a non-nil empty transfer slice")
+	}
+	if expected.TokenTransfer != nil {
 		tf := got.TokenTransfers[0]
-		if tf.Amount.Cmp(packed.TokenTransfer.Amount) != 0 || tf.AmountBeforePoolFees.String() != want.TokenBefore || !bytes.Equal(tf.SourcePool, packed.TokenTransfer.SourcePool) || !bytes.Equal(tf.SourceToken, packed.TokenTransfer.SourceToken) || !bytes.Equal(tf.DestinationToken, packed.TokenTransfer.DestinationToken) || !bytes.Equal(tf.Receiver, packed.TokenTransfer.Receiver) {
+		if tf.Amount.Cmp(expected.TokenTransfer.Amount) != 0 || tf.AmountBeforePoolFees.String() != want.TokenBefore || !bytes.Equal(tf.SourcePool, expected.TokenTransfer.SourcePool) || !bytes.Equal(tf.SourceToken, expected.TokenTransfer.SourceToken) || !bytes.Equal(tf.DestinationToken, expected.TokenTransfer.DestinationToken) || !bytes.Equal(tf.Receiver, expected.TokenTransfer.Receiver) || !bytes.Equal(tf.ExtraData, expected.TokenTransfer.ExtraData) || tf.DestinationExecutionData != nil {
 			t.Errorf("2.0 token mismatch: %#v", tf)
 		}
 	}
+}
+
+func packedFromGolden(t *testing.T, value goldenPackedMessage) PackedMessage {
+	t.Helper()
+	parseUint := func(name, raw string, bits int) uint64 {
+		t.Helper()
+		v, err := strconv.ParseUint(raw, 10, bits)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return v
+	}
+	var finality [4]byte
+	copy(finality[:], hexBytes(t, value.Finality))
+	hash, err := core.ParseHash(value.CCVAndExecutorHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G115 -- parseUint bounds each value to the width it is converted to.
+	out := PackedMessage{
+		Version:             uint8(parseUint("version", value.Version, 8)),
+		SourceSelector:      core.ChainSelector(parseUint("source selector", value.SourceSelector, 64)),
+		DestinationSelector: core.ChainSelector(parseUint("destination selector", value.DestinationSelector, 64)),
+		MessageNumber:       parseUint("message number", value.MessageNumber, 64),
+		ExecutionGasLimit:   uint32(parseUint("execution gas", value.ExecutionGasLimit, 32)),
+		CCIPReceiveGasLimit: uint32(parseUint("receive gas", value.CCIPReceiveGasLimit, 32)),
+		Finality:            finality,
+		CCVAndExecutorHash:  hash,
+		OnRamp:              hexBytes(t, value.OnRamp),
+		OffRamp:             hexBytes(t, value.OffRamp),
+		Sender:              hexBytes(t, value.Sender),
+		Receiver:            hexBytes(t, value.Receiver),
+		DestinationBlob:     hexBytes(t, value.DestinationBlob),
+		Data:                hexBytes(t, value.Data),
+	}
+	if value.TokenTransfer != nil {
+		amount, ok := new(big.Int).SetString(value.TokenTransfer.Amount, 10)
+		if !ok {
+			t.Fatal("invalid packed token amount")
+		}
+		// #nosec G115 -- parseUint bounds the version to eight bits.
+		out.TokenTransfer = &PackedTokenTransfer{
+			Version:          uint8(parseUint("token version", value.TokenTransfer.Version, 8)),
+			Amount:           amount,
+			SourcePool:       hexBytes(t, value.TokenTransfer.SourcePool),
+			SourceToken:      hexBytes(t, value.TokenTransfer.SourceToken),
+			DestinationToken: hexBytes(t, value.TokenTransfer.DestinationToken),
+			Receiver:         hexBytes(t, value.TokenTransfer.Receiver),
+			ExtraData:        hexBytes(t, value.TokenTransfer.ExtraData),
+		}
+	}
+	return out
+}
+
+func equalPackedMessage(got, want PackedMessage) bool {
+	if got.Version != want.Version || got.SourceSelector != want.SourceSelector || got.DestinationSelector != want.DestinationSelector || got.MessageNumber != want.MessageNumber || got.ExecutionGasLimit != want.ExecutionGasLimit || got.CCIPReceiveGasLimit != want.CCIPReceiveGasLimit || got.Finality != want.Finality || got.CCVAndExecutorHash != want.CCVAndExecutorHash || !bytes.Equal(got.OnRamp, want.OnRamp) || !bytes.Equal(got.OffRamp, want.OffRamp) || !bytes.Equal(got.Sender, want.Sender) || !bytes.Equal(got.Receiver, want.Receiver) || !bytes.Equal(got.DestinationBlob, want.DestinationBlob) || !bytes.Equal(got.Data, want.Data) || (got.TokenTransfer == nil) != (want.TokenTransfer == nil) {
+		return false
+	}
+	if got.TokenTransfer == nil {
+		return true
+	}
+	g, w := got.TokenTransfer, want.TokenTransfer
+	return g.Version == w.Version && g.Amount.Cmp(w.Amount) == 0 && bytes.Equal(g.SourcePool, w.SourcePool) && bytes.Equal(g.SourceToken, w.SourceToken) && bytes.Equal(g.DestinationToken, w.DestinationToken) && bytes.Equal(g.Receiver, w.Receiver) && bytes.Equal(g.ExtraData, w.ExtraData)
 }
 
 func assertSend16(t *testing.T, got Send, want goldenDecoded) {
@@ -255,6 +356,9 @@ func assertSend16(t *testing.T, got Send, want goldenDecoded) {
 	}
 	if len(got.TokenTransfers) != len(m.TokenAmounts) {
 		t.Fatalf("transfers = %d, want %d", len(got.TokenTransfers), len(m.TokenAmounts))
+	}
+	if len(m.TokenAmounts) == 0 && got.TokenTransfers != nil {
+		t.Fatal("tokenless 1.6 send has a non-nil empty transfer slice")
 	}
 	for i, transfer := range got.TokenTransfers {
 		w := m.TokenAmounts[i]

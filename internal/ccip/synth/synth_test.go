@@ -1,6 +1,7 @@
 package synth
 
 import (
+	"math"
 	"reflect"
 	"testing"
 
@@ -30,12 +31,23 @@ func TestSynthRoundTrip(t *testing.T) {
 			t.Fatalf("seed %d is not deterministic", seed)
 		}
 		for i, generated := range first {
+			if generated.Log.TxIndex > math.MaxInt32 || generated.Log.LogIndex > math.MaxInt32 || generated.Log.BlockNumber > math.MaxInt64 {
+				t.Fatalf("seed %d event %d exceeds a database integer column: %#v", seed, i, generated.Log)
+			}
 			got, err := ccip.Decode(generated.Log)
 			if err != nil {
 				t.Fatalf("seed %d event %d: %v", seed, i, err)
 			}
 			if !reflect.DeepEqual(got, generated.Event) {
 				t.Fatalf("seed %d event %d mismatch\ngot:  %#v\nwant: %#v", seed, i, got, generated.Event)
+			}
+			if send, ok := got.(ccip.Send); ok {
+				if len(send.TokenTransfers) == 0 && send.TokenTransfers != nil {
+					t.Fatalf("seed %d event %d has non-nil empty transfers", seed, i)
+				}
+				if send.Version == core.Version20 && len(send.TokenTransfers) == 1 && send.TokenTransfers[0].Amount.Cmp(send.TokenTransfers[0].AmountBeforePoolFees) == 0 {
+					t.Fatalf("seed %d event %d generated equal before/after pool amounts", seed, i)
+				}
 			}
 		}
 	}

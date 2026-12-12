@@ -1,9 +1,12 @@
 package ccip
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
+	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
@@ -15,6 +18,7 @@ func TestStrictness(t *testing.T) {
 	tokenSend20 := goldenLog(t, readGolden(t, "../../fixtures/golden/v2_0/ccip_message_sent/ethereum-1.json"))
 	send16 := goldenLog(t, readGolden(t, "../../fixtures/golden/v1_6/ccip_message_sent/sepolia-2.json"))
 	commit16 := goldenLog(t, readGolden(t, "../../fixtures/golden/v1_6/commit_report_accepted/ethereum-2.json"))
+	exec16 := goldenLog(t, readGolden(t, "../../fixtures/golden/v1_6/execution_state_changed/ethereum-1.json"))
 
 	t.Run("wrong topic count", func(t *testing.T) {
 		log := cloneLog(exec20)
@@ -25,6 +29,17 @@ func TestStrictness(t *testing.T) {
 		log := cloneLog(exec20)
 		log.Topics[1][0] = 1
 		assertDecodeReason(t, log, ReasonTopics)
+	})
+	t.Run("indexed address high bytes", func(t *testing.T) {
+		log := cloneLog(send20)
+		log.Topics[2][0] = 1
+		assertDecodeReason(t, log, ReasonTopics)
+	})
+	t.Run("uint64 data word high bytes", func(t *testing.T) {
+		log := cloneLog(send16)
+		base := message16Base(t, log.Data)
+		log.Data[base+abiWord] = 1
+		assertDecodeReason(t, log, ReasonLayout)
 	})
 	t.Run("narrow data word high bytes", func(t *testing.T) {
 		log := cloneLog(exec20)
@@ -44,6 +59,55 @@ func TestStrictness(t *testing.T) {
 			t.Fatalf("locate receipt: %v", err)
 		}
 		log.Data[elements[0]+abiWord] = 1
+		assertDecodeReason(t, log, ReasonLayout)
+	})
+	t.Run("non-zero dynamic padding", func(t *testing.T) {
+		log := cloneLog(send20)
+		d := abiDecoder{data: log.Data}
+		off, err := d.relativeOffset(4*abiWord, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		elements, err := d.dynamicArrayElements(4*abiWord, 0)
+		if err != nil || len(elements) == 0 {
+			t.Fatalf("verifier blobs at %d: %v", off, err)
+		}
+		n, err := d.uint64(elements[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		// #nosec G115 -- n was read from a fixture and is a short length.
+		log.Data[elements[0]+abiWord+int(n)] = 1
+		assertDecodeReason(t, log, ReasonLayout)
+	})
+	t.Run("missing final padding", func(t *testing.T) {
+		log := cloneLog(send20)
+		log.Data = log.Data[:len(log.Data)-1]
+		assertDecodeReason(t, log, ReasonLayout)
+	})
+	t.Run("unaligned offset", func(t *testing.T) {
+		// Read from byte 72, the length word is zero and its padding ends
+		// exactly at the end of the data: only the alignment rule refuses it.
+		log := cloneLog(exec20)
+		log.Data = joinWords(uint64Word(2), uint64Word(72), make([]byte, 2*abiWord))
+		assertDecodeReason(t, log, ReasonLayout)
+		putWordUint64(log.Data[abiWord:], 2*abiWord)
+		log.Data = log.Data[:3*abiWord]
+		if _, err := Decode(log); err != nil {
+			t.Fatalf("aligned control case: %v", err)
+		}
+	})
+	t.Run("non-zero padding after dynamic bytes", func(t *testing.T) {
+		log := execution20WithReturnData(exec20, []byte{1, 2, 3})
+		if _, err := Decode(log); err != nil {
+			t.Fatalf("control case: %v", err)
+		}
+		log.Data[len(log.Data)-1] = 1
+		assertDecodeReason(t, log, ReasonLayout)
+	})
+	t.Run("missing final padding after dynamic bytes", func(t *testing.T) {
+		log := execution20WithReturnData(exec20, []byte{1, 2, 3})
+		log.Data = log.Data[:len(log.Data)-(abiWord-3)]
 		assertDecodeReason(t, log, ReasonLayout)
 	})
 	t.Run("offset outside data", func(t *testing.T) {
@@ -66,6 +130,20 @@ func TestStrictness(t *testing.T) {
 		log.Data[31] = 1
 		assertDecodeReason(t, log, ReasonValue)
 	})
+	t.Run("1.6 invalid execution state", func(t *testing.T) {
+		log := cloneLog(exec16)
+		log.Data[2*abiWord-1] = 1
+		assertDecodeReason(t, log, ReasonValue)
+	})
+	t.Run("2.0 return data limit", func(t *testing.T) {
+		log := cloneLog(exec20)
+		value := bytes.Repeat([]byte{0x55}, 133)
+		log.Data = encodeTuple([][]byte{uint64Word(2), offsetWord(2 * abiWord)}, [][]byte{encodeBytes(value)})
+		assertDecodeReason(t, log, ReasonValue)
+		if _, err := Decode(execution20WithReturnData(exec20, value[:132])); err != nil {
+			t.Fatalf("132 bytes of return data refused: %v", err)
+		}
+	})
 	t.Run("root minimum after maximum", func(t *testing.T) {
 		log := cloneLog(commit16)
 		d := abiDecoder{data: log.Data}
@@ -75,6 +153,46 @@ func TestStrictness(t *testing.T) {
 		}
 		putWordUint64(log.Data[elements[0]+2*abiWord:], 2)
 		putWordUint64(log.Data[elements[0]+3*abiWord:], 1)
+		assertDecodeReason(t, log, ReasonValue)
+	})
+	t.Run("root sequence exceeds int64", func(t *testing.T) {
+		log := cloneLog(commit16)
+		elements, err := (abiDecoder{data: log.Data}).dynamicArrayElements(abiWord, 0)
+		if err != nil || len(elements) != 1 {
+			t.Fatalf("locate root: %v", err)
+		}
+		putWordUint64(log.Data[elements[0]+2*abiWord:], uint64(math.MaxInt64)+1)
+		putWordUint64(log.Data[elements[0]+3*abiWord:], uint64(math.MaxInt64)+1)
+		assertDecodeReason(t, log, ReasonValue)
+	})
+	t.Run("root maximum sequence exceeds int64", func(t *testing.T) {
+		log := cloneLog(commit16)
+		elements, err := (abiDecoder{data: log.Data}).dynamicArrayElements(abiWord, 0)
+		if err != nil || len(elements) != 1 {
+			t.Fatalf("locate root: %v", err)
+		}
+		putWordUint64(log.Data[elements[0]+3*abiWord:], uint64(math.MaxInt64)+1)
+		assertDecodeReason(t, log, ReasonValue)
+	})
+	t.Run("1.6 header sequence exceeds int64", func(t *testing.T) {
+		// The topic keeps its valid sequence number: without the range check
+		// the header would be refused as a mismatch instead.
+		log := cloneLog(send16)
+		base := message16Base(t, log.Data)
+		putWordUint64(log.Data[base+3*abiWord:], uint64(math.MaxInt64)+1)
+		assertDecodeReason(t, log, ReasonValue)
+	})
+	t.Run("receipt fee sum exceeds uint256", func(t *testing.T) {
+		log := cloneLog(send20)
+		elements, err := (abiDecoder{data: log.Data}).dynamicArrayElements(3*abiWord, 0)
+		if err != nil || len(elements) < 2 {
+			t.Fatalf("locate receipts: %v", err)
+		}
+		for _, base := range elements[:2] {
+			for i := range abiWord {
+				log.Data[base+3*abiWord+i] = 0xff
+			}
+		}
 		assertDecodeReason(t, log, ReasonValue)
 	})
 
@@ -115,6 +233,27 @@ func TestStrictness(t *testing.T) {
 		log.Topics[3] = keccak(packed)
 		assertDecodeReason(t, log, ReasonValue)
 	})
+	t.Run("packed message number exceeds int64", func(t *testing.T) {
+		log := cloneLog(send20)
+		packed := packedBytesInLog(t, &log)
+		packed[17] |= 0x80
+		log.Topics[3] = keccak(packed)
+		assertDecodeReason(t, log, ReasonValue)
+	})
+	t.Run("packed sender high bytes", func(t *testing.T) {
+		log := cloneLog(send20)
+		packed := packedBytesInLog(t, &log)
+		packed[packedAddressStarts(t, packed)[2]] = 1
+		log.Topics[3] = keccak(packed)
+		assertDecodeReason(t, log, ReasonMismatch)
+	})
+	t.Run("packed OnRamp high bytes", func(t *testing.T) {
+		log := cloneLog(send20)
+		packed := packedBytesInLog(t, &log)
+		packed[packedAddressStarts(t, packed)[0]] = 1
+		log.Topics[3] = keccak(packed)
+		assertDecodeReason(t, log, ReasonMismatch)
+	})
 	t.Run("packed field leaves bytes", func(t *testing.T) {
 		log := cloneLog(tokenSend20)
 		packed := packedBytesInLog(t, &log)
@@ -138,6 +277,15 @@ func TestStrictness(t *testing.T) {
 			t.Fatalf("unknown version decoded as %#v", got)
 		}
 	})
+	t.Run("unknown packed version returns zero", func(t *testing.T) {
+		data := make([]byte, 79)
+		data[0] = 2
+		got, err := DecodePackedMessage(data)
+		assertErrorReason(t, err, ReasonValue)
+		if !reflect.DeepEqual(got, PackedMessage{}) {
+			t.Fatalf("partial packed message returned: %#v", got)
+		}
+	})
 
 	t.Run("1.6 header mismatch", func(t *testing.T) {
 		log := cloneLog(send16)
@@ -145,11 +293,256 @@ func TestStrictness(t *testing.T) {
 		log.Data[base+2*abiWord+31] ^= 1
 		assertDecodeReason(t, log, ReasonMismatch)
 	})
+	t.Run("1.6 header sequence mismatch", func(t *testing.T) {
+		log := cloneLog(send16)
+		base := message16Base(t, log.Data)
+		log.Data[base+3*abiWord+31] ^= 1
+		assertDecodeReason(t, log, ReasonMismatch)
+	})
 	t.Run("1.6 message id", func(t *testing.T) {
 		log := cloneLog(send16)
 		base := message16Base(t, log.Data)
 		log.Data[base+5*abiWord+31] ^= 1
 		assertDecodeReason(t, log, ReasonMessageID)
+	})
+
+	for name, original := range map[string]core.Log{
+		"2.0 send":      send20,
+		"2.0 execution": exec20,
+		"1.6 send":      send16,
+		"1.6 commit":    commit16,
+		"1.6 execution": exec16,
+	} {
+		t.Run(name+" trailing event data", func(t *testing.T) {
+			log := cloneLog(original)
+			log.Data = append(log.Data, make([]byte, abiWord)...)
+			assertDecodeReason(t, log, ReasonLayout)
+		})
+	}
+}
+
+// TestDecodeAllocationBound measures what Decode allocates for inputs built
+// to make it allocate much: elements that share one encoding, and the
+// largest valid events of each kind. The bound is eight times the size of
+// the log plus a constant (docs/spec/ARCHITECTURE.md 20.6).
+func TestDecodeAllocationBound(t *testing.T) {
+	tests := []struct {
+		name string
+		log  func(*testing.T) core.Log
+		want DecodeReason // empty: the log decodes
+	}{
+		{"1.6 send whose token amounts share one tuple", func(*testing.T) core.Log { return overlappingTokenAmounts16Log(32700) }, ReasonLayout},
+		{"commit report whose roots share one tuple in both lists", func(*testing.T) core.Log { return overlappingRootsCommit16(32700) }, ReasonLayout},
+		{"2.0 send whose receipts share one tuple", func(*testing.T) core.Log { return overlappingReceipts20Log(32700) }, ReasonLayout},
+		{"1.6 send with the most token amounts", func(t *testing.T) core.Log { return withMessageID16(t, tokenAmounts16Log(5400)) }, ""},
+		{"1.6 send whose token values share bytes up to the budget", func(t *testing.T) core.Log { return largestSharedTokenBytes16Log(t, 2048) }, ""},
+		{"2.0 send with the largest packed message", largestSend20Log, ""},
+		{"1.6 execution with a megabyte of return data", func(t *testing.T) core.Log { return execution16WithReturnData(1 << 20) }, ""},
+		{"commit report with the most roots", func(*testing.T) core.Log { return rootsCommit16(5400) }, ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			log := test.log(t)
+			var err error
+			allocated := allocatedBytes(func() { _, err = Decode(log) })
+			if test.want == "" && err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			if test.want != "" {
+				assertErrorReason(t, err, test.want)
+			}
+			limit := uint64(8*logWireSize(log) + allocationSlack) // #nosec G115 -- a size is non-negative.
+			if allocated > limit {
+				t.Fatalf("Decode allocated %d bytes for a %d-byte log; limit %d", allocated, logWireSize(log), limit)
+			}
+			t.Logf("%d bytes allocated for a %d-byte log (%.2f times)", allocated, logWireSize(log), float64(allocated)/float64(logWireSize(log)))
+		})
+	}
+}
+
+func TestAllocationBudgets(t *testing.T) {
+	t.Run("1.6 token values", func(t *testing.T) {
+		log := repeatedTokenBytes16Log(12, 64<<10)
+		assertLayoutCause(t, log, errAllocationBudget)
+	})
+	t.Run("1.6 token values above twice the data", func(t *testing.T) {
+		// 2144 bytes of data; the copies and the canonical token encoding
+		// take 1536 + 3904 = 5440 bytes, more than 2*2144 + 64 = 4352.
+		log := repeatedTokenBytes16Log(8, 64)
+		if len(log.Data) != 2144 {
+			t.Fatalf("data is %d bytes", len(log.Data))
+		}
+		assertLayoutCause(t, log, errAllocationBudget)
+	})
+	t.Run("1.6 token values at the budget", func(t *testing.T) {
+		if _, err := Decode(largestSharedTokenBytes16Log(t, 8)); err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+	})
+	t.Run("commit root OnRamps", func(t *testing.T) {
+		log := sharedOnRampRootsCommit16(64, 4<<10)
+		assertDecodeReason(t, log, ReasonLayout)
+	})
+}
+
+// TestTupleHeads checks that every element of an array of tuples has its
+// whole head inside the data, and that heads neither overlap nor go back.
+func TestTupleHeads(t *testing.T) {
+	t.Run("1.6 send needs all thirteen head words", func(t *testing.T) {
+		// Read without the head check, the sequence number would be refused
+		// as a value before the missing word is reached.
+		data := make([]byte, abiWord+12*abiWord)
+		putWordUint64(data, abiWord)
+		putWordUint64(data[abiWord+3*abiWord:], uint64(math.MaxInt64)+1)
+		log := core.Log{Topics: []core.Hash{mustHash(TopicMessageSent16), topicHashUint64(22), topicHashUint64(33)}, Data: data}
+		assertDecodeReason(t, log, ReasonLayout)
+	})
+	t.Run("1.6 token amount head outside the data", func(t *testing.T) {
+		log := overlappingTokenAmounts16Log(1)
+		arrayBase, err := (abiDecoder{data: log.Data}).relativeOffset(abiWord+12*abiWord, abiWord)
+		if err != nil {
+			t.Fatal(err)
+		}
+		arrayOffsets := arrayBase + abiWord
+		putWordInt(log.Data[arrayOffsets:], len(log.Data)-4*abiWord-arrayOffsets)
+		assertLayoutCause(t, log, errTupleHeadOutside)
+	})
+	t.Run("commit root head outside the data", func(t *testing.T) {
+		// The root has four words: a zero source selector, an OnRamp offset of
+		// zero (its length is that zero word), and a minimum sequence number
+		// that would be refused as a value if the head check were missing.
+		log := shortRootCommit16()
+		assertLayoutCause(t, log, errTupleHeadOutside)
+	})
+	t.Run("receipt head outside the data", func(t *testing.T) {
+		assertLayoutCause(t, shortReceiptSend20(), errTupleHeadOutside)
+	})
+	t.Run("1.6 token amounts share a head", func(t *testing.T) {
+		assertLayoutCause(t, overlappingTokenAmounts16Log(2), errTupleHeadOrder)
+	})
+	t.Run("commit roots share a head", func(t *testing.T) {
+		assertLayoutCause(t, overlappingRootsCommit16(2), errTupleHeadOrder)
+	})
+	t.Run("receipts share a head", func(t *testing.T) {
+		assertLayoutCause(t, overlappingReceipts20Log(2), errTupleHeadOrder)
+	})
+	t.Run("distinct heads are accepted", func(t *testing.T) {
+		if _, err := Decode(withMessageID16(t, tokenAmounts16Log(3))); err != nil {
+			t.Fatalf("1.6 send: %v", err)
+		}
+		if _, err := Decode(rootsCommit16(3)); err != nil {
+			t.Fatalf("commit report: %v", err)
+		}
+		// The receipts decode; the empty message then fails its id.
+		assertDecodeReason(t, receipts20Log(2, false), ReasonMessageID)
+	})
+}
+
+// TestPriceUpdateValidation reads a commit report whose price updates come
+// before its roots, so that no other rule reaches the words checked here.
+func TestPriceUpdateValidation(t *testing.T) {
+	control, layout := commitPriceUpdatesFirst16()
+	if _, err := Decode(control); err != nil {
+		t.Fatalf("control case: %v", err)
+	}
+	tests := []struct {
+		name string
+		at   int
+	}{
+		{"token address high bytes", layout.tokenAddress},
+		{"token price uint224 high bytes", layout.tokenPrice},
+		{"gas selector uint64 high bytes", layout.gasSelector},
+		{"gas price uint224 high bytes", layout.gasPrice},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			log := cloneLog(control)
+			log.Data[test.at] = 1
+			assertDecodeReason(t, log, ReasonLayout)
+		})
+	}
+}
+
+// TestVerifierBlobValidation reads a 2.0 send whose verifier blobs come before
+// its receipts, so that the rule for trailing bytes does not reach them.
+func TestVerifierBlobValidation(t *testing.T) {
+	control := send20BlobsBeforeReceipts(t, goldenLog(t, readGolden(t, "../../fixtures/golden/v2_0/ccip_message_sent/ethereum-1.json")))
+	if _, err := Decode(control); err != nil {
+		t.Fatalf("control case: %v", err)
+	}
+	d := abiDecoder{data: control.Data}
+	elements, err := d.dynamicArrayElements(4*abiWord, 0)
+	if err != nil || len(elements) == 0 {
+		t.Fatalf("locate verifier blob: %v", err)
+	}
+	n, err := d.uint64(elements[0])
+	if err != nil || n%abiWord == 0 {
+		t.Fatalf("verifier blob of %d bytes has no padding: %v", n, err)
+	}
+	t.Run("non-zero padding", func(t *testing.T) {
+		log := cloneLog(control)
+		// #nosec G115 -- n was read from a fixture and is a short length.
+		log.Data[elements[0]+abiWord+int(n)] = 1
+		assertDecodeReason(t, log, ReasonLayout)
+	})
+	t.Run("length outside the data", func(t *testing.T) {
+		log := cloneLog(control)
+		putWordInt(log.Data[elements[0]:], len(log.Data))
+		assertDecodeReason(t, log, ReasonLayout)
+	})
+}
+
+func TestPackedStrictness(t *testing.T) {
+	fixture := readGolden(t, "../../fixtures/golden/v2_0/ccip_message_sent/ethereum-1.json")
+	packed := hexBytes(t, fixture.Decoded.EncodedMessage)
+
+	t.Run("packed message leaves bytes", func(t *testing.T) {
+		_, err := DecodePackedMessage(append(bytes.Clone(packed), 0))
+		assertErrorReason(t, err, ReasonLayout)
+	})
+	t.Run("packed token leaves bytes", func(t *testing.T) {
+		start := packedTokenStart(t, packed)
+		length := int(binary.BigEndian.Uint16(packed[start-2 : start]))
+		token := append(bytes.Clone(packed[start:start+length]), 0)
+		_, err := decodePackedToken(token)
+		assertErrorReason(t, err, ReasonLayout)
+	})
+	t.Run("packed field8 consumes prefix and value", func(t *testing.T) {
+		value, end, err := packedField8([]byte{1, 0xaa}, 0)
+		if err != nil || end != 2 || !bytes.Equal(value, []byte{0xaa}) {
+			t.Fatalf("packedField8 = %x, %d, %v", value, end, err)
+		}
+	})
+	t.Run("packed field8 exact bound", func(t *testing.T) {
+		_, _, err := packedField8([]byte{2, 0xaa}, 0)
+		if err == nil {
+			t.Fatal("accepted field extending one byte past input")
+		}
+	})
+}
+
+func TestABILayoutBounds(t *testing.T) {
+	t.Run("array length uses minimum item width", func(t *testing.T) {
+		data := joinWords(uint64Word(abiWord), uint64Word(2))
+		if _, _, err := (abiDecoder{data: data}).array(0, 0, 2); err == nil {
+			t.Fatal("accepted an array count larger than its minimum encoded width")
+		}
+	})
+	t.Run("offset cannot exceed data", func(t *testing.T) {
+		data := uint64Word(2 * abiWord)
+		if _, err := (abiDecoder{data: data}).relativeOffset(0, 0); err == nil {
+			t.Fatal("accepted offset beyond input")
+		}
+	})
+	t.Run("offset from a base cannot exceed data", func(t *testing.T) {
+		data := joinWords(uint64Word(2*abiWord), make([]byte, 2*abiWord))
+		d := abiDecoder{data: data}
+		if off, err := d.relativeOffset(0, abiWord); err != nil || off != len(data) {
+			t.Fatalf("offset to the end of the data = %d, %v", off, err)
+		}
+		if _, err := d.relativeOffset(0, 2*abiWord); err == nil {
+			t.Fatal("accepted base plus offset beyond input")
+		}
 	})
 }
 
@@ -321,4 +714,98 @@ func firstToken16(t *testing.T, data []byte, base int) int {
 		t.Fatalf("token element: %v", err)
 	}
 	return elements[0]
+}
+
+const allocationSlack = 64 << 10
+
+func allocatedBytes(fn func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+func logWireSize(log core.Log) int {
+	return len(log.Address) + len(log.Topics)*len(core.Hash{}) + len(log.Data)
+}
+
+func overlappingTokenAmounts16Log(count int) core.Log {
+	base := abiWord
+	headEnd := base + 13*abiWord
+	sharedZero := headEnd
+	arrayBase := sharedZero + abiWord
+	arrayOffsets := arrayBase + abiWord
+	tupleBase := arrayOffsets + count*abiWord
+	data := make([]byte, tupleBase+6*abiWord)
+	putWordInt(data, base)
+	putWordUint64(data[base+abiWord:], 11)
+	putWordUint64(data[base+2*abiWord:], 22)
+	putWordUint64(data[base+3*abiWord:], 33)
+	for _, wordOff := range []int{base + 6*abiWord, base + 7*abiWord, base + 8*abiWord} {
+		putWordInt(data[wordOff:], sharedZero-base)
+	}
+	putWordInt(data[base+12*abiWord:], arrayBase-base)
+	putWordInt(data[arrayBase:], count)
+	for i := range count {
+		putWordInt(data[arrayOffsets+i*abiWord:], tupleBase-arrayOffsets)
+	}
+	for _, wordOff := range []int{tupleBase + abiWord, tupleBase + 2*abiWord, tupleBase + 4*abiWord} {
+		putWordUint64(data[wordOff:], 5*abiWord)
+	}
+	return core.Log{
+		Topics: []core.Hash{mustHash(TopicMessageSent16), topicHashUint64(22), topicHashUint64(33)},
+		Data:   data,
+	}
+}
+
+func repeatedTokenBytes16Log(count, byteCount int) core.Log {
+	base := abiWord
+	headEnd := base + 13*abiWord
+	sharedZero := headEnd
+	arrayBase := sharedZero + abiWord
+	arrayOffsets := arrayBase + abiWord
+	headsBase := arrayOffsets + count*abiWord
+	tailBase := headsBase + count*5*abiWord
+	padded, _ := paddedSize(byteCount)
+	data := make([]byte, tailBase+abiWord+padded)
+	putWordInt(data, base)
+	putWordUint64(data[base+abiWord:], 11)
+	putWordUint64(data[base+2*abiWord:], 22)
+	putWordUint64(data[base+3*abiWord:], 33)
+	for _, wordOff := range []int{base + 6*abiWord, base + 7*abiWord, base + 8*abiWord} {
+		putWordInt(data[wordOff:], sharedZero-base)
+	}
+	putWordInt(data[base+12*abiWord:], arrayBase-base)
+	putWordInt(data[arrayBase:], count)
+	for i := range count {
+		head := headsBase + i*5*abiWord
+		putWordInt(data[arrayOffsets+i*abiWord:], head-arrayOffsets)
+		offset := tailBase - head
+		putWordInt(data[head+abiWord:], offset)
+		putWordInt(data[head+2*abiWord:], offset)
+		putWordInt(data[head+4*abiWord:], offset)
+	}
+	putWordInt(data[tailBase:], byteCount)
+	for i := range byteCount {
+		data[tailBase+abiWord+i] = 0x5a
+	}
+	return core.Log{
+		Topics: []core.Hash{mustHash(TopicMessageSent16), topicHashUint64(22), topicHashUint64(33)},
+		Data:   data,
+	}
+}
+
+func topicHashUint64(value uint64) core.Hash {
+	var out core.Hash
+	binary.BigEndian.PutUint64(out[24:], value)
+	return out
+}
+
+func assertErrorReason(t *testing.T, err error, want DecodeReason) {
+	t.Helper()
+	var decodeError *DecodeError
+	if !errors.As(err, &decodeError) || decodeError.Reason != want {
+		t.Fatalf("error = %v, want reason %q", err, want)
+	}
 }

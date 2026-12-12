@@ -47,7 +47,7 @@ func decodeSend20(log core.Log) (Event, error) {
 	}
 	messageID := log.Topics[3]
 
-	d := abiDecoder{data: log.Data}
+	d := eventDecoder(log.Data)
 	if len(log.Data) < 5*abiWord {
 		return nil, decodeErr(ReasonLayout, "send head: %v", errABI)
 	}
@@ -59,7 +59,7 @@ func decodeSend20(log core.Log) (Event, error) {
 	if err != nil {
 		return nil, layoutError("requested token amount", err)
 	}
-	encoded, _, err := d.dynamicBytes(2*abiWord, 0)
+	encoded, err := d.dynamicBytes(2*abiWord, 0)
 	if err != nil {
 		return nil, layoutError("encoded message", err)
 	}
@@ -69,6 +69,9 @@ func decodeSend20(log core.Log) (Event, error) {
 	}
 	if err := validateBytesArray(d, 4*abiWord, 0); err != nil {
 		return nil, layoutError("verifier blobs", err)
+	}
+	if err := d.requireExhausted(); err != nil {
+		return nil, layoutError("send", err)
 	}
 
 	actualID := keccak(encoded)
@@ -131,15 +134,12 @@ func decodeSend20(log core.Log) (Event, error) {
 }
 
 func decodeReceipts(d abiDecoder, wordOff int) (*big.Int, error) {
-	elements, err := d.dynamicArrayElements(wordOff, 0)
+	elements, err := d.tupleArrayElements(wordOff, 0, 5)
 	if err != nil {
 		return nil, err
 	}
 	total := new(big.Int)
 	for _, base := range elements {
-		if base > len(d.data)-5*abiWord {
-			return nil, fmt.Errorf("%w: receipt head outside input", errABI)
-		}
 		if _, err := d.address(base); err != nil {
 			return nil, err
 		}
@@ -153,12 +153,12 @@ func decodeReceipts(d abiDecoder, wordOff int) (*big.Int, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, _, err := d.dynamicBytesView(base+4*abiWord, base); err != nil {
+		if _, err := d.dynamicBytesView(base+4*abiWord, base); err != nil {
 			return nil, err
 		}
 		total.Add(total, amount)
 		if total.BitLen() > 256 {
-			return nil, fmt.Errorf("receipt sum exceeds uint256")
+			return nil, decodeErr(ReasonValue, "receipt sum exceeds uint256")
 		}
 	}
 	return total, nil
@@ -186,6 +186,7 @@ func validateBytesArray(d abiDecoder, wordOff, base int) error {
 		if !ok || padded > len(d.data) || !allZero(d.data[end:padded]) {
 			return fmt.Errorf("%w: bytes array element padding", errABI)
 		}
+		d.mark(padded)
 	}
 	return nil
 }
@@ -215,7 +216,7 @@ func DecodePackedMessage(data []byte) (PackedMessage, error) {
 	out.Version = data[off]
 	off++
 	if out.Version != 1 {
-		return out, decodeErr(ReasonValue, "packed message version %d", out.Version)
+		return PackedMessage{}, decodeErr(ReasonValue, "packed message version %d", out.Version)
 	}
 	out.SourceSelector = core.ChainSelector(binary.BigEndian.Uint64(data[off : off+8]))
 	off += 8
@@ -410,7 +411,7 @@ func decodeExecution20(log core.Log) (Event, error) {
 	if err != nil {
 		return nil, topicSequenceError(err)
 	}
-	d := abiDecoder{data: log.Data}
+	d := eventDecoder(log.Data)
 	state, err := d.uint8(0)
 	if err != nil {
 		return nil, layoutError("execution state", err)
@@ -418,12 +419,12 @@ func decodeExecution20(log core.Log) (Event, error) {
 	if state != 2 && state != 3 {
 		return nil, decodeErr(ReasonValue, "execution state %d", state)
 	}
-	returnData, end, err := d.dynamicBytes(abiWord, 0)
+	returnData, err := d.dynamicBytes(abiWord, 0)
 	if err != nil {
 		return nil, layoutError("return data", err)
 	}
-	if end != len(log.Data) {
-		return nil, decodeErr(ReasonLayout, "execution data leaves %d bytes", len(log.Data)-end)
+	if err := d.requireExhausted(); err != nil {
+		return nil, layoutError("execution", err)
 	}
 	if len(returnData) > 132 {
 		return nil, decodeErr(ReasonValue, "return data is %d bytes", len(returnData))
@@ -443,7 +444,7 @@ func decodeExecution16(log core.Log) (Event, error) {
 	if err != nil {
 		return nil, topicSequenceError(err)
 	}
-	d := abiDecoder{data: log.Data}
+	d := eventDecoder(log.Data)
 	messageHash, err := d.hash(0)
 	if err != nil {
 		return nil, layoutError("message hash", err)
@@ -455,13 +456,16 @@ func decodeExecution16(log core.Log) (Event, error) {
 	if state != 2 && state != 3 {
 		return nil, decodeErr(ReasonValue, "execution state %d", state)
 	}
-	returnData, _, err := d.dynamicBytes(2*abiWord, 0)
+	returnData, err := d.dynamicBytes(2*abiWord, 0)
 	if err != nil {
 		return nil, layoutError("return data", err)
 	}
 	gasUsed, err := d.bigInt(3 * abiWord)
 	if err != nil {
 		return nil, layoutError("gas used", err)
+	}
+	if err := d.requireExhausted(); err != nil {
+		return nil, layoutError("execution", err)
 	}
 	return Execution{Version: core.Version16, MessageID: log.Topics[3], SourceSelector: core.ChainSelector(source), SequenceNumber: seq, State: state, ReturnData: returnData, MessageHash: messageHash, GasUsed: gasUsed}, nil
 }
@@ -471,7 +475,7 @@ func layoutError(field string, err error) error {
 	if errors.As(err, &de) {
 		return err
 	}
-	return decodeErr(ReasonLayout, "%s: %v", field, err)
+	return decodeErr(ReasonLayout, "%s: %w", field, err)
 }
 
 func topicSequenceError(err error) error {

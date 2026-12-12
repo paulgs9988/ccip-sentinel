@@ -1,10 +1,13 @@
 package ccip_test
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -45,7 +48,7 @@ func FuzzDecode(f *testing.F) {
 		}
 		f.Add(item.Log.Address.Bytes(), topics, item.Log.Data)
 	}
-	f.Fuzz(func(_ *testing.T, addressBytes, topicBytes, data []byte) {
+	f.Fuzz(func(t *testing.T, addressBytes, topicBytes, data []byte) {
 		var address core.Address
 		copy(address[:], addressBytes)
 		count := len(topicBytes) / len(core.Hash{})
@@ -53,7 +56,19 @@ func FuzzDecode(f *testing.F) {
 		for i := range topics {
 			copy(topics[i][:], topicBytes[i*32:(i+1)*32])
 		}
-		_, _ = ccip.Decode(core.Log{Address: address, Topics: topics, Data: data})
+		log := core.Log{Address: address, Topics: topics, Data: data}
+		var decodeErr error
+		allocated := fuzzAllocatedBytes(func() { _, decodeErr = ccip.Decode(log) })
+		if decodeErr != nil && !errors.Is(decodeErr, ccip.ErrNotCCIP) {
+			var typed *ccip.DecodeError
+			if !errors.As(decodeErr, &typed) || !knownDecodeReason(typed.Reason) {
+				t.Fatalf("unexpected decode error %T: %v", decodeErr, decodeErr)
+			}
+		}
+		limit := uint64(8*(len(address)+len(topics)*len(core.Hash{})+len(data)) + fuzzAllocationSlack)
+		if allocated > limit {
+			t.Fatalf("Decode allocated %d bytes, limit %d for %d input bytes", allocated, limit, len(data))
+		}
 	})
 }
 
@@ -81,12 +96,53 @@ func FuzzPackedMessage(f *testing.F) {
 			}
 		}
 	}
-	f.Fuzz(func(_ *testing.T, data []byte) {
-		message, err := ccip.DecodePackedMessage(data)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var message ccip.PackedMessage
+		var err error
+		var encoded []byte
+		allocated := fuzzAllocatedBytes(func() {
+			message, err = ccip.DecodePackedMessage(data)
+			if err == nil {
+				encoded, err = ccip.EncodePackedMessage(message)
+			}
+		})
 		if err == nil {
-			_, _ = ccip.EncodePackedMessage(message)
+			if !bytes.Equal(encoded, data) {
+				t.Fatalf("packed round trip changed bytes")
+			}
+		} else {
+			var typed *ccip.DecodeError
+			if !errors.As(err, &typed) || !knownDecodeReason(typed.Reason) {
+				t.Fatalf("unexpected packed error %T: %v", err, err)
+			}
+		}
+		limit := uint64(8*len(data) + fuzzAllocationSlack)
+		if allocated > limit {
+			t.Fatalf("packed codec allocated %d bytes, limit %d for %d input bytes", allocated, limit, len(data))
 		}
 	})
+}
+
+const fuzzAllocationSlack = 64 << 10
+
+func fuzzAllocatedBytes(fn func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+func knownDecodeReason(reason ccip.DecodeReason) bool {
+	switch reason {
+	case ccip.ReasonTopics, ccip.ReasonLayout, ccip.ReasonMessageID, ccip.ReasonMismatch, ccip.ReasonValue:
+		return true
+	case ccip.ReasonChainSelector, ccip.ReasonRootSpan:
+		// Set by the projector, never by the decoder.
+		return false
+	default:
+		return false
+	}
 }
 
 func fuzzFixtures(t testing.TB) []fuzzFixture {

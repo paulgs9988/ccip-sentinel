@@ -63,7 +63,7 @@ func DecodeExecute20Call(input []byte) (Execute20Details, error) {
 	if len(d.data) < 4*abiWord {
 		return Execute20Details{}, fmt.Errorf("%w: execute head outside input", errABI)
 	}
-	if _, _, err := d.dynamicBytes(0, 0); err != nil {
+	if _, err := d.dynamicBytes(0, 0); err != nil {
 		return Execute20Details{}, fmt.Errorf("encoded message: %w", err)
 	}
 	start, count, err := d.staticArray(abiWord, 0, 1)
