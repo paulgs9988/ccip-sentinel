@@ -1,11 +1,14 @@
 package lifecycle
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -49,6 +52,28 @@ func (p staticPinner) PinOther(context.Context, ...core.ChainClient) (core.Chain
 }
 func (staticPinner) Distrust(core.ChainClient, error) {}
 
+type countingPinner struct {
+	client core.ChainClient
+	mu     sync.Mutex
+	pins   int
+}
+
+func (p *countingPinner) Pin(context.Context) (core.ChainClient, func(), error) {
+	p.mu.Lock()
+	p.pins++
+	p.mu.Unlock()
+	return p.client, func() {}, nil
+}
+func (p *countingPinner) PinOther(context.Context, ...core.ChainClient) (core.ChainClient, func(), error) {
+	return nil, nil, core.ErrNoProvider
+}
+func (*countingPinner) Distrust(core.ChainClient, error) {}
+func (p *countingPinner) pinCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pins
+}
+
 func TestEnrichExecutionCallKindsAndSummaryIsolation(t *testing.T) {
 	pool := testkit.NewDB(t)
 	seed := testkit.SeedChain(t, pool, testkit.ChainSeed{ChainID: 701, Selector: 9701, Name: "enrich-dest"})
@@ -64,6 +89,7 @@ func TestEnrichExecutionCallKindsAndSummaryIsolation(t *testing.T) {
 	}{
 		{"don16", offRamp, selectorInput(ccip.SelectorExecute16DON)},
 		{"manual16", offRamp, selectorInput(ccip.SelectorManualExecute16)},
+		{"through_contract16", other, selectorInput(ccip.SelectorManualExecute16)},
 		{"direct20", offRamp, execute20Input([]core.Address{verifierA, verifierB}, 0)},
 		{"direct20_override", offRamp, execute20Input([]core.Address{verifierA}, 500_000)},
 		{"through_contract20", other, execute20Input([]core.Address{verifierB}, 1)},
@@ -77,7 +103,7 @@ func TestEnrichExecutionCallKindsAndSummaryIsolation(t *testing.T) {
 	header, logs := chain.MineBlock(specs...)
 	for i := range cases {
 		version := core.Version20
-		if i < 2 {
+		if i < 3 {
 			version = core.Version16
 		}
 		insertExecutionRow(t, pool, seed.ChainID, header, logs[i], offRamp, version, i)
@@ -117,17 +143,23 @@ FROM message_executions ORDER BY log_index`)
 	if got[0].manual == nil || *got[0].manual || got[1].manual == nil || !*got[1].manual {
 		t.Fatalf("1.6 manual results = %v, %v", got[0].manual, got[1].manual)
 	}
-	if len(got[2].verifiers) != 2 || got[2].override == nil || *got[2].override {
-		t.Fatalf("direct 2.0 result = verifiers %x override %v", got[2].verifiers, got[2].override)
+	if got[2].manual != nil || got[2].errorReason != nil {
+		t.Fatalf("through-contract 1.6 details = manual %v reason %v; want unknown", got[2].manual, got[2].errorReason)
 	}
-	if len(got[3].verifiers) != 1 || got[3].override == nil || !*got[3].override {
-		t.Fatalf("direct 2.0 override result = verifiers %x override %v", got[3].verifiers, got[3].override)
+	wantVerifiers := [][]byte{append([]byte(nil), verifierA[:]...), append([]byte(nil), verifierB[:]...)}
+	if len(got[3].verifiers) != 2 || !bytes.Equal(got[3].verifiers[0], wantVerifiers[0]) ||
+		!bytes.Equal(got[3].verifiers[1], wantVerifiers[1]) || got[3].override == nil || *got[3].override {
+		t.Fatalf("direct 2.0 result = verifiers %x override %v", got[3].verifiers, got[3].override)
 	}
-	if got[4].verifiers != nil || got[4].override != nil || got[4].errorReason != nil {
-		t.Fatalf("through-contract details = %x, %v, %v; want unknown without guessed error", got[4].verifiers, got[4].override, got[4].errorReason)
+	if len(got[4].verifiers) != 1 || !bytes.Equal(got[4].verifiers[0], verifierA[:]) ||
+		got[4].override == nil || !*got[4].override {
+		t.Fatalf("direct 2.0 override result = verifiers %x override %v", got[4].verifiers, got[4].override)
 	}
-	if got[5].errorReason == nil || !strings.Contains(*got[5].errorReason, "unknown 2.0 execution selector") {
-		t.Fatalf("other selector reason = %v", got[5].errorReason)
+	if got[5].verifiers != nil || got[5].override != nil || got[5].errorReason != nil {
+		t.Fatalf("through-contract details = %x, %v, %v; want unknown without guessed error", got[5].verifiers, got[5].override, got[5].errorReason)
+	}
+	if got[6].errorReason == nil || !strings.Contains(*got[6].errorReason, "unknown 2.0 execution selector") {
+		t.Fatalf("other selector reason = %v", got[6].errorReason)
 	}
 
 	worked, err = projector.EnrichOnce(t.Context(), seed.ChainID, staticPinner{chain.Client()}, enrichmentLeaseManager{}, lease)
@@ -258,15 +290,95 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,'1.6',$8,1,2,1,TRUE,''::bytea,$9,'live')`, seed.Cha
 	}
 }
 
+func TestEnrichTransactionInAnotherBlockRetriesWithoutDetails(t *testing.T) {
+	pool, seed, chain, projector := oneExecutionEnrichment(t, "moved-block", selectorInput(ccip.SelectorExecute16DON))
+	var txHash, blockHash, fromBytes, toBytes []byte
+	var blockNumber int64
+	if err := pool.QueryRow(t.Context(), `SELECT tx_hash, block_hash, block_number, offramp, offramp FROM message_executions`).
+		Scan(&txHash, &blockHash, &blockNumber, &fromBytes, &toBytes); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := core.HashFromBytes(txHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongBlock, err := core.HashFromBytes(blockHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongBlock[0] ^= 0xff
+	from, err := core.AddressFromBytes(fromBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	to, err := core.AddressFromBytes(toBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storedBlock, err := int64ToUint64(blockNumber, "execution block number")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &fixedTransactionClient{ChainClient: chain.Client(), tx: core.Transaction{
+		ChainID: seed.ChainID, Hash: hash, BlockNumber: storedBlock + 1, BlockHash: wrongBlock,
+		From: from, To: &to, Input: selectorInput(ccip.SelectorManualExecute16),
+	}}
+	for attempt := range 5 {
+		if _, err := projector.EnrichOnce(t.Context(), seed.ChainID, staticPinner{client}, enrichmentLeaseManager{}, core.Lease{}); err != nil {
+			t.Fatal(err)
+		}
+		if attempt == 0 {
+			assertPendingMismatch(t, pool, projector.clock.Now().Add(projector.cfg.EnrichRetryBase))
+		}
+		if attempt < 4 {
+			advanceEnrichmentRetry(t, projector, attempt)
+		}
+	}
+	assertEnrichmentState(t, pool, "unavailable", 5)
+}
+
+func TestStoreEnrichmentChecksFetchedBlockBeforeDetails(t *testing.T) {
+	pool, seed, _, projector := oneExecutionEnrichment(t, "sql-block-guard", selectorInput(ccip.SelectorExecute16DON))
+	rows, err := projector.pendingEnrichments(t.Context(), seed.ChainID, 0, 0, false)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("pendingEnrichments = (%d, %v), want (1, nil)", len(rows), err)
+	}
+	row := rows[0]
+	wrongHash := row.blockHash
+	wrongHash[0] ^= 0xff
+	from, to := testAddress(111), row.offRamp
+	result := enrichmentResult{
+		row: row, fetch: enrichmentFetch{tx: core.Transaction{ChainID: seed.ChainID, Hash: row.txHash,
+			BlockNumber: row.blockNumber + 1, BlockHash: wrongHash, From: from, To: &to,
+			Input: selectorInput(ccip.SelectorExecute16DON)}},
+		state: "done", from: from.Bytes(), to: to.Bytes(), selector: selectorInput(ccip.SelectorExecute16DON),
+		manual: boolPtr(false), outcome: "ok", attemptIncrement: 1, blockMatches: true,
+	}
+	if err := projector.storeEnrichments(t.Context(), enrichmentLeaseManager{}, core.Lease{}, []enrichmentResult{result}); err != nil {
+		t.Fatal(err)
+	}
+	assertEnrichmentState(t, pool, "pending", 0)
+	assertEmptyEnrichmentDetails(t, pool)
+}
+
 func TestEnrichRetryAccounting(t *testing.T) {
 	t.Run("not found gives up after configured attempts", func(t *testing.T) {
 		pool, seed, chain, projector := oneExecutionEnrichment(t, "not-found", selectorInput(ccip.SelectorExecute16DON))
 		if _, err := pool.Exec(t.Context(), `UPDATE message_executions SET tx_hash=$1`, enrichHash("missing").Bytes()); err != nil {
 			t.Fatal(err)
 		}
-		for range 5 {
-			if _, err := projector.EnrichOnce(t.Context(), seed.ChainID, staticPinner{chain.Client()}, enrichmentLeaseManager{}, core.Lease{}); err != nil {
+		upstream := chain.Client()
+		for attempt := range 5 {
+			if _, err := projector.EnrichOnce(t.Context(), seed.ChainID, staticPinner{upstream}, enrichmentLeaseManager{}, core.Lease{}); err != nil {
 				t.Fatal(err)
+			}
+			if attempt < 4 {
+				calls := len(upstream.Calls())
+				worked, err := projector.EnrichOnce(t.Context(), seed.ChainID, staticPinner{upstream}, enrichmentLeaseManager{}, core.Lease{})
+				if err != nil || worked != 0 || len(upstream.Calls()) != calls {
+					t.Fatalf("not-due pass = (%d, %v), calls %d -> %d", worked, err, calls, len(upstream.Calls()))
+				}
+				advanceEnrichmentRetry(t, projector, attempt)
 			}
 		}
 		assertEnrichmentState(t, pool, "unavailable", 5)
@@ -276,9 +388,12 @@ func TestEnrichRetryAccounting(t *testing.T) {
 		pool, seed, chain, projector := oneExecutionEnrichment(t, "third", selectorInput(ccip.SelectorExecute16DON))
 		upstream := chain.Client()
 		upstream.Fail(testkit.MethodTransactionByHash, core.E(core.KindNotFound, "script", errors.New("not visible yet")), 2)
-		for range 3 {
+		for attempt := range 3 {
 			if _, err := projector.EnrichOnce(t.Context(), seed.ChainID, staticPinner{upstream}, enrichmentLeaseManager{}, core.Lease{}); err != nil {
 				t.Fatal(err)
+			}
+			if attempt < 2 {
+				advanceEnrichmentRetry(t, projector, attempt)
 			}
 		}
 		assertEnrichmentState(t, pool, "done", 3)
@@ -288,10 +403,22 @@ func TestEnrichRetryAccounting(t *testing.T) {
 		pool, seed, chain, projector := oneExecutionEnrichment(t, "outage", selectorInput(ccip.SelectorExecute16DON))
 		upstream := chain.Client()
 		upstream.Fail(testkit.MethodTransactionByHash, core.E(core.KindTransient, "script", errors.New("provider unavailable")), 20)
-		for range 21 {
+		for attempt := range 20 {
 			if _, err := projector.EnrichOnce(t.Context(), seed.ChainID, staticPinner{upstream}, enrichmentLeaseManager{}, core.Lease{}); err != nil {
 				t.Fatal(err)
 			}
+			var attempts int
+			var reason *string
+			var retryAt *time.Time
+			if err := pool.QueryRow(t.Context(), `SELECT enrich_attempts, enrich_error, enrich_retry_at FROM message_executions`).Scan(&attempts, &reason, &retryAt); err != nil {
+				t.Fatal(err)
+			}
+			if attempts != 0 || reason != nil || retryAt != nil {
+				t.Fatalf("outage %d changed row to attempts=%d reason=%v retryAt=%v", attempt, attempts, reason, retryAt)
+			}
+		}
+		if _, err := projector.EnrichOnce(t.Context(), seed.ChainID, staticPinner{upstream}, enrichmentLeaseManager{}, core.Lease{}); err != nil {
+			t.Fatal(err)
 		}
 		assertEnrichmentState(t, pool, "done", 1)
 	})
@@ -327,53 +454,121 @@ func TestEnrichFenceAndCancellation(t *testing.T) {
 	})
 }
 
-func TestEnrichPendingPlanAndBoundedLargePass(t *testing.T) {
+func TestEnrichLoopBacksOffOutageAndResetsAfterSuccess(t *testing.T) {
+	pool, seed, chain, projector := oneExecutionEnrichment(t, "loop-outage", selectorInput(ccip.SelectorExecute16DON))
+	clock := projector.clock.(*testkit.Clock)
+	client := &outageThenTransactionClient{ChainClient: chain.Client(), clock: clock, failures: 3}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- projector.Enrich(ctx, seed.ChainID, staticPinner{client}, enrichmentLeaseManager{}, core.Lease{})
+	}()
+	if err := clock.AwaitWaiters(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	assertEnrichmentState(t, pool, "pending", 0)
+	assertEmptyRetryMetadata(t, pool)
+
+	clock.Advance(time.Second)
+	if err := clock.AwaitWaiters(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Second)
+	for range 100 {
+		runtime.Gosched()
+	}
+	if got := len(client.callTimes()); got != 2 {
+		t.Fatalf("calls halfway through two-second outage pause = %d, want 2", got)
+	}
+	clock.Advance(time.Second)
+	if err := clock.AwaitWaiters(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(4 * time.Second)
+	if err := clock.AwaitWaiters(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	assertEnrichmentState(t, pool, "done", 1)
+	times := client.callTimes()
+	if len(times) != 4 || times[1].Sub(times[0]) != time.Second || times[2].Sub(times[1]) != 2*time.Second ||
+		times[3].Sub(times[2]) != 4*time.Second {
+		t.Fatalf("outage call times = %v, want pauses 1s, 2s, 4s", times)
+	}
+
+	if _, err := pool.Exec(t.Context(), `
+UPDATE message_executions
+SET enrichment='pending', enrich_attempts=0, enrich_error=NULL, enrich_retry_at=NULL, enriched_at=NULL,
+    tx_from=NULL, tx_to=NULL, tx_selector=NULL, manual=NULL, verifiers=NULL, gas_limit_override=NULL`); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Second)
+	if err := clock.AwaitWaiters(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	times = client.callTimes()
+	if len(times) != 5 || times[4].Sub(times[3]) != enrichmentInterval {
+		t.Fatalf("post-recovery call times = %v, want pass interval %s", times, enrichmentInterval)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Enrich cancellation = %v, want context canceled", err)
+	}
+}
+
+func TestEnrichBatchAndConcurrencyBounds(t *testing.T) {
 	pool := testkit.NewDB(t)
 	seed := testkit.SeedChain(t, pool, testkit.ChainSeed{ChainID: 705, Selector: 9705, Name: "enrich-large"})
 	chain := testkit.NewChain(t, seed.ChainID, testkit.WithSeed("large enrichment"))
 	offRamp, from := testAddress(71), testAddress(72)
-	header, logs := chain.MineBlock(testkit.LogSpec{Address: offRamp, Tx: "shared", From: from, To: &offRamp,
-		Input: selectorInput(ccip.SelectorExecute16DON)})
+	header := chain.Mine(1)[0]
 	const count = 2_048
-	if _, err := pool.Exec(t.Context(), `
-INSERT INTO message_executions (
- chain_id, block_hash, log_index, block_number, block_time, tx_hash, offramp, version,
- message_id, source_selector, dest_selector, sequence_number, success, return_data,
- observed_at, observed_source)
-SELECT $1, $2, n, $3, $4, $5, $6, '1.6', $10,
-       1, $7, n, TRUE, ''::bytea, $8, 'live'
-FROM generate_series(0, $9 - 1) n`, seed.ChainID, header.Hash.Bytes(), header.Number, header.Time, logs[0].TxHash.Bytes(),
-		offRamp.Bytes(), seed.Selector.String(), time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC), count,
-		enrichHash("large-message").Bytes()); err != nil {
-		t.Fatal(err)
+	copyRows := make([][]any, 0, count)
+	txs := make(map[core.Hash]core.Transaction, count)
+	for i := range count {
+		txHash := enrichHash(fmt.Sprintf("large-tx-%d", i))
+		messageID := enrichHash(fmt.Sprintf("large-message-%d", i))
+		copyRows = append(copyRows, []any{seed.ChainID, header.Hash.Bytes(), i, header.Number, header.Time,
+			txHash.Bytes(), offRamp.Bytes(), core.Version16, messageID.Bytes(), "1", seed.Selector.String(), i,
+			true, []byte{}, baseTestTime(), core.SourceLive})
+		txs[txHash] = core.Transaction{ChainID: seed.ChainID, Hash: txHash, BlockNumber: header.Number,
+			BlockHash: header.Hash, From: from, To: &offRamp, Input: selectorInput(ccip.SelectorExecute16DON)}
 	}
-	if _, err := pool.Exec(t.Context(), `ANALYZE message_executions`); err != nil {
-		t.Fatal(err)
+	copied, err := pool.CopyFrom(t.Context(), pgx.Identifier{"message_executions"}, []string{
+		"chain_id", "block_hash", "log_index", "block_number", "block_time", "tx_hash", "offramp", "version",
+		"message_id", "source_selector", "dest_selector", "sequence_number", "success", "return_data",
+		"observed_at", "observed_source",
+	}, pgx.CopyFromRows(copyRows))
+	if err != nil || copied != count {
+		t.Fatalf("CopyFrom = (%d, %v), want (%d, nil)", copied, err, count)
 	}
-	var plan string
-	planRows, err := pool.Query(t.Context(), `EXPLAIN (COSTS OFF)
-SELECT block_number, block_hash, log_index, tx_hash, offramp, version, enrich_attempts
-FROM message_executions
-WHERE chain_id = $1 AND canonical AND enrichment = 'pending'
-ORDER BY block_number, log_index LIMIT 128`, seed.ChainID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for planRows.Next() {
-		var line string
-		if err := planRows.Scan(&line); err != nil {
-			t.Fatal(err)
-		}
-		plan += line + "\n"
-	}
-	planRows.Close()
-	if !strings.Contains(plan, "message_executions_enrich") {
-		t.Fatalf("pending query plan did not use enrichment index:\n%s", plan)
-	}
+	client := newBoundedTransactionClient(chain.Client(), txs)
+	pinner := &countingPinner{client: client}
 	projector, _ := enrichmentProjector(t, pool, seed)
-	worked, err := projector.EnrichOnce(t.Context(), seed.ChainID, testkit.NewPinner(chain.Client()), enrichmentLeaseManager{}, core.Lease{})
+	type passResult struct {
+		worked int
+		err    error
+	}
+	done := make(chan passResult, 1)
+	go func() {
+		worked, err := projector.EnrichOnce(t.Context(), seed.ChainID, pinner, enrichmentLeaseManager{}, core.Lease{})
+		done <- passResult{worked: worked, err: err}
+	}()
+	<-client.reached
+	for range 1_000 {
+		runtime.Gosched()
+	}
+	close(client.gate)
+	result := <-done
+	worked, err := result.worked, result.err
 	if err != nil || worked != count {
 		t.Fatalf("large EnrichOnce = (%d, %v), want (%d, nil)", worked, err, count)
+	}
+	if enrichmentBatchSize != 128 || pinner.pinCount() != 16 {
+		t.Fatalf("batch bound = %d with %d pins, want 128 with 16 pins", enrichmentBatchSize, pinner.pinCount())
+	}
+	if enrichmentConcurrency != 8 || client.maximum() > 8 || client.callsCount() != count {
+		t.Fatalf("fetch bound = %d, observed max=%d calls=%d; want 8, <=8, %d",
+			enrichmentConcurrency, client.maximum(), client.callsCount(), count)
 	}
 	var remaining int
 	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM message_executions WHERE enrichment='pending'`).Scan(&remaining); err != nil {
@@ -382,7 +577,85 @@ ORDER BY block_number, log_index LIMIT 128`, seed.ChainID)
 	if remaining != 0 {
 		t.Fatalf("pending executions = %d", remaining)
 	}
-	t.Logf("pending query plan:\n%s", plan)
+}
+
+func TestEnrichPlanPendingDueQuery(t *testing.T) {
+	if os.Getenv("SENTINEL_TEST_PLANS") != "1" {
+		t.Skip("set SENTINEL_TEST_PLANS=1 to inspect PostgreSQL plans")
+	}
+	pool := testkit.NewDB(t)
+	seed := testkit.SeedChain(t, pool, testkit.ChainSeed{ChainID: 711, Selector: 9711, Name: "enrich-plan"})
+	blockHash, txHash, messageID := enrichHash("plan-block"), enrichHash("plan-tx"), enrichHash("plan-message")
+	offRamp := testAddress(121)
+	now := baseTestTime()
+	if _, err := pool.Exec(t.Context(), `
+INSERT INTO message_executions (
+ chain_id, block_hash, log_index, block_number, block_time, tx_hash, offramp, version,
+ message_id, source_selector, dest_selector, sequence_number, success, return_data,
+ enrichment, enriched_at, observed_at, observed_source)
+SELECT $1, $2, n, 1, $3, $4, $5, '1.6', $6, 1, $7, n, TRUE, ''::bytea,
+       'done', $3, $3, 'live'
+FROM generate_series(0, 299999) n`, seed.ChainID, blockHash.Bytes(), now, txHash.Bytes(), offRamp.Bytes(),
+		messageID.Bytes(), seed.Selector.String()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(t.Context(), `
+INSERT INTO message_executions (
+ chain_id, block_hash, log_index, block_number, block_time, tx_hash, offramp, version,
+ message_id, source_selector, dest_selector, sequence_number, success, return_data,
+ enrich_retry_at, observed_at, observed_source)
+SELECT $1, $2, n, 2, $3, $4, $5, '1.6', $6, 1, $7, n, TRUE, ''::bytea,
+       $3, $3, 'live'
+FROM generate_series(300000, 300049) n`, seed.ChainID, blockHash.Bytes(), now, txHash.Bytes(), offRamp.Bytes(),
+		messageID.Bytes(), seed.Selector.String()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(t.Context(), `ANALYZE message_executions`); err != nil {
+		t.Fatal(err)
+	}
+	queries := []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{"initial", `EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT block_number, block_hash, log_index, tx_hash, offramp, version, enrich_attempts
+FROM message_executions
+WHERE chain_id=$1 AND canonical AND enrichment='pending'
+  AND (enrich_retry_at IS NULL OR enrich_retry_at <= $2)
+ORDER BY block_number, log_index LIMIT 128`, []any{seed.ChainID, now}},
+		{"cursor", `EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT block_number, block_hash, log_index, tx_hash, offramp, version, enrich_attempts
+FROM message_executions
+WHERE chain_id=$1 AND canonical AND enrichment='pending'
+  AND (enrich_retry_at IS NULL OR enrich_retry_at <= $2)
+  AND (block_number, log_index) > ($3, $4)
+ORDER BY block_number, log_index LIMIT 128`, []any{seed.ChainID, now, 1, 0}},
+	}
+	for _, query := range queries {
+		t.Run(query.name, func(t *testing.T) {
+			planRows, err := pool.Query(t.Context(), query.sql, query.args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer planRows.Close()
+			var plan string
+			for planRows.Next() {
+				var line string
+				if err := planRows.Scan(&line); err != nil {
+					t.Fatal(err)
+				}
+				plan += line + "\n"
+			}
+			if err := planRows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(plan, "Index Scan using message_executions_enrich") {
+				t.Fatalf("pending due query did not use enrichment index:\n%s", plan)
+			}
+			t.Logf("%s pending due plan:\n%s", query.name, plan)
+		})
+	}
 }
 
 func TestExecutedBeforeReadyCountsOnlyFirstAttempt(t *testing.T) {
@@ -422,9 +695,92 @@ type blockingTransactionClient struct {
 	count   int
 }
 
+type boundedTransactionClient struct {
+	core.ChainClient
+	txs     map[core.Hash]core.Transaction
+	gate    chan struct{}
+	reached chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	active  int
+	max     int
+	calls   int
+}
+
+func newBoundedTransactionClient(delegate core.ChainClient, txs map[core.Hash]core.Transaction) *boundedTransactionClient {
+	return &boundedTransactionClient{ChainClient: delegate, txs: txs, gate: make(chan struct{}), reached: make(chan struct{})}
+}
+
+func (c *boundedTransactionClient) TransactionByHash(ctx context.Context, hash core.Hash) (core.Transaction, error) {
+	c.mu.Lock()
+	c.active++
+	c.calls++
+	c.max = max(c.max, c.active)
+	if c.active == 8 {
+		c.once.Do(func() { close(c.reached) })
+	}
+	c.mu.Unlock()
+	select {
+	case <-c.gate:
+	case <-ctx.Done():
+		c.mu.Lock()
+		c.active--
+		c.mu.Unlock()
+		return core.Transaction{}, ctx.Err()
+	}
+	c.mu.Lock()
+	c.active--
+	c.mu.Unlock()
+	tx, ok := c.txs[hash]
+	if !ok {
+		return core.Transaction{}, core.E(core.KindNotFound, "script", errors.New("transaction not scripted"))
+	}
+	return tx, nil
+}
+
+func (c *boundedTransactionClient) maximum() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.max
+}
+
+func (c *boundedTransactionClient) callsCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
 type fixedTransactionClient struct {
 	core.ChainClient
 	tx core.Transaction
+}
+
+type outageThenTransactionClient struct {
+	core.ChainClient
+	clock    core.Clock
+	failures int
+	mu       sync.Mutex
+	times    []time.Time
+}
+
+func (c *outageThenTransactionClient) TransactionByHash(ctx context.Context, hash core.Hash) (core.Transaction, error) {
+	c.mu.Lock()
+	c.times = append(c.times, c.clock.Now())
+	fail := c.failures > 0
+	if fail {
+		c.failures--
+	}
+	c.mu.Unlock()
+	if fail {
+		return core.Transaction{}, core.E(core.KindTransient, "script", errors.New("provider unavailable"))
+	}
+	return c.ChainClient.TransactionByHash(ctx, hash)
+}
+
+func (c *outageThenTransactionClient) callTimes() []time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Time(nil), c.times...)
 }
 
 func (c *fixedTransactionClient) TransactionByHash(context.Context, core.Hash) (core.Transaction, error) {
@@ -510,7 +866,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,2,$10,TRUE,$11,$12,'live')`, chainID, heade
 }
 
 func logSpecName(_ core.Log, n int) string {
-	names := []string{"don16", "manual16", "direct20", "direct20_override", "through_contract20", "other_selector20"}
+	names := []string{"don16", "manual16", "through_contract16", "direct20", "direct20_override", "through_contract20", "other_selector20"}
 	if n >= 0 && n < len(names) {
 		return names[n]
 	}
@@ -527,6 +883,59 @@ func assertEnrichmentState(t *testing.T, pool *pgxpool.Pool, wantState string, w
 	if state != wantState || attempts != wantAttempts {
 		t.Fatalf("enrichment state = (%q, %d), want (%q, %d)", state, attempts, wantState, wantAttempts)
 	}
+}
+
+func assertPendingMismatch(t *testing.T, pool *pgxpool.Pool, wantRetry time.Time) {
+	t.Helper()
+	var state, reason string
+	var attempts int
+	var retryAt time.Time
+	if err := pool.QueryRow(t.Context(), `
+SELECT enrichment, enrich_attempts, enrich_error, enrich_retry_at
+FROM message_executions`).Scan(&state, &attempts, &reason, &retryAt); err != nil {
+		t.Fatal(err)
+	}
+	if state != "pending" || attempts != 1 || !strings.Contains(reason, "does not belong") || !retryAt.Equal(wantRetry) {
+		t.Fatalf("mismatch row = (%q, %d, %q, %s), want pending attempt 1 due %s", state, attempts, reason, retryAt, wantRetry)
+	}
+	assertEmptyEnrichmentDetails(t, pool)
+}
+
+func assertEmptyEnrichmentDetails(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	var from, to, selector []byte
+	var manual, override *bool
+	var verifiers [][]byte
+	if err := pool.QueryRow(t.Context(), `
+SELECT tx_from, tx_to, tx_selector, manual, verifiers, gas_limit_override
+FROM message_executions`).Scan(&from, &to, &selector, &manual, &verifiers, &override); err != nil {
+		t.Fatal(err)
+	}
+	if from != nil || to != nil || selector != nil || manual != nil || verifiers != nil || override != nil {
+		t.Fatalf("unexpected mismatch details: from=%x to=%x selector=%x manual=%v verifiers=%x override=%v",
+			from, to, selector, manual, verifiers, override)
+	}
+}
+
+func assertEmptyRetryMetadata(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	var reason *string
+	var retryAt *time.Time
+	if err := pool.QueryRow(t.Context(), `SELECT enrich_error, enrich_retry_at FROM message_executions`).Scan(&reason, &retryAt); err != nil {
+		t.Fatal(err)
+	}
+	if reason != nil || retryAt != nil {
+		t.Fatalf("retry metadata changed during outage: reason=%v retryAt=%v", reason, retryAt)
+	}
+}
+
+func advanceEnrichmentRetry(t *testing.T, projector *Projector, attempt int) {
+	t.Helper()
+	clock, ok := projector.clock.(*testkit.Clock)
+	if !ok {
+		t.Fatalf("projector clock is %T, want *testkit.Clock", projector.clock)
+	}
+	clock.Advance(doubledPause(projector.cfg.EnrichRetryBase, attempt, time.Duration(1<<62)))
 }
 
 func enrichHash(value string) core.Hash { return sha256.Sum256([]byte(value)) }

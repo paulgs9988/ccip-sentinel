@@ -13,6 +13,7 @@ const (
 	defaultAdvanceBatch      = 5_000
 	defaultMaxRootSpan       = 4_096
 	defaultEnrichAttempts    = 5
+	defaultEnrichRetryBase   = 15 * time.Second
 )
 
 // Config controls bounded lifecycle projection work. Zero-valued fields take
@@ -22,6 +23,7 @@ type Config struct {
 	AdvanceBatch      int
 	MaxRootSpan       uint64
 	EnrichAttempts    int
+	EnrichRetryBase   time.Duration
 }
 
 // DefaultConfig returns the lifecycle defaults from the architecture
@@ -32,6 +34,7 @@ func DefaultConfig() Config {
 		AdvanceBatch:      defaultAdvanceBatch,
 		MaxRootSpan:       defaultMaxRootSpan,
 		EnrichAttempts:    defaultEnrichAttempts,
+		EnrichRetryBase:   defaultEnrichRetryBase,
 	}
 }
 
@@ -52,6 +55,9 @@ func (c Config) Validate() error {
 	if c.EnrichAttempts <= 0 {
 		return fmt.Errorf("lifecycle: enrichment attempts must be positive")
 	}
+	if c.EnrichRetryBase <= 0 {
+		return fmt.Errorf("lifecycle: enrichment retry base must be positive")
+	}
 	return nil
 }
 
@@ -68,6 +74,9 @@ func configWithDefaults(c Config) (Config, error) {
 	}
 	if c.EnrichAttempts == 0 {
 		c.EnrichAttempts = defaults.EnrichAttempts
+	}
+	if c.EnrichRetryBase == 0 {
+		c.EnrichRetryBase = defaults.EnrichRetryBase
 	}
 	if err := c.Validate(); err != nil {
 		return Config{}, err
