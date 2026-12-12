@@ -203,6 +203,7 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 				return core.Observation{}, buildErr
 			}
 			observation.Reorg = &reorg
+			v.restrictBehindFinalized(&observation, behind, reportedFinalized, recordedFinalized, nil)
 			return observation, nil
 		}
 		if !comparisonKnown && head.Number >= recordedFinalized.Number {
@@ -219,6 +220,7 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 					return core.Observation{}, buildErr
 				}
 				observation.Reorg = &reorg
+				v.restrictBehindFinalized(&observation, behind, reportedFinalized, recordedFinalized, nil)
 				return observation, nil
 			}
 		}
@@ -266,12 +268,18 @@ func (v *View) observe(ctx context.Context, client core.ChainClient) (core.Obser
 		return core.Observation{}, err
 	}
 	observation.Reorg = &reorg
-	if !reorg.BeyondFinality {
-		v.restrictBehindFinalized(&observation, behind, reportedFinalized, recordedFinalized, &reorg.Ancestor)
+	matched := &reorg.Ancestor
+	if reorg.BeyondFinality {
+		matched = nil
 	}
+	v.restrictBehindFinalized(&observation, behind, reportedFinalized, recordedFinalized, matched)
 	return observation, nil
 }
 
+// restrictBehindFinalized applies the last rule of docs/spec/ARCHITECTURE.md
+// section 6.3 step 5: an observation from behind carries the upstream's
+// finalized block only at or below the stored block that matched, and the
+// recorded one in every other case, a reorganisation beyond finality included.
 func (v *View) restrictBehindFinalized(
 	observation *core.Observation,
 	behind bool,

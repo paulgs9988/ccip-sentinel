@@ -425,6 +425,9 @@ func captureModelTruth(
 		truth.served[truth.recorded.Number] = served
 		if served.Hash != truth.recorded.Hash {
 			truth.reorg = truth.beyondReorg(f)
+			if truth.tip != nil && head.Number < truth.tip.Number {
+				truth.finalized = *truth.recorded
+			}
 			return truth
 		}
 	}

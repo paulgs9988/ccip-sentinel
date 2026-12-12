@@ -203,6 +203,44 @@ func TestViewReorgFoundFromBehindWithoutStoredAncestorKeepsRecordedFinalized(t *
 	}
 }
 
+func TestViewReorgBeyondFinalityFoundFromBehindKeepsRecordedFinalized(t *testing.T) {
+	// docs/spec/ARCHITECTURE.md section 6.3 step 5: an observation from
+	// behind carries the upstream's finalized block only at or below a stored
+	// block that matched. Here the recorded finalized block was replaced and
+	// nothing matched.
+	cases := []struct {
+		name       string
+		stored     []int
+		chainFinal uint64
+	}{
+		{name: "replacement reported by the finalized tag", stored: []int{9, 10}, chainFinal: 2},
+		{name: "replacement found by reading the recorded height", stored: []int{9, 10}, chainFinal: 5},
+		{name: "replacement found after no stored block matched", stored: []int{6, 9, 10}, chainFinal: 5},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newViewFixture(t, core.FinalityPolicy{Mode: core.FinalityByTag})
+			headers := mineHeaders(f.chain, 10)
+			recordPosition(t, f, headers[10], headers[2], nil)
+			window := make([]core.Header, 0, len(tc.stored))
+			orphaned := []core.BlockRef{headers[2].Ref()}
+			for _, number := range tc.stored {
+				window = append(window, headers[number])
+				orphaned = append(orphaned, headers[number].Ref())
+			}
+			appendWindow(t, f, window...)
+			f.chain.ReorgFinalized(9, emptyBlocks(6)...)
+			f.chain.SetFinalized(tc.chainFinal)
+
+			observation := requireObservation(t, f.view, f.chain.Client())
+			assertBeyondFinality(t, observation.Reorg, headers[2].Ref(), orphaned, headers[10].Ref(), 9)
+			if observation.Finalized.Ref() != headers[2].Ref() || observation.Finalized.Time != headers[2].Time {
+				t.Fatalf("finalized = %#v, want recorded finalized header %#v", observation.Finalized, headers[2])
+			}
+		})
+	}
+}
+
 func TestViewNotBehindReturnsUpstreamFinalizedAboveTheStoredTip(t *testing.T) {
 	// Section 6.3 step 5 restricts an observation from behind only. At or
 	// above the stored tip the upstream's finalized block stands.
