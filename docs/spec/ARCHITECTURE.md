@@ -127,6 +127,24 @@ violation (7.7); `decode retry` decodes quarantined logs again (20.7); `live-che
 endpoints without a database and reports what it found (32.5). Every process serves liveness, readiness and
 `/metrics` on its HTTP listener; the `/api/v1` operations are served by the `api` role.
 
+With `http.staticDir` set, the `api` role also serves the dashboard from that directory. The dashboard's addresses
+are routes of a single-page application, so a request for a path that is not a file of the directory and does not
+begin with `/api/` is answered with `index.html`. The probes, `/metrics` and `/api/` are never shadowed by a file, a
+directory is never listed, and a file whose name begins with a dot is not served.
+
+**Stopping.** SIGINT or SIGTERM ends `run`. One root context is cancelled; every role returns and is joined; the
+leases are released, so that another process takes over at once; the event streams of connected clients (28.6) are
+closed; the listener finishes the requests in flight; the pool closes; the process exits 0. A second signal, or
+fifteen seconds without completion, ends the process at once with status 1.
+
+**Restarts.** A chain's role, the alert evaluator or a delivery worker that ends with an error other than a lost
+lease is started again by the binary after a pause that grows to a bound, and is counted in
+`sentinel_role_restarts_total` (section 16). It does not stop another chain or another role. A changed log filter
+(7.5) is not an error: the chain's run is joined and the next one starts under the same lease. The listener is the
+exception: a process that cannot be probed ends with status 1. A panic is a defect and is not recovered: the
+process exits with a non-zero status, its supervisor starts it again, and meanwhile its leases expire and are taken
+over from the stored state (section 11).
+
 Any number of processes may run at once. The API role is stateless. For the indexer role, a lease per chain decides
 which process ingests that chain (section 9); the others stand by and take over when the lease expires. The alert
 evaluator is a leased singleton; alert delivery workers compete for outbox rows and need no lease.
@@ -925,6 +943,7 @@ interface; section 22 says how the message projector meets them.
 | Failure | What happens | Why it is safe |
 |---|---|---|
 | Process killed at any point | The open transaction rolls back. On restart the engine re-acquires the lease and re-reads from the cursor. | Cursor, logs and derived state commit together (7.3). |
+| A panic in the process | It is a defect and is not recovered: the process exits with a non-zero status. Its supervisor starts it again; until then its leases expire and another process takes over (section 4). | As for a killed process: nothing is held in memory that the store does not hold. |
 | Same log delivered twice (replay, overlapping ranges, provider duplicates) | The insert conflicts on the log's identity; the sink sees it again. | Primary key `(chain_id, block_hash, log_index)`; idempotent sink. |
 | Events of one message arrive in any order across chains | Each is recorded when it arrives. | Derived state is a function of the set of canonical logs, not of arrival order (section 10). |
 | RPC timeout, connection error, 5xx | Retried with backoff and jitter, on another provider if there is one; repeated faults open the provider's circuit. | 5.2. |
@@ -1219,6 +1238,7 @@ label is the configured chain name. No label ever holds a URL, a hash, an addres
 | `sentinel_reconcile_logs_missing_total`, `sentinel_reconcile_logs_extra_total` | counter | `chain` |
 | `sentinel_lease_held` | gauge (0 or 1) | `name` |
 | `sentinel_lease_acquisitions_total`, `sentinel_lease_lost_total`, `sentinel_fenced_writes_total` | counter | `name` |
+| `sentinel_role_restarts_total` | counter | `name`: the lease name of a leased role, otherwise the component's name (section 4) |
 | `sentinel_outbox_pending`, `sentinel_outbox_oldest_pending_age_seconds` | gauge | `topic` |
 | `sentinel_outbox_delivered_total`, `sentinel_outbox_retries_total`, `sentinel_outbox_buried_total` | counter | `topic` |
 | `sentinel_incidents_open` | gauge | `kind`, `severity` |

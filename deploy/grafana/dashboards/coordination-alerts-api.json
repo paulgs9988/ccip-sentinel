@@ -547,6 +547,30 @@
         "w": 12,
         "h": 8
       }
+    },
+    {
+      "id": 20,
+      "title": "Role restarts",
+      "type": "timeseries",
+      "description": "rate(sentinel_role_restarts_total[5m]) shows how often the process started a role again after it ended with an error other than a lost lease, by name. A role that keeps restarting is failing.",
+      "targets": [
+        {
+          "expr": "sum by (name) (rate(sentinel_role_restarts_total[5m]))",
+          "legendFormat": "{{name}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 75,
+        "w": 12,
+        "h": 8
+      }
     }
   ]
 }
