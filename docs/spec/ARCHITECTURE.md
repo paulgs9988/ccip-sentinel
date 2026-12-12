@@ -1434,6 +1434,8 @@ Decoding is strict, because every value becomes a row that other conclusions are
 - The number of topics must be the event's. An indexed `uint64` or `address` must have zero bytes above its width.
 - Every ABI offset and length must lie inside the data. A `uint64`, `uint32`, `uint8`, `bool` or `address` word must
   have zero bytes above its width.
+- A dynamic value is padded with zero bytes to a whole word, and the data holds nothing after the furthest part its
+  layout reaches. Bytes left over are refused for every event alike.
 - Sequence numbers above `2^63 - 1` are refused: they are stored as signed 64-bit integers, and no lane will reach
   them.
 - No input makes the decoder panic, read outside the log, or allocate more than a small multiple of the log's size.
@@ -1522,7 +1524,9 @@ single state of the chain.
    since lanes usually exist in both directions. The zero address means that there is no lane.
 4. `typeAndVersion()` of every ramp found, parsed as `<Type> <major>.<minor>.<patch>[-suffix]`. The type is judged
    for the role in which the Router named the address: `OnRamp` for an address that `getOnRamp` returned, `OffRamp`
-   for one in the list of `getOffRamps`.
+   for one in the list of `getOffRamps`. A number is decimal digits without a leading zero. The suffix is whatever
+   follows the first `-` after the patch number, and is not empty: `1.6.2-beta-1` parses, `01.6.0` and `1.6.0-` do
+   not.
 
    | Type and version | Result |
    |---|---|
