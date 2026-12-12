@@ -1243,6 +1243,7 @@ Defaults for the parameters named in this document. Each is a field of the ownin
 | `lifecycle.AdvanceBatch` | 5,000 rows | Facts recorded per table at one position (22.4 step 3). |
 | `lifecycle.MaxRootSpan` | 4,096 | A 1.6 commit root that covers more sequence numbers is quarantined (20.6). |
 | `lifecycle.EnrichAttempts` | 5 | Tries to fetch the transaction of an execution (section 27). |
+| `lifecycle.EnrichRetryBase` | 15s | The pause before the second try; it doubles with each further one (section 27). |
 | `ExpectedFinality`, `FinalityStallAfter` | per chain | Section 24. |
 | `alert.EvaluateInterval` | 30s | Between evaluations of the rules (25.2). |
 | `alert.DelayedAfter`, `alert.StalledAfter` | 15m, 2h | For every lane unless overridden for one (25.1, section 29). `DelayedAfter` is at least one minute and at most `StalledAfter`. |
@@ -2612,7 +2613,8 @@ An execution event says that a message was executed, not how. The transaction th
 public. For each canonical execution row the indexer fetches the transaction once (`TransactionByHash`) and records:
 
 - the sender and the recipient of the transaction, and its function selector;
-- 1.6: whether the execution was manual (`manuallyExecute`) or came from the DON (`execute`), by selector;
+- 1.6, when the transaction called the OffRamp directly: whether the execution was manual (`manuallyExecute`) or
+  came from the DON (`execute`), by selector. A call that went through another contract leaves this unknown;
 - 2.0, when the transaction called the OffRamp's `execute` directly: the verifier addresses passed in the call, which
   are the only public record of who attested to the message, and whether a gas-limit override was supplied. When the
   call went through another contract the calldata is not the OffRamp's and these stay unknown.
@@ -2620,7 +2622,11 @@ public. For each canonical execution row the indexer fetches the transaction onc
 This runs outside the ingestion transaction, as a worker per chain under the chain's lease, because it needs a network
 call per execution and must not slow ingestion down. It is idempotent: the result is a function of the transaction,
 and a row is updated only while the fetched transaction is in the block the row names. A transaction the provider does
-not have yet is retried later, at most `lifecycle.EnrichAttempts` times. The fields are optional everywhere they
+not have yet is retried later, at most `lifecycle.EnrichAttempts` times, and so is one that the provider reports in
+another block than the row names: the row is not updated and the attempt counts. The pause before the next
+attempt starts at `lifecycle.EnrichRetryBase` and doubles each time; the row holds when its next attempt is due.
+After the last attempt the row is `unavailable`, with the reason. A provider that cannot be reached costs no
+attempt and changes no row; the worker pauses for the whole chain, longer each time, until a read succeeds. The fields are optional everywhere they
 appear, a message is complete without them, and `Fold` never reads them.
 
 ## 28. The HTTP API

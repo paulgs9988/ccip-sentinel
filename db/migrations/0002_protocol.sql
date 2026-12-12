@@ -284,6 +284,8 @@ CREATE TABLE message_executions (
                        CHECK (enrichment IN ('pending', 'done', 'unavailable')),
     enrich_attempts    INTEGER       NOT NULL DEFAULT 0 CHECK (enrich_attempts >= 0),
     enrich_error       TEXT,
+    -- When the next attempt to fetch the transaction is due; NULL means now.
+    enrich_retry_at    TIMESTAMPTZ,
     enriched_at        TIMESTAMPTZ,
     tx_from            BYTEA         CHECK (octet_length(tx_from) = 20),
     tx_to              BYTEA         CHECK (octet_length(tx_to) = 20),
