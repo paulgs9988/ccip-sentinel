@@ -27,10 +27,10 @@ function Headline() {
   const chainsTotal = sum(s.chains);
   const items: { label: string; value: string; to: string; alert?: boolean }[] = [
     { label: "Messages", value: formatInt(sum(s.messagesByState)), to: "/messages" },
-    { label: "Not executed", value: formatInt(s.notExecuted), to: "/messages?state=sent&state=source_finalized&state=committed&state=failed" },
-    { label: "Failed", value: formatInt(s.messagesByState.failed), to: "/messages?state=failed", alert: s.messagesByState.failed > 0 },
-    { label: "Delayed", value: bounded(s.delayed), to: "/messages?flag=delayed", alert: s.delayed.count > 0 },
-    { label: "Stalled", value: bounded(s.stalled), to: "/messages?flag=stalled", alert: s.stalled.count > 0 },
+    { label: "Pending", value: formatInt(s.notExecuted), to: "/messages/pending?state=sent&state=source_finalized&state=committed&state=failed" },
+    { label: "Failed", value: formatInt(s.messagesByState.failed), to: "/messages/failed?state=failed", alert: s.messagesByState.failed > 0 },
+    { label: "Delayed", value: bounded(s.delayed), to: "/messages/delayed?flag=delayed", alert: s.delayed.count > 0 },
+    { label: "Stalled", value: bounded(s.stalled), to: "/messages/delayed?flag=delayed", alert: s.stalled.count > 0 },
     { label: "Open incidents", value: formatInt(openIncidents), to: "/incidents?status=open", alert: openIncidents > 0 },
     { label: "Chains live", value: `${s.chains.live} of ${chainsTotal}`, to: "/chains", alert: s.chains.live < chainsTotal },
   ];

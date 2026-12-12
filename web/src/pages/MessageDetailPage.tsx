@@ -229,7 +229,7 @@ export function MessageDetailPage() {
           <KeyValueList
             items={[
               { label: "Message id", value: <CopyableHash value={m.messageId} label="message id" full /> },
-              { label: "Lane", value: <code className="code">{m.laneId}</code> },
+              { label: "Lane", value: <Link to={`/lanes/${m.laneId}`}><code className="code">{m.laneId}</code></Link> },
               { label: "Version", value: `CCIP ${m.version}` },
               { label: "Sequence", value: m.sequenceNumber !== null ? <span className="num">{formatInt(m.sequenceNumber)}</span> : "Unknown" },
               { label: "Sender", value: m.sender ? <CopyableHash value={m.sender} label="sender address" /> : <span className="muted">Send not observed</span> },

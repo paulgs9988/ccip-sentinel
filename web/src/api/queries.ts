@@ -17,6 +17,7 @@ export const queryKeys = {
   incidents: (q: QueryParams<"listIncidents">) => ["incidents", "list", q] as const,
   incident: (id: string) => ["incidents", "detail", id] as const,
   lanes: () => ["lanes", "list"] as const,
+  alertRules: () => ["alerts", "rules"] as const,
   messages: (q: QueryParams<"listMessages">) => ["messages", "list", q] as const,
   message: (id: string) => ["messages", "detail", id] as const,
   statsOverview: () => ["stats", "overview"] as const,
@@ -32,6 +33,7 @@ export type ResourceKey =
   | "reconciliations"
   | "incidents"
   | "lanes"
+  | "alerts"
   | "messages"
   | "stats";
 
@@ -144,6 +146,13 @@ export function useLanes() {
   return useQuery({
     queryKey: queryKeys.lanes(),
     queryFn: ({ signal }) => fetchAllLanes(signal),
+  });
+}
+
+export function useAlertRules() {
+  return useQuery({
+    queryKey: queryKeys.alertRules(),
+    queryFn: () => unwrap(api().GET("/api/v1/alerts/rules")),
   });
 }
 

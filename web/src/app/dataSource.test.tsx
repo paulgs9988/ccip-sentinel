@@ -12,6 +12,7 @@ function pathFor(routePath: string, source: DataSource): string {
     chainSelector: fx.chains[0]!.selector,
     incidentId: fx.incidents[0]!.id,
     messageId: fx.messages[0]!.summary.messageId,
+    laneId: fx.lanes[0]!.id,
   };
   return `/${routePath.replace(/:(\w+)/g, (_, name: string) => {
     const v = values[name];
@@ -26,8 +27,8 @@ async function settled() {
   });
 }
 
-describe.each(["simulated", "live"] as const)("every registered view labels %s entities", (source) => {
-  it.each(appRoutes.map((r) => [r.path || "(overview)", r] as const))("%s", async (_label, route) => {
+describe.each(["simulated", "live"] as const)("every chain-data view labels %s entities", (source) => {
+  it.each(appRoutes.filter((r) => r.chainData !== false).map((r) => [r.path || "(overview)", r] as const))("%s", async (_label, route) => {
     server.use(...testHandlers({ dataSource: source }));
     const { container } = renderApp(pathFor(route.path, source));
     await waitFor(() => expect(container.querySelectorAll("[data-entity]").length).toBeGreaterThan(0), { timeout: 4_000 });

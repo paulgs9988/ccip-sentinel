@@ -1188,7 +1188,7 @@ function buildIncidents(rng: Rng, now: number, chains: Chain[], lanes: Lane[], m
   return out.sort((a, b) => b.openedAt.localeCompare(a.openedAt));
 }
 
-function buildAlertRules(chains: Chain[]): Schemas["AlertRuleList"] {
+function buildAlertRules(chains: Chain[], lanes: Lane[]): Schemas["AlertRuleList"] {
   const perChain = (name: Schemas["ThresholdName"], factor: number) =>
     chains.map((c, i) => ({ name, seconds: Math.max(600, itemAt(CHAIN_SEEDS, i).finalitySec * factor), laneId: null, chainSelector: c.selector }));
   const rules: AlertRule[] = [
@@ -1197,6 +1197,7 @@ function buildAlertRules(chains: Chain[]): Schemas["AlertRuleList"] {
       enabled: true,
       thresholds: [
         { name: "delayedAfter", seconds: DELAYED_AFTER_SEC, laneId: null, chainSelector: null },
+        { name: "delayedAfter", seconds: 1_500, laneId: itemAt(lanes, 0).id, chainSelector: null },
         { name: "stalledAfter", seconds: STALLED_AFTER_SEC, laneId: null, chainSelector: null },
         { name: "delayedLookback", seconds: 604_800, laneId: null, chainSelector: null },
       ],
@@ -1259,7 +1260,7 @@ export function generateFixtures(options: FixtureOptions = {}): Fixtures {
     lanes,
     messages,
     incidents,
-    alertRules: buildAlertRules(chains),
+    alertRules: buildAlertRules(chains, lanes),
   };
 }
 

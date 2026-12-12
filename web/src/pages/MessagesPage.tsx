@@ -95,7 +95,15 @@ function AssessmentCell({ m }: { m: MessageSummary }) {
   );
 }
 
-export function MessagesPage() {
+export function MessagesPage({
+  title = "Messages",
+  description = "Cross-chain messages, newest first. Filter by lane, state and flags, or search by id, transaction hash or address.",
+  fixedPreset,
+}: {
+  title?: string;
+  description?: string;
+  fixedPreset?: string;
+} = {}) {
   const search = useSearchState();
   const sourceSelector = search.get("sourceSelector");
   const destSelector = search.get("destSelector");
@@ -203,7 +211,7 @@ export function MessagesPage() {
 
   return (
     <>
-      <PageHeader title="Messages" description="Cross-chain messages, newest first. Filter by lane, state and flags, or search by id, transaction hash or address." />
+      <PageHeader title={title} description={description} actions={fixedPreset ? <Link to="/messages">Open all messages</Link> : undefined} />
       <FilterBar active={search.active} onReset={search.clear}>
         <SelectField
           label="Order"
@@ -221,8 +229,12 @@ export function MessagesPage() {
             <SearchBox value={q} onSubmit={(v) => search.set("q", v)} />
             <SelectField label="Source" value={sourceSelector} onChange={(v) => search.set("sourceSelector", v)} options={chainOptions} allLabel="Any source" />
             <SelectField label="Destination" value={destSelector} onChange={(v) => search.set("destSelector", v)} options={chainOptions} allLabel="Any destination" />
-            <CheckboxGroup legend="State" options={MESSAGE_STATES.map((s) => ({ value: s, label: humanize(s) }))} values={states} onChange={(v) => search.set("state", v)} />
-            <CheckboxGroup legend="Flags" options={MESSAGE_FLAGS.map((f) => ({ value: f, label: humanize(f) }))} values={flags} onChange={(v) => search.set("flag", v)} />
+            {fixedPreset ? <p className="muted small">Preset: {fixedPreset}. The state and flag filters are fixed for this named view.</p> : (
+              <>
+                <CheckboxGroup legend="State" options={MESSAGE_STATES.map((s) => ({ value: s, label: humanize(s) }))} values={states} onChange={(v) => search.set("state", v)} />
+                <CheckboxGroup legend="Flags" options={MESSAGE_FLAGS.map((f) => ({ value: f, label: humanize(f) }))} values={flags} onChange={(v) => search.set("flag", v)} />
+              </>
+            )}
           </>
         )}
       </FilterBar>
