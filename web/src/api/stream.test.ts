@@ -110,7 +110,7 @@ describe("LiveUpdates", () => {
   });
 
   it("reads the message list again every 30 seconds while the stream is open, with no hint", async () => {
-    const { queryClient, live } = setup();
+    const { queryClient, live, invalidate } = setup();
     let fetches = 0;
     const observer = new QueryObserver(queryClient, {
       queryKey: ["messages", "list", {}],
@@ -131,12 +131,27 @@ describe("LiveUpdates", () => {
     expect(fetches).toBe(2);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(fetches).toBe(3);
-    // Once the stream drops, the timer stops with it.
+    // Once the stream drops, the timer stops with it, while the reconnection is still pending.
+    invalidate.mockClear();
     latest().fail();
-    live.stop();
+    expect(live.state).toBe("reconnecting");
     await vi.advanceTimersByTimeAsync(120_000);
     expect(fetches).toBe(3);
+    expect(invalidate.mock.calls.filter((c) => c[0]?.queryKey !== undefined)).toEqual([]);
+    live.stop();
     unsubscribe();
+  });
+
+  it("stops the 30-second refresh on stop() while the stream is open", async () => {
+    const { live, invalidate } = setup();
+    live.start();
+    latest().open();
+    invalidate.mockClear();
+    live.stop();
+    expect(latest().closed).toBe(true);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(FakeEventSource.instances).toHaveLength(1);
   });
 
   it("refreshes only the queries that depend on flags on that timer", async () => {

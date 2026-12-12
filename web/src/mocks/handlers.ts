@@ -58,6 +58,7 @@ function bad(detail: string): never {
 const SELECTOR = /^[1-9][0-9]{0,19}$/;
 const DECIMAL_ID = /^[1-9][0-9]{0,18}$/;
 const MAX_U64 = 18_446_744_073_709_551_615n;
+const MAX_I64 = 9_223_372_036_854_775_807n;
 const HASH32 = /^0x[0-9a-f]{64}$/;
 const HEXBYTES = /^0x([0-9a-f]{2})*$/;
 const ADDRESS = /^0x[0-9a-f]{40}$/;
@@ -66,9 +67,14 @@ const SEARCH = /^0x([0-9a-f]{40}|[0-9a-f]{64})$/;
 const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
 const PAGE = ["limit", "cursor"] as const;
 
-/** A chain selector: positive decimal, no leading zero, within an unsigned 64-bit integer. */
+/** A chain selector: positive decimal, no leading zero, within an unsigned 64-bit integer (ARCHITECTURE.md 28.1). */
 export function isSelector(v: string): boolean {
   return SELECTOR.test(v) && BigInt(v) <= MAX_U64;
+}
+
+/** A DecimalId: positive decimal, no leading zero, within a signed 64-bit integer (ARCHITECTURE.md 28.1). */
+export function isDecimalId(v: string): boolean {
+  return DECIMAL_ID.test(v) && BigInt(v) <= MAX_I64;
 }
 
 function selectorParam(url: URL, name: string): string | undefined {
@@ -391,7 +397,7 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
     getIncident: {
       path: "/api/v1/incidents/{incidentId}",
       resolve: ({ db, params }) => {
-        if (!params.incidentId || !DECIMAL_ID.test(params.incidentId)) bad("incidentId must be a positive decimal id without a leading zero.");
+        if (!params.incidentId || !isDecimalId(params.incidentId)) bad("incidentId must be a positive decimal id without a leading zero.");
         const i = db.incidents.find((x) => x.id === params.incidentId);
         return i ? { body: i } : notFound("incident");
       },

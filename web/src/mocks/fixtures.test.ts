@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MESSAGE_STATES } from "../api/types";
-import { assessMessage, generateFixtures, messageDetail, type AssessInput } from "./fixtures";
+import { assessMessage, generateFixtures, laneCounts, messageDetail, type AssessInput, type MockMessage } from "./fixtures";
 
 describe("fixture generator", () => {
   it("is deterministic for a seed and clock", () => {
@@ -185,5 +185,50 @@ describe("the mock's lateness assessment (ARCHITECTURE.md 25.1)", () => {
 
   it("adds reorged from the stored mark, whatever the reason", () => {
     expect(assessMessage({ ...base, state: "executed", reorged: true }).flags).toEqual(["reorged"]);
+  });
+});
+
+describe("the mock's lane figures (ARCHITECTURE.md 28.4)", () => {
+  it("counts by orderingTime and takes the end-to-end percentiles from executions within the window", () => {
+    const fx = generateFixtures();
+    const lane = fx.lanes[0]!;
+    const template = fx.messages.find((m) => m.summary.laneId === lane.id)!;
+    const windowSeconds = 3_600;
+    const from = fx.now - windowSeconds * 1000;
+    const msg = (state: MockMessage["summary"]["state"], sentAt: number, executedAt: number | null): MockMessage => ({
+      ...template,
+      summary: { ...template.summary, state, flags: [] },
+      times: { sentAt, readyHeadTime: sentAt, readyWitnessed: true, committedAt: sentAt, executedAt, orderingTime: sentAt },
+    });
+    const messages = [
+      // Sent before the window, executed at its first instant: in the percentiles only.
+      msg("executed", from - 600_000, from),
+      // Sent and executed before the window: in neither.
+      msg("executed", from - 900_000, from - 1),
+      // Sent at the first instant of the window and not executed: in the counts only.
+      msg("committed", from, null),
+      // Sent and executed within the window: in both.
+      msg("executed", from + 1_000, from + 31_000),
+    ];
+    const counts = laneCounts(lane, messages, fx.views, fx.now, windowSeconds);
+    expect(counts.messages).toBe(2);
+    expect(counts.notExecuted).toBe(1);
+    // Samples 600 s and 30 s: nearest rank gives 30 s for the median and 600 s for the 95th percentile.
+    expect(counts.endToEnd).toEqual({ p50: 30, p95: 600 });
+  });
+
+  it("has no percentiles when nothing was executed within the window, whatever was sent in it", () => {
+    const fx = generateFixtures();
+    const lane = fx.lanes[0]!;
+    const template = fx.messages.find((m) => m.summary.laneId === lane.id)!;
+    const from = fx.now - 3_600_000;
+    const sent: MockMessage = {
+      ...template,
+      summary: { ...template.summary, state: "sent", flags: [] },
+      times: { sentAt: from + 5_000, readyHeadTime: null, readyWitnessed: false, committedAt: null, executedAt: null, orderingTime: from + 5_000 },
+    };
+    const counts = laneCounts(lane, [sent], fx.views, fx.now, 3_600);
+    expect(counts.messages).toBe(1);
+    expect(counts.endToEnd).toBeNull();
   });
 });

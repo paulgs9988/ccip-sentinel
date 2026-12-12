@@ -35,8 +35,10 @@ function SearchBox({ value, onSubmit, disabled = false }: { value: string; onSub
   }
   const submit = (e: FormEvent) => {
     e.preventDefault();
+    // Lowercased on purpose: addresses are usually copied in their checksum (mixed-case) form, and hashes are sometimes
+    // shown in uppercase, while q accepts lowercase hex only. The pattern of q is then applied to the lowercased text,
+    // so anything q would still refuse is refused here, and nothing is sent.
     const v = draft.trim().toLowerCase();
-    // Anything the server would refuse is refused here, and nothing is sent.
     if (v !== "" && !SEARCH_PATTERN.test(v)) {
       setInvalid(true);
       return;

@@ -1085,12 +1085,19 @@ export function laneJudged(lane: Lane, views: Record<string, DestinationView>): 
   return Boolean(v && v.status === "live" && v.seenUntil && !v.incomplete && v.liveFrom && v.coverageFrom && !v.catchingUp);
 }
 
-/** Lane counts over the messages whose orderingTime lies in the window ending at `now` (ARCHITECTURE.md 28.4). */
+/**
+ * A lane's figures for the window ending at `now` (ARCHITECTURE.md 28.4). The counts select the messages whose
+ * orderingTime lies in the window; the end-to-end percentiles are those of the stage end_to_end, which selects by the
+ * time of the execution, so a message sent before the window and executed within it is in the percentiles only.
+ */
 export function laneCounts(lane: Lane, messages: MockMessage[], views: Record<string, DestinationView>, now: number, windowSeconds: number): Lane["counts"] {
   const from = now - windowSeconds * 1000;
-  const ms = messages.filter((m) => m.summary.laneId === lane.id && m.times.orderingTime >= from);
-  const durations = ms
-    .flatMap((m) => (m.times.executedAt !== null && m.times.sentAt !== null ? [Math.floor((m.times.executedAt - m.times.sentAt) / 1000)] : []))
+  const onLane = messages.filter((m) => m.summary.laneId === lane.id);
+  const ms = onLane.filter((m) => m.times.orderingTime >= from);
+  const durations = onLane
+    .flatMap((m) =>
+      m.times.executedAt !== null && m.times.sentAt !== null && m.times.executedAt >= from ? [Math.floor((m.times.executedAt - m.times.sentAt) / 1000)] : [],
+    )
     .sort((a, b) => a - b);
   const p50 = percentile(durations, 0.5);
   const p95 = percentile(durations, 0.95);

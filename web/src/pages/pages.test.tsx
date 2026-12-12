@@ -141,6 +141,48 @@ describe("Messages: assessment, search and order", () => {
     expect(urls.slice(before).some((u) => u.includes("q="))).toBe(false);
   });
 
+  it.each([
+    ["a mixed-case (checksum) address", "0x53D4fDF8A4864de4B73e9e5E9a0A20DB132ac1C8"],
+    ["an uppercase hash", `0X${"E4C122DB8FB31270".repeat(4)}`],
+  ])("submits %s in lowercase, the only case q accepts", async (_, typed) => {
+    const user = userEvent.setup();
+    const sent: (string | null)[] = [];
+    server.events.on("request:start", ({ request }) => {
+      if (request.url.includes("/api/v1/messages")) sent.push(new URL(request.url).searchParams.get("q"));
+    });
+    const { router } = renderApp("/messages");
+    await screen.findByRole("table", { name: "Messages" }, T);
+    await user.type(screen.getByRole("searchbox"), `  ${typed} {Enter}`);
+    const expected = typed.toLowerCase();
+    await waitFor(() => expect(new URLSearchParams(router.state.location.search).get("q")).toBe(expected), T);
+    await waitFor(() => expect(sent).toContain(expected), T);
+    expect(sent.filter((q) => q !== null)).toEqual(sent.filter((q) => q !== null).map(() => expected));
+    expect(screen.queryByRole("alert")).toBeNull();
+    server.events.removeAllListeners();
+  });
+
+  it.each([
+    ["text", "hello world"],
+    ["hex of no searchable length", `0x${"AB".repeat(19)}`],
+    ["hex without the 0x prefix", "53d4fdf8a4864de4b73e9e5e9a0a20db132ac1c8"],
+    ["a character that is not hex", `0x${"g".repeat(40)}`],
+  ])("refuses %s without a request", async (_, typed) => {
+    const user = userEvent.setup();
+    const urls: string[] = [];
+    server.events.on("request:start", ({ request }) => {
+      if (request.url.includes("/api/v1/messages")) urls.push(request.url);
+    });
+    const { router } = renderApp("/messages");
+    await screen.findByRole("table", { name: "Messages" }, T);
+    await waitFor(() => expect(urls.length).toBeGreaterThan(0), T);
+    const before = urls.length;
+    await user.type(screen.getByRole("searchbox"), `${typed}{Enter}`);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Nothing was searched");
+    expect(router.state.location.search).toBe("");
+    expect(urls.slice(before).filter((u) => new URL(u).searchParams.has("q"))).toEqual([]);
+    server.events.removeAllListeners();
+  });
+
   it("offers no filter with the order that follows changes, and sends none", async () => {
     const user = userEvent.setup();
     let lastUrl = "";

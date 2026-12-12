@@ -119,24 +119,31 @@ export function useIncident(id: string) {
   });
 }
 
-/** Pages through every lane (ARCHITECTURE.md 28.1). A list ends only when nextCursor is null. */
-export async function fetchAllLanes(maxPages = 100): Promise<{ items: Lane[] }> {
+/**
+ * Pages through every lane, following nextCursor until it is null (ARCHITECTURE.md 28.1); the number of pages has no
+ * bound of its own. A server that hands out a cursor it has handed out before would never reach null, so a repeated
+ * cursor is an error. An aborted signal stops the paging between pages and cancels the request in flight.
+ */
+export async function fetchAllLanes(signal?: AbortSignal): Promise<{ items: Lane[] }> {
   const items: Lane[] = [];
+  const seen = new Set<string>();
   let cursor: string | null = null;
-  for (let page = 0; page < maxPages; page++) {
+  for (;;) {
+    signal?.throwIfAborted();
     const query: QueryParams<"listLanes"> = cursor === null ? { limit: 200 } : { limit: 200, cursor };
-    const body = await unwrap(api().GET("/api/v1/lanes", { params: { query } }));
+    const body = await unwrap(api().GET("/api/v1/lanes", { params: { query }, signal }));
     items.push(...body.items);
     cursor = body.nextCursor;
     if (cursor === null) return { items };
+    if (seen.has(cursor)) throw new Error(`The list of lanes repeated the cursor ${cursor}, so it would never end.`);
+    seen.add(cursor);
   }
-  throw new Error(`The list of lanes did not end within ${maxPages} pages.`);
 }
 
 export function useLanes() {
   return useQuery({
     queryKey: queryKeys.lanes(),
-    queryFn: () => fetchAllLanes(),
+    queryFn: ({ signal }) => fetchAllLanes(signal),
   });
 }
 

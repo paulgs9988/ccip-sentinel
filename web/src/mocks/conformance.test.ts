@@ -258,6 +258,21 @@ describe("api/openapi.yaml examples", () => {
     expect(validate(schema, value)).toEqual([]);
   });
 
+  it("never gives an exact delayed count for a lane whose destination is not indexed (ARCHITECTURE.md 28.4)", () => {
+    const lanes: { where: string; id: unknown; lowerBound: unknown }[] = [];
+    const visit = (v: unknown, where: string) => {
+      if (Array.isArray(v)) v.forEach((x) => visit(x, where));
+      else if (v && typeof v === "object") {
+        const o = v as { id?: unknown; dest?: { indexed?: unknown }; counts?: { delayed?: { lowerBound?: unknown } } };
+        if (o.dest && o.counts?.delayed) lanes.push({ where, id: o.id, lowerBound: o.dest.indexed === false ? o.counts.delayed.lowerBound : true });
+        Object.values(o).forEach((x) => visit(x, where));
+      }
+    };
+    for (const c of [...cases, ...schemaExamples]) visit(c.value, c.where);
+    expect(lanes.length).toBeGreaterThan(0);
+    expect(lanes.filter((l) => l.lowerBound !== true)).toEqual([]);
+  });
+
   it("rejects a value that breaks the schema", () => {
     const m = doc.paths["/api/v1/messages"]!.get!.responses["200"]!.content!["application/json"]!;
     const broken = structuredClone(m.example) as { items: Record<string, unknown>[] };

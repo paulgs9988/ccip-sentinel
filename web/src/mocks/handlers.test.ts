@@ -1,10 +1,24 @@
 import { describe, expect, it } from "vitest";
 import { config } from "../config";
-import { specOperations } from "../test/openapi";
+import { openapi, specOperations } from "../test/openapi";
 import { createHandlers, operationSpecs } from "./handlers";
 import { server, testFixtures } from "./server";
 
 const specOps = specOperations();
+
+interface SpecParam {
+  $ref?: string;
+  name?: string;
+  schema?: { $ref?: string; items?: { $ref?: string } };
+}
+interface SpecParamOperation {
+  operationId?: string;
+  parameters?: SpecParam[];
+}
+const doc = openapi() as unknown as {
+  paths: Record<string, Record<string, unknown>>;
+  components: { parameters: Record<string, SpecParam> };
+};
 const fx = testFixtures();
 
 function samplePath(path: string): string {
@@ -147,6 +161,62 @@ describe("mock API coverage", () => {
       expect([path, res.status]).toEqual([path, 400]);
     }
     expect((await fetch(`${config.apiBaseUrl}/api/v1/chains/18446744073709551615`)).status).toBe(404);
+  });
+
+  describe("numeric strings at the edge of their range (ARCHITECTURE.md 28.1)", () => {
+    const MAX_SELECTOR = "18446744073709551615";
+    const OVER_SELECTOR = "18446744073709551616";
+    const MAX_ID = "9223372036854775807";
+    const OVER_ID = "9223372036854775808";
+    const other = fx.chains[0]!.selector;
+    // Every place a ChainSelector, DecimalId or LaneId is accepted, with the status of an in-range value nobody has.
+    const places: { op: string; param: string; url: (v: string) => string; max: string; over: string; accepted: number }[] = [
+      { op: "getChain", param: "chainSelector", url: (v) => `/api/v1/chains/${v}`, max: MAX_SELECTOR, over: OVER_SELECTOR, accepted: 404 },
+      { op: "getIncident", param: "incidentId", url: (v) => `/api/v1/incidents/${v}`, max: MAX_ID, over: OVER_ID, accepted: 404 },
+      ...(
+        [
+          ["listProviders", "providers"],
+          ["listSyncStreams", "sync"],
+          ["listReorgs", "reorgs"],
+          ["listReconciliations", "reconciliations"],
+          ["listIncidents", "incidents"],
+        ] as const
+      ).map(([op, path]) => ({
+        op,
+        param: "chainSelector",
+        url: (v: string) => `/api/v1/${path}?chainSelector=${v}`,
+        max: MAX_SELECTOR,
+        over: OVER_SELECTOR,
+        accepted: 200,
+      })),
+      { op: "listMessages", param: "sourceSelector", url: (v) => `/api/v1/messages?sourceSelector=${v}`, max: MAX_SELECTOR, over: OVER_SELECTOR, accepted: 200 },
+      { op: "listMessages", param: "destSelector", url: (v) => `/api/v1/messages?destSelector=${v}`, max: MAX_SELECTOR, over: OVER_SELECTOR, accepted: 200 },
+      { op: "getStatsLatency", param: "sourceSelector", url: (v) => `/api/v1/stats/latency?sourceSelector=${v}&destSelector=${other}`, max: MAX_SELECTOR, over: OVER_SELECTOR, accepted: 200 },
+      { op: "getStatsLatency", param: "destSelector", url: (v) => `/api/v1/stats/latency?sourceSelector=${other}&destSelector=${v}`, max: MAX_SELECTOR, over: OVER_SELECTOR, accepted: 200 },
+    ];
+
+    it("covers every parameter of the API description that takes such a value", () => {
+      const numeric = /#\/components\/schemas\/(ChainSelector|DecimalId|LaneId)$/;
+      const found: string[] = [];
+      for (const item of Object.values(doc.paths)) {
+        for (const op of Object.values(item) as SpecParamOperation[]) {
+          if (!op?.operationId) continue;
+          for (const raw of op.parameters ?? []) {
+            const prm = raw.$ref ? doc.components.parameters[raw.$ref.split("/").pop()!]! : raw;
+            const ref = prm.schema?.$ref ?? prm.schema?.items?.$ref ?? "";
+            if (numeric.test(ref)) found.push(`${op.operationId} ${prm.name}`);
+          }
+        }
+      }
+      expect(found.sort()).toEqual(places.map((p) => `${p.op} ${p.param}`).sort());
+    });
+
+    it.each(places)("$op $param accepts the maximum and refuses the maximum plus one", async (p) => {
+      expect((await fetch(`${config.apiBaseUrl}${p.url(p.max)}`)).status).toBe(p.accepted);
+      const res = await fetch(`${config.apiBaseUrl}${p.url(p.over)}`);
+      expect(res.status).toBe(400);
+      expect(res.headers.get("Content-Type")).toContain("application/problem+json");
+    });
   });
 
   it("rejects topics= present and empty with 400", async () => {

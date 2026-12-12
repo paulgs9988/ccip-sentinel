@@ -237,7 +237,7 @@ export interface paths {
         };
         /**
          * Totals for a landing page
-         * @description Messages by state, messages not yet executed, delayed and stalled (marked as a lower bound when api.FlagScanLimit was reached), open incidents by severity, chains by status (ARCHITECTURE.md 28.4).
+         * @description Messages by state, messages not yet executed, delayed and stalled (marked as a lower bound when api.FlagScanLimit was reached for some lane, or when some lane could not be judged at all), open incidents by severity, chains by status (ARCHITECTURE.md 28.4).
          */
         get: operations["getStatsOverview"];
         put?: never;
@@ -379,12 +379,12 @@ export interface components {
          */
         Timestamp: string;
         /**
-         * @description CCIP chain selector as a decimal string: positive, without a leading zero, at most 20 digits. The value fits an unsigned 64-bit integer (at most 18446744073709551615); it is a string because it exceeds the range of a JSON number that clients can hold exactly (ARCHITECTURE.md 28.1).
+         * @description CCIP chain selector as a decimal string without a leading zero, in the range 1 to 18446744073709551615 (an unsigned 64-bit integer other than zero). It is a string because it exceeds the range of a JSON number that clients can hold exactly (ARCHITECTURE.md 28.1). The pattern bounds only the number of digits (1 to 20); a value of 20 digits above 18446744073709551615 matches it but is outside the range, and in a request it is answered with 400 like any malformed value.
          * @example 5009297550715157269
          */
         ChainSelector: string;
         /**
-         * @description The id of an incident, a reorganisation or a reconciliation run: the stored id as a decimal string, positive, without a leading zero, at most 19 digits (ARCHITECTURE.md 28.1).
+         * @description The id of an incident, a reorganisation or a reconciliation run: the stored id as a decimal string without a leading zero, in the range 1 to 9223372036854775807 (a positive signed 64-bit integer) (ARCHITECTURE.md 28.1). The pattern bounds only the number of digits (1 to 19); a value of 19 digits above 9223372036854775807 matches it but is outside the range, and in a request it is answered with 400 like any malformed value.
          * @example 17
          */
         DecimalId: string;
@@ -409,7 +409,7 @@ export interface components {
          */
         HexBytes: string;
         /**
-         * @description A lane: the source and the destination selector in decimal, as <source>-<destination> (ARCHITECTURE.md 21.4).
+         * @description A lane: the source and the destination selector in decimal, as <source>-<destination> (ARCHITECTURE.md 21.4). Each half is a ChainSelector: no leading zero, in the range 1 to 18446744073709551615. The pattern bounds only the number of digits of each half (1 to 20); a half of 20 digits above 18446744073709551615 matches it but is outside the range, and in a request it is answered with 400 like any malformed value.
          * @example 5009297550715157269-4949039107694359620
          */
         LaneId: string;
@@ -2069,7 +2069,7 @@ export interface components {
         };
     };
     parameters: {
-        /** @description Chain selector. A malformed selector is 400. */
+        /** @description Chain selector, in the range 1 to 18446744073709551615. A malformed selector, or one of 20 digits above that range, is 400. */
         ChainSelectorPath: components["schemas"]["ChainSelector"];
         /** @description Only items of this chain. */
         ChainSelectorQuery: components["schemas"]["ChainSelector"];
@@ -2077,7 +2077,7 @@ export interface components {
         Limit: number;
         /** @description The nextCursor of the previous page. It is opaque: it encodes the sort key of the last row the server examined, which need not be a row it returned, and a digest of the filters. A cursor used with other filters is 400 (ARCHITECTURE.md 28.1). */
         Cursor: string;
-        /** @description Incident id. A malformed id is 400. */
+        /** @description Incident id, in the range 1 to 9223372036854775807. A malformed id, or one of 19 digits above that range, is 400. */
         IncidentId: components["schemas"]["DecimalId"];
         /** @description Message id. */
         MessageId: components["schemas"]["Hash32"];
@@ -2252,7 +2252,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Chain selector. A malformed selector is 400. */
+                /** @description Chain selector, in the range 1 to 18446744073709551615. A malformed selector, or one of 20 digits above that range, is 400. */
                 chainSelector: components["parameters"]["ChainSelectorPath"];
             };
             cookie?: never;
@@ -2684,7 +2684,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Incident id. A malformed id is 400. */
+                /** @description Incident id, in the range 1 to 9223372036854775807. A malformed id, or one of 19 digits above that range, is 400. */
                 incidentId: components["parameters"]["IncidentId"];
             };
             cookie?: never;
@@ -2761,7 +2761,7 @@ export interface operations {
                 sentAfter?: components["schemas"]["Timestamp"];
                 /** @description orderingTime before this time, in UTC with a trailing Z. */
                 sentBefore?: components["schemas"]["Timestamp"];
-                /** @description Search. 32 bytes of hex: a message id or a transaction hash. 20 bytes: a sender or receiver. Anything else is 400. */
+                /** @description Search. 32 bytes of hex: a message id or a transaction hash. 20 bytes: a sender or receiver. The hex is lowercase and 0x-prefixed: the API accepts lowercase only, and does not fold the case of what it is given, so an address in its checksum (mixed-case) form or a hash in uppercase is 400, like anything else that does not match the pattern. A client that takes such input from a person lowercases it before sending it. */
                 q?: string;
                 /** @description sentAt_desc (default) and sentAt_asc order by (orderingTime, messageId). updatedAt_desc orders by (updatedAt, messageId); it exists to follow changes and takes no other filter: with any parameter besides limit and cursor the answer is 400, because no index serves the combination (ARCHITECTURE.md 28.2). */
                 sort?: "sentAt_desc" | "sentAt_asc" | "updatedAt_desc";
@@ -3360,7 +3360,7 @@ export interface operations {
                      *             "failed": 0,
                      *             "delayed": {
                      *               "count": 0,
-                     *               "lowerBound": false
+                     *               "lowerBound": true
                      *             },
                      *             "endToEnd": null
                      *           }
@@ -3511,11 +3511,11 @@ export interface operations {
                      *       "notExecuted": 1,
                      *       "delayed": {
                      *         "count": 1,
-                     *         "lowerBound": false
+                     *         "lowerBound": true
                      *       },
                      *       "stalled": {
                      *         "count": 0,
-                     *         "lowerBound": false
+                     *         "lowerBound": true
                      *       },
                      *       "openIncidents": {
                      *         "info": 0,
