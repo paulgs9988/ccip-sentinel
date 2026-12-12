@@ -2543,6 +2543,14 @@ the status as its error. After `coord.OutboxMaxAttempts` a message is buried. Re
 the secret come from environment variables named in the configuration; they are secrets like provider URLs and never
 appear in a log, an error, a metric or the API.
 
+Three bounds of the delivery worker are constants of `internal/alert/delivery` and not settings, as the engine's
+retry bounds are (7.3). A worker that finds nothing to deliver asks again after `delivery.PollInterval` (2s). The
+wait before attempt `n + 1` of a message is drawn from `[0, min(MaxBackoff, BaseBackoff * 2^n)]` with
+`delivery.BaseBackoff` 2s and `delivery.MaxBackoff` 10 minutes, and is never shorter than a `Retry-After` the
+receiver sent, which in turn counts for at most `MaxBackoff`. Of a response the worker reads at most
+`delivery.MaxResponseBytes` (64 KiB) and decides by the status alone. The package's configuration takes these
+values when it is given none, so that a test can shorten them and the binary need not name them.
+
 Delivery is at least once (9.2). Receivers de-duplicate on the idempotency key.
 
 Simulated data alerts like live data, and every notification says which it is (`dataSource`). A channel can refuse
@@ -3102,7 +3110,10 @@ API only. Mining is under the test's control, so every scenario is deterministic
 produces the logs: synthetic events with valid encodings, used by these tests, by the benchmark and by nothing in
 production. Each scenario ends with the same assertion, the one that matters: when the dust has settled, every
 message's summary equals the fold of the events the scripted chain holds as canonical, no event is missing, and none
-is counted twice.
+is counted twice. One kind of script ends differently, here and in the model tests of the packages: when the chain
+replaces a block the service had recorded as final, the service halts the chain and changes nothing (7.4), so what
+is stored cannot equal the chain as it now is. For such a script the assertion is the halt with its reason, and
+that every stored row is as it was before the replacement was seen.
 
 | Scenario | Fault injected |
 |---|---|
