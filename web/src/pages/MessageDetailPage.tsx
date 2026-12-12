@@ -24,6 +24,14 @@ const KIND_LABEL: Record<TimelineKind, string> = {
   execution: "Execution on destination chain",
 };
 
+// A policy's source is absent for a chain the answering process is not
+// configured for.
+function policySourceText(source: "preset" | "configured" | undefined): string {
+  if (source === "preset") return "built-in preset";
+  if (source === "configured") return "set by the operator";
+  return "source not reported";
+}
+
 function chainName(m: MessageDetail, selector: string | undefined): string {
   if (!selector) return "";
   if (selector === m.source.selector) return m.source.displayName ?? selector;
@@ -42,7 +50,7 @@ function ruleInputs(t: TimelineEntry): { label: string; value: ReactNode }[] {
     { label: "Recorded block", value: r.readyBlockNumber !== null ? <span className="num">{formatInt(r.readyBlockNumber)}</span> : "–" },
     {
       label: "Finality policy",
-      value: `${humanize(r.inputs.finalityPolicy.mode)} (${r.inputs.finalityPolicy.source === "preset" ? "built-in preset" : "set by the operator"})`,
+      value: `${humanize(r.inputs.finalityPolicy.mode)} (${policySourceText(r.inputs.finalityPolicy.source)})`,
     },
     { label: "Source chain time", value: r.readyHeadTime ? <RelativeTime iso={r.readyHeadTime} focusable /> : "–" },
     { label: "Service time", value: r.readyObservedAt ? <RelativeTime iso={r.readyObservedAt} focusable /> : "–" },

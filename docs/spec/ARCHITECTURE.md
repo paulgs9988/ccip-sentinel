@@ -2638,7 +2638,9 @@ express: what the values mean, where they come from, and how the server behaves.
   provenance, and an inferred value comes with the rule that produced it and that rule's inputs. The one short form
   is a message in a list (28.2), which names the rule and its outcome and leaves the inputs to the message's own
   resource.
-- Each request runs under `api.QueryTimeout`. Responses carry `Cache-Control: no-store` and `X-Request-Id`.
+- Each request runs under `api.QueryTimeout`, in one read-only transaction with one snapshot (repeatable read) and
+  that timeout as its statement timeout, so that the parts of a response agree with each other. Responses carry
+  `Cache-Control: no-store` and `X-Request-Id`.
 - These conventions are those of the operations under `/api/v1`. `/healthz`, `/readyz` and `/metrics` are for probes
   and scrapers: they take no parameters and ignore any they are given. The first two answer with a small JSON object
   and `Cache-Control: no-store`; a readiness that fails is `503` with the same object, which says what is not ready.
@@ -2682,7 +2684,7 @@ lane of the list costs several queries (28.4). They are sorted by source selecto
 | `version` | `1.6` or `2.0`. |
 | `sender`, `receiver` | Exact match on the stored bytes. A 20-byte `receiver` also matches the same address left-padded to 32 bytes, which is how a 1.6 send names an EVM receiver. |
 | `txHash` | The message was sent, committed or executed in this transaction. |
-| `sentAfter`, `sentBefore` | Bounds on `orderingTime`. |
+| `sentAfter`, `sentBefore` | Bounds on `orderingTime`. A request whose `sentAfter` is not before its `sentBefore` is `400`. |
 | `q` | 32 bytes of hex: a message id or a transaction hash. 20 bytes: a sender or receiver. Lowercase with the `0x` prefix, like every hash and address the API takes (28.1): it does not fold case, so a client lowercases an address copied in its checksum form. Anything else is `400`. |
 | `sort` | `sentAt_desc` (default), `sentAt_asc`: by `(orderingTime, messageId)`. `updatedAt_desc`: by `(updatedAt, messageId)`; it exists to follow changes (28.1) and takes no other filter: with one, the answer is `400`, because no index serves the combination. |
 
@@ -2735,7 +2737,8 @@ they come from. A latency between two chains assumes those clocks agree (section
 
 ### 28.4 Lanes and statistics
 
-`GET /api/v1/lanes` lists lanes (21.4). For each: the two chains and whether each is indexed; the versions seen;
+`GET /api/v1/lanes` lists lanes (21.4). For each: the two chains and whether each is indexed; the families of its
+known ramps (`versions`, empty while none is known);
 `onRamps` and `offRamps`, each ramp with what it reports as type and version, whether it is supported and if not why
 (21.1), whether the Router names it now (`active`) and whether it is confirmed (21.1); and for each watched ramp the
 status of its side as rule `lane-status/v1` gives it (21.3): the answer of each gate (`enabled`, `feeQuoterEnabled`,
@@ -2785,6 +2788,8 @@ readiness serve the tables of part one as they are, with these additions:
 
 - A chain's finality policy comes with its `source` (28.3) and with `expectedFinality` (section 24). Both are taken
   from the configuration of the process that answers, which is the configuration of the deployment (section 29).
+  A chain that this configuration does not name, such as a stored chain that is kept disabled (29.2), is served
+  with what is stored and without those two; neither it nor a message of it makes a request fail.
 - A chain's ingest position is that of its live stream: the next block to read, and how many blocks lie between the
   recorded head and the last block read. It is absent while the chain has no live stream, which is the case until
   its first ramp is confirmed (21.2). There is no lag in seconds: the block time of a cursor's position is not stored.

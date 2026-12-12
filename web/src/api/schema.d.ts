@@ -524,7 +524,7 @@ export interface components {
             number: number;
             hash: components["schemas"]["Hash32"];
         };
-        /** @description How a chain's final block is determined (core.FinalityPolicy, ARCHITECTURE.md 6.1 and 24). */
+        /** @description How a chain's final block is determined (core.FinalityPolicy, ARCHITECTURE.md 6.1 and 24). The mode, its parameter and safeTag are what is stored with the chain; source and expectedFinalitySeconds come from the configuration of the process that answers and are absent when that configuration does not name the chain (ARCHITECTURE.md 28.5). */
         FinalityPolicy: {
             /**
              * @description tag: trust the node's finalized tag. depth: the head minus a fixed number of blocks (core.FinalityMode).
@@ -544,15 +544,15 @@ export interface components {
             /** @description Whether the chain serves a meaningful safe tag. */
             safeTag: boolean;
             /**
-             * @description Where the policy comes from (ARCHITECTURE.md 28.3): preset, the built-in policy of a chain of section 24, which gives its evidence; configured, a policy an operator set.
+             * @description Where the policy comes from (ARCHITECTURE.md 28.3): preset, the built-in policy of a chain of section 24, which gives its evidence; configured, a policy an operator set. Absent for a chain the configuration does not name.
              * @enum {string}
              */
-            source: "preset" | "configured";
+            source?: "preset" | "configured";
             /**
              * Format: int64
-             * @description The chain's expectedFinality, in seconds, from the configuration of the deployment (ARCHITECTURE.md 24, 28.5). It sets the default of finalityStallAfter; no judgement about a message rests on it.
+             * @description The chain's expectedFinality, in seconds, from the configuration of the deployment (ARCHITECTURE.md 24, 28.5). It sets the default of finalityStallAfter; no judgement about a message rests on it. Absent for a chain the configuration does not name.
              */
-            expectedFinalitySeconds: number;
+            expectedFinalitySeconds?: number;
         };
         /** @description The position of the chain's live stream (ARCHITECTURE.md 28.5). There is no lag in seconds: the block time of a cursor's position is not stored. */
         IngestProgress: {
@@ -1644,7 +1644,7 @@ export interface components {
             source: components["schemas"]["ChainRef"];
             dest: components["schemas"]["ChainRef"];
             dataSource: components["schemas"]["DataSource"];
-            /** @description The versions of the lane's ramps, and of its messages when no ramp is known. */
+            /** @description The families of the lane's known ramps, OnRamps and OffRamps together. Empty while no ramp of the lane is known. */
             versions: components["schemas"]["MessageVersion"][];
             /** @description The OnRamps of the lane on the source chain, active or not. Empty when the source chain is not indexed. */
             onRamps: components["schemas"]["Ramp"][];
@@ -2759,7 +2759,7 @@ export interface operations {
                 txHash?: components["schemas"]["Hash32"];
                 /** @description orderingTime at or after this time, in UTC with a trailing Z. */
                 sentAfter?: components["schemas"]["Timestamp"];
-                /** @description orderingTime before this time, in UTC with a trailing Z. */
+                /** @description orderingTime before this time, in UTC with a trailing Z. A request whose sentAfter is not before its sentBefore selects nothing and is answered 400. */
                 sentBefore?: components["schemas"]["Timestamp"];
                 /** @description Search. 32 bytes of hex: a message id or a transaction hash. 20 bytes: a sender or receiver. The hex is lowercase and 0x-prefixed: the API accepts lowercase only, and does not fold the case of what it is given, so an address in its checksum (mixed-case) form or a hash in uppercase is 400, like anything else that does not match the pattern. A client that takes such input from a person lowercases it before sending it. */
                 q?: string;

@@ -642,7 +642,7 @@ paths:
             $ref: "#/components/schemas/Timestamp"
         - name: sentBefore
           in: query
-          description: orderingTime before this time, in UTC with a trailing Z.
+          description: orderingTime before this time, in UTC with a trailing Z. A request whose sentAfter is not before its sentBefore selects nothing and is answered 400.
           schema:
             $ref: "#/components/schemas/Timestamp"
         - name: q
@@ -3002,12 +3002,10 @@ components:
           $ref: "#/components/schemas/Hash32"
     FinalityPolicy:
       type: object
-      description: How a chain's final block is determined (core.FinalityPolicy, ARCHITECTURE.md 6.1 and 24).
+      description: How a chain's final block is determined (core.FinalityPolicy, ARCHITECTURE.md 6.1 and 24). The mode, its parameter and safeTag are what is stored with the chain; source and expectedFinalitySeconds come from the configuration of the process that answers and are absent when that configuration does not name the chain (ARCHITECTURE.md 28.5).
       required:
         - mode
         - safeTag
-        - source
-        - expectedFinalitySeconds
       additionalProperties: false
       properties:
         mode:
@@ -3031,14 +3029,14 @@ components:
           description: Whether the chain serves a meaningful safe tag.
         source:
           type: string
-          description: "Where the policy comes from (ARCHITECTURE.md 28.3): preset, the built-in policy of a chain of section 24, which gives its evidence; configured, a policy an operator set."
+          description: "Where the policy comes from (ARCHITECTURE.md 28.3): preset, the built-in policy of a chain of section 24, which gives its evidence; configured, a policy an operator set. Absent for a chain the configuration does not name."
           enum:
             - preset
             - configured
         expectedFinalitySeconds:
           type: integer
           format: int64
-          description: The chain's expectedFinality, in seconds, from the configuration of the deployment (ARCHITECTURE.md 24, 28.5). It sets the default of finalityStallAfter; no judgement about a message rests on it.
+          description: The chain's expectedFinality, in seconds, from the configuration of the deployment (ARCHITECTURE.md 24, 28.5). It sets the default of finalityStallAfter; no judgement about a message rests on it. Absent for a chain the configuration does not name.
           minimum: 1
     IngestProgress:
       type: object
@@ -5392,7 +5390,7 @@ components:
           $ref: "#/components/schemas/DataSource"
         versions:
           type: array
-          description: The versions of the lane's ramps, and of its messages when no ramp is known.
+          description: The families of the lane's known ramps, OnRamps and OffRamps together. Empty while no ramp of the lane is known.
           items:
             $ref: "#/components/schemas/MessageVersion"
         onRamps:
