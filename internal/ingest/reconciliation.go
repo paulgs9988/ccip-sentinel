@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -47,6 +48,30 @@ type reconciliationRangeError struct {
 func (e *reconciliationRangeError) Error() string { return e.err.Error() }
 func (e *reconciliationRangeError) Unwrap() error { return e.err }
 
+type reconciliationPassState uint8
+
+const (
+	reconciliationNoWork reconciliationPassState = iota
+	reconciliationComplete
+	reconciliationNeedsRetry
+)
+
+type reconciliationPassResult struct {
+	state      reconciliationPassState
+	blockRange core.BlockRange
+}
+
+type reconciliationRead struct {
+	rangeWork
+	headers map[uint64]core.Hash
+}
+
+type reconciliationHashConflict struct {
+	number   uint64
+	stored   core.Hash
+	observed core.Hash
+}
+
 // reconcilePass checks at most one finalized range. It returns false when the
 // verified frontier, finalized frontier and live cursor leave no range to read.
 func (e *Engine) reconcilePass(
@@ -56,102 +81,348 @@ func (e *Engine) reconcilePass(
 	primary core.ChainClient,
 	span uint64,
 ) (bool, error) {
+	result, err := e.reconcilePassAttempt(ctx, lease, filter, primary, span, false)
+	return result.state != reconciliationNoWork, err
+}
+
+func (e *Engine) reconcilePassAttempt(
+	ctx context.Context,
+	lease core.Lease,
+	filter core.LogFilter,
+	primary core.ChainClient,
+	span uint64,
+	hearLiveProvider bool,
+) (reconciliationPassResult, error) {
 	cursor, err := e.readCursor(ctx)
 	if err != nil {
-		return false, err
+		return reconciliationPassResult{}, err
 	}
 	if cursor.filterHash != filter.Fingerprint() {
-		return false, ErrStaleFilter
+		return reconciliationPassResult{}, ErrStaleFilter
 	}
 	if cursor.status != "active" {
-		return false, nil
+		return reconciliationPassResult{}, nil
 	}
 	position, err := e.readPosition(ctx)
 	if err != nil {
-		return false, err
+		return reconciliationPassResult{}, err
 	}
 	if !position.finalizedKnown || cursor.nextBlock == 0 {
-		return false, nil
+		return reconciliationPassResult{}, nil
 	}
 	from := cursor.fromBlock
 	if position.verifiedKnown {
 		from = position.verified + 1
 	}
 	if from > position.finalized.Number || from >= cursor.nextBlock {
-		return false, nil
+		return reconciliationPassResult{}, nil
 	}
 	to := rangeEnd(from, span, position.finalized.Number)
 	to = min(to, cursor.nextBlock-1)
+	owed, owedKnown, err := e.readReconciliationOwed(ctx, e.pool, from)
+	if err != nil {
+		return reconciliationPassResult{}, err
+	}
+	if owedKnown {
+		if owed <= from {
+			return reconciliationPassResult{}, nil
+		}
+		to = min(to, owed-1)
+	}
 	blockRange := core.BlockRange{From: from, To: to}
+	result := reconciliationPassResult{state: reconciliationComplete, blockRange: blockRange}
 
-	firstClient, firstRelease, err := e.pinReconciliationClient(ctx, primary, primary)
-	if err != nil {
-		return true, err
-	}
-	first, err := e.fetchRange(ctx, firstClient, filter, blockRange, nil, position)
-	if err != nil {
-		firstRelease()
-		return true, &reconciliationRangeError{err: err, blockRange: blockRange}
-	}
 	stored, err := e.readCanonicalLogs(ctx, e.pool, filter, blockRange)
 	if err != nil {
+		return result, err
+	}
+	storedHashes := reconciliationStoredHashes(stored, blockRange, position)
+	firstClient, firstRelease, _, err := e.pinReconciliationClient(ctx, []core.ChainClient{primary}, primary)
+	if err != nil {
+		return result, err
+	}
+	first, err := e.fetchReconciliationRange(ctx, firstClient, filter, blockRange, position, storedHashes)
+	if err != nil {
 		firstRelease()
-		return true, err
+		return result, &reconciliationRangeError{err: err, blockRange: blockRange}
 	}
 	firstDiff := compareReconciliationLogs(stored, first.logs)
-	if firstDiff.equal() {
+	firstConflicts := reconciliationHashConflicts(storedHashes, first.headers)
+	if firstDiff.equal() && len(firstConflicts) == 0 {
 		firstRelease()
 		record, err := e.commitReconciliationMatch(ctx, lease, filter, blockRange, len(stored), len(first.logs))
 		if err != nil {
-			return true, err
+			return result, err
 		}
 		e.observeReconciliation(record)
-		return true, nil
+		return result, nil
 	}
 
-	secondClient, secondRelease, err := e.pinReconciliationClient(ctx, firstClient, firstClient)
+	secondClient, secondRelease, secondDifferent, err := e.pinSecondReconciliationClient(
+		ctx, firstClient, primary, hearLiveProvider,
+	)
 	if err != nil {
 		firstRelease()
-		return true, err
+		return result, err
 	}
-	second, secondErr := e.fetchRange(ctx, secondClient, filter, blockRange, nil, position)
+	second, secondErr := e.fetchReconciliationRange(ctx, secondClient, filter, blockRange, position, storedHashes)
 	secondRelease()
 	firstRelease()
 	if secondErr != nil {
-		return true, &reconciliationRangeError{err: secondErr, blockRange: blockRange}
+		return result, &reconciliationRangeError{err: secondErr, blockRange: blockRange}
 	}
-	if !compareReconciliationLogs(first.logs, second.logs).equal() {
+	readsAgree := reconciliationReadsEqual(first, second)
+	secondDiff := compareReconciliationLogs(stored, second.logs)
+	secondConflicts := reconciliationHashConflicts(storedHashes, second.headers)
+	if !readsAgree && secondDifferent && secondDiff.equal() && len(secondConflicts) == 0 &&
+		reconciliationReadHasNoNewIdentity(first.logs, stored) {
+		e.deps.Pinner.Distrust(firstClient, core.Errorf(
+			core.KindInconsistent, "ingest.reconcile.provider", "provider contradicted finalized stored data",
+		))
+		record, commitErr := e.commitReconciliationMatch(
+			ctx, lease, filter, blockRange, len(stored), len(second.logs),
+		)
+		if commitErr != nil {
+			return result, commitErr
+		}
+		e.observeReconciliation(record)
+		return result, nil
+	}
+	if !readsAgree {
 		record, err := e.commitReconciliationInconclusive(
 			ctx, lease, filter, blockRange, len(stored), len(first.logs), firstDiff,
 		)
 		if err != nil {
-			return true, err
+			return result, err
 		}
 		e.observeReconciliation(record)
-		return true, nil
+		result.state = reconciliationNeedsRetry
+		return result, nil
 	}
 
-	record, err := e.commitReconciliationRepair(ctx, lease, filter, second)
+	if len(firstConflicts) > 0 || len(secondConflicts) > 0 {
+		record, err := e.commitReconciliationFinalityViolation(
+			ctx, lease, filter, second, firstDiff,
+			firstClient, secondClient,
+		)
+		if err != nil {
+			return result, &reconciliationRangeError{err: err, blockRange: blockRange}
+		}
+		e.observeReconciliation(record)
+		result.state = reconciliationNeedsRetry
+		return result, nil
+	}
+	if !secondDifferent && len(secondDiff.extra) > 0 {
+		record, err := e.commitReconciliationInconclusive(
+			ctx, lease, filter, blockRange, len(stored), len(first.logs), firstDiff,
+		)
+		if err != nil {
+			return result, err
+		}
+		e.observeReconciliation(record)
+		result.state = reconciliationNeedsRetry
+		return result, nil
+	}
+
+	record, err := e.commitReconciliationRepair(ctx, lease, filter, second, secondDifferent)
 	if err != nil {
-		return true, &reconciliationRangeError{err: err, blockRange: blockRange}
+		return result, &reconciliationRangeError{err: err, blockRange: blockRange}
 	}
 	e.observeReconciliation(record)
-	return true, nil
+	if record.outcome == reconciliationInconclusive {
+		result.state = reconciliationNeedsRetry
+	}
+	return result, nil
 }
 
 func (e *Engine) pinReconciliationClient(
 	ctx context.Context,
-	avoid core.ChainClient,
+	avoid []core.ChainClient,
 	fallback core.ChainClient,
-) (core.ChainClient, func(), error) {
-	client, release, err := e.deps.Pinner.PinOther(ctx, avoid)
+) (core.ChainClient, func(), bool, error) {
+	client, release, err := e.deps.Pinner.PinOther(ctx, avoid...)
 	if err == nil {
-		return client, release, nil
+		return client, release, true, nil
 	}
 	if errors.Is(err, core.ErrNoProvider) {
-		return fallback, func() {}, nil
+		return fallback, func() {}, false, nil
 	}
-	return nil, nil, err
+	return nil, nil, false, err
+}
+
+func (e *Engine) pinSecondReconciliationClient(
+	ctx context.Context,
+	first core.ChainClient,
+	primary core.ChainClient,
+	hearLiveProvider bool,
+) (core.ChainClient, func(), bool, error) {
+	if !hearLiveProvider {
+		client, release, err := e.deps.Pinner.PinOther(ctx, first, primary)
+		if err == nil {
+			return client, release, true, nil
+		}
+		if !errors.Is(err, core.ErrNoProvider) {
+			return nil, nil, false, err
+		}
+	}
+	client, release, err := e.deps.Pinner.PinOther(ctx, first)
+	if err == nil {
+		return client, release, true, nil
+	}
+	if errors.Is(err, core.ErrNoProvider) {
+		return first, func() {}, false, nil
+	}
+	return nil, nil, false, err
+}
+
+func (e *Engine) readReconciliationOwed(
+	ctx context.Context,
+	queryer interface {
+		QueryRow(context.Context, string, ...any) pgx.Row
+	},
+	from uint64,
+) (uint64, bool, error) {
+	var owed *int64
+	err := queryer.QueryRow(ctx, `SELECT min(next_block)
+FROM ingest_cursors
+WHERE chain_id = $1 AND kind = 'backfill' AND status <> 'complete' AND to_block >= $2`,
+		e.chain, from).Scan(&owed)
+	if err != nil {
+		return 0, false, store.Classify(err)
+	}
+	if owed == nil {
+		return 0, false, nil
+	}
+	if *owed < 0 {
+		return 0, false, core.Errorf(core.KindUnknown, "ingest.reconcile.owed", "negative backfill position")
+	}
+	return uint64(*owed), true, nil
+}
+
+func (e *Engine) fetchReconciliationRange(
+	ctx context.Context,
+	client core.ChainClient,
+	filter core.LogFilter,
+	blockRange core.BlockRange,
+	position recordedPosition,
+	storedHashes map[uint64][]core.Hash,
+) (reconciliationRead, error) {
+	work, err := e.fetchRange(ctx, client, filter, blockRange, nil, position)
+	if err != nil {
+		return reconciliationRead{}, err
+	}
+	headers := map[uint64]core.Hash{work.anchor.Number: work.anchor.Hash}
+	for _, log := range work.logs {
+		headers[log.BlockNumber] = log.BlockHash
+	}
+	numbers := make([]uint64, 0, len(storedHashes))
+	for number := range storedHashes {
+		if _, ok := headers[number]; !ok {
+			numbers = append(numbers, number)
+		}
+	}
+	slices.Sort(numbers)
+	if len(numbers) > 0 {
+		fetched, err := client.HeadersByNumbers(ctx, numbers)
+		if err != nil {
+			return reconciliationRead{}, err
+		}
+		if len(fetched) != len(numbers) {
+			return reconciliationRead{}, core.Errorf(
+				core.KindInconsistent, "ingest.reconcile.headers",
+				"received %d headers for %d stored heights", len(fetched), len(numbers),
+			)
+		}
+		for index, header := range fetched {
+			if err := validateHeader(header, numbers[index]); err != nil {
+				return reconciliationRead{}, err
+			}
+			headers[header.Number] = header.Hash
+		}
+	}
+	return reconciliationRead{rangeWork: work, headers: headers}, nil
+}
+
+func reconciliationStoredHashes(
+	stored []core.Log,
+	blockRange core.BlockRange,
+	position recordedPosition,
+) map[uint64][]core.Hash {
+	sets := make(map[uint64]map[core.Hash]struct{})
+	for _, log := range stored {
+		if sets[log.BlockNumber] == nil {
+			sets[log.BlockNumber] = make(map[core.Hash]struct{})
+		}
+		sets[log.BlockNumber][log.BlockHash] = struct{}{}
+	}
+	if position.finalizedKnown && blockRange.To == position.finalized.Number {
+		if sets[position.finalized.Number] == nil {
+			sets[position.finalized.Number] = make(map[core.Hash]struct{})
+		}
+		sets[position.finalized.Number][position.finalized.Hash] = struct{}{}
+	}
+	hashes := make(map[uint64][]core.Hash, len(sets))
+	for number, set := range sets {
+		for hash := range set {
+			hashes[number] = append(hashes[number], hash)
+		}
+		sort.Slice(hashes[number], func(i, j int) bool {
+			return hashes[number][i].String() < hashes[number][j].String()
+		})
+	}
+	return hashes
+}
+
+func reconciliationHashConflicts(
+	stored map[uint64][]core.Hash,
+	observed map[uint64]core.Hash,
+) []reconciliationHashConflict {
+	conflicts := make([]reconciliationHashConflict, 0)
+	for number, storedAtHeight := range stored {
+		observedHash, ok := observed[number]
+		if !ok {
+			continue
+		}
+		for _, storedHash := range storedAtHeight {
+			if storedHash != observedHash {
+				conflicts = append(conflicts, reconciliationHashConflict{
+					number: number, stored: storedHash, observed: observedHash,
+				})
+			}
+		}
+	}
+	sort.Slice(conflicts, func(i, j int) bool {
+		if conflicts[i].number != conflicts[j].number {
+			return conflicts[i].number < conflicts[j].number
+		}
+		return conflicts[i].stored.String() < conflicts[j].stored.String()
+	})
+	return conflicts
+}
+
+func reconciliationReadsEqual(first, second reconciliationRead) bool {
+	if !compareReconciliationLogs(first.logs, second.logs).equal() || len(first.headers) != len(second.headers) {
+		return false
+	}
+	for number, hash := range first.headers {
+		if second.headers[number] != hash {
+			return false
+		}
+	}
+	return true
+}
+
+func reconciliationReadHasNoNewIdentity(read, stored []core.Log) bool {
+	storedIDs := make(map[core.LogID]struct{}, len(stored))
+	for _, log := range stored {
+		storedIDs[log.ID()] = struct{}{}
+	}
+	for _, log := range read {
+		if _, ok := storedIDs[log.ID()]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func compareReconciliationLogs(stored, refetched []core.Log) reconciliationDiff {
@@ -304,7 +575,8 @@ func (e *Engine) commitReconciliationRepair(
 	ctx context.Context,
 	lease core.Lease,
 	filter core.LogFilter,
-	confirmed rangeWork,
+	confirmed reconciliationRead,
+	allowRemoval bool,
 ) (reconciliationRecord, error) {
 	record := reconciliationRecord{}
 	now := e.deps.Clock.Now()
@@ -329,6 +601,17 @@ func (e *Engine) commitReconciliationRepair(
 				return err
 			}
 			return e.deps.Window.SetVerified(ctx, tx, e.chain, confirmed.blockRange.To, now)
+		}
+		storedHashes := reconciliationStoredHashes(stored, confirmed.blockRange, position)
+		if len(reconciliationHashConflicts(storedHashes, confirmed.headers)) > 0 {
+			return errCycleRestart
+		}
+		if !allowRemoval && len(diff.extra) > 0 {
+			record.outcome = reconciliationInconclusive
+			return e.insertReconciliationRun(
+				ctx, tx, confirmed.blockRange, now, record.outcome,
+				len(stored), len(confirmed.logs), record.missing, record.extra,
+			)
 		}
 
 		reverted, heights := affectedReconciliationBlocks(diff)
@@ -373,6 +656,77 @@ func (e *Engine) commitReconciliationRepair(
 			return err
 		}
 		return e.deps.Window.SetVerified(ctx, tx, e.chain, confirmed.blockRange.To, now)
+	})
+	return record, err
+}
+
+func (e *Engine) commitReconciliationFinalityViolation(
+	ctx context.Context,
+	lease core.Lease,
+	filter core.LogFilter,
+	confirmed reconciliationRead,
+	diff reconciliationDiff,
+	firstProvider, secondProvider core.ChainClient,
+) (reconciliationRecord, error) {
+	record := reconciliationRecord{
+		outcome: reconciliationInconclusive,
+		missing: len(diff.missing),
+		extra:   len(diff.extra),
+	}
+	now := e.deps.Clock.Now()
+	err := store.InTx(ctx, e.pool, func(tx pgx.Tx) error {
+		position, err := e.lockReconciliationRange(ctx, tx, lease, filter, confirmed.blockRange)
+		if err != nil {
+			return err
+		}
+		stored, err := e.readCanonicalLogs(ctx, tx, filter, confirmed.blockRange)
+		if err != nil {
+			return err
+		}
+		conflicts := reconciliationHashConflicts(
+			reconciliationStoredHashes(stored, confirmed.blockRange, position), confirmed.headers,
+		)
+		if len(conflicts) == 0 {
+			return errCycleRestart
+		}
+		if err := e.insertReconciliationRun(
+			ctx, tx, confirmed.blockRange, now, record.outcome,
+			len(stored), len(confirmed.logs), record.missing, record.extra,
+		); err != nil {
+			return err
+		}
+		reason := core.ErrReorgBeyondFinality.Error()
+		if _, err := tx.Exec(ctx, `UPDATE ingest_cursors
+SET status = 'halted', halt_kind = 'finality_violation', status_reason = $3, updated_at = $4
+WHERE chain_id = $1 AND stream = $2`, e.chain, "live", reason, now); err != nil {
+			return store.Classify(err)
+		}
+		evidence := []core.Evidence{
+			{Label: "range", Value: confirmed.blockRange.String()},
+			{Label: "first provider", Value: fmt.Sprintf("%T", firstProvider)},
+			{Label: "second provider", Value: fmt.Sprintf("%T", secondProvider)},
+		}
+		for _, conflict := range conflicts {
+			evidence = append(evidence, core.Evidence{
+				Label: "block hash",
+				Value: fmt.Sprintf("%d: stored %s, observed %s", conflict.number, conflict.stored, conflict.observed),
+			})
+		}
+		if _, _, err := e.deps.Incidents.Open(ctx, tx, core.Incident{
+			Kind:       core.IncidentReorgBeyondFinality,
+			Key:        e.chain.String(),
+			Severity:   core.SeverityCritical,
+			Title:      "Reorganisation crossed finality",
+			Summary:    reason,
+			Provenance: core.Observed,
+			DataSource: e.config.DataSource,
+			ChainID:    e.chain,
+			Evidence:   evidence,
+			At:         now,
+		}); err != nil {
+			return err
+		}
+		return e.deps.Window.SetStatus(ctx, tx, e.chain, core.ChainHalted, reason, now)
 	})
 	return record, err
 }

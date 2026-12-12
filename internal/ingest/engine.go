@@ -440,6 +440,7 @@ func (e *Engine) handleCycleFailure(
 
 func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogFilter) error {
 	span := spanState{span: e.config.InitialSpan}
+	reconcileSpan := spanState{span: e.config.InitialSpan}
 	poison := poisonState{}
 	var lastObservationSuccess time.Time
 	var lastBackfillMetric time.Time
@@ -452,6 +453,8 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 	staleCount := 0
 	retryAttempt := 0
 	reconcileRetryAttempt := 0
+	reconcileInconclusiveAttempt := 0
+	var reconcileInconclusiveRange core.BlockRange
 	var reconcileAfter time.Time
 	forceObservation := false
 	var client core.ChainClient
@@ -464,37 +467,65 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 		releasePin = nil
 	}
 	defer dropPin()
-	runReconciliation := func(plannedSpan uint64) (bool, error) {
+	runReconciliation := func() error {
 		now := e.deps.Clock.Now()
 		if !reconcileAfter.IsZero() && now.Before(reconcileAfter) {
-			return false, nil
+			return nil
 		}
-		worked, err := e.reconcilePass(ctx, lease, filter, client, plannedSpan)
+		plannedReconcileSpan := reconcileSpan.current(now)
+		result, err := e.reconcilePassAttempt(
+			ctx, lease, filter, client, plannedReconcileSpan, reconcileInconclusiveAttempt%2 == 1,
+		)
 		if err != nil {
+			outcome := core.KindOf(err).String()
+			if errors.Is(err, errTooManyLogs) {
+				outcome = "too_many_logs"
+			}
+			e.metrics.batches.WithLabelValues(
+				e.config.ChainName, string(core.SourceReconcile), outcome,
+			).Inc()
 			if terminalRunError(ctx, err) {
-				return false, err
+				return err
 			}
 			if errors.Is(err, errCycleRestart) {
-				return true, nil
+				reconcileAfter = time.Time{}
+				return nil
 			}
 			var rangeErr *reconciliationRangeError
 			if errors.As(err, &rangeErr) && rangeErr.blockRange.Len() > 1 &&
 				(core.ShouldShrinkRange(err) || errors.Is(err, errTooManyLogs) || store.IsStatementTimeout(err)) {
-				span.failed(rangeErr.blockRange.Len(), e.deps.Clock.Now(), e.config.SpanMemory)
+				reconcileSpan.failed(rangeErr.blockRange.Len(), now, e.config.SpanMemory)
 			}
-			if sleepErr := e.sleepRetry(ctx, reconcileRetryAttempt); sleepErr != nil {
-				return false, sleepErr
-			}
+			reconcileAfter = now.Add(e.retryDelay(reconcileRetryAttempt))
 			reconcileRetryAttempt++
-			return true, nil
+			return nil
 		}
 		reconcileRetryAttempt = 0
-		if worked {
-			reconcileAfter = time.Time{}
-		} else {
-			reconcileAfter = e.deps.Clock.Now().Add(e.config.ReconcileInterval)
+		if result.state != reconciliationNoWork {
+			reconcileSpan.succeeded(
+				result.blockRange.Len(), e.config.MaxSpan,
+				result.blockRange.Len() == plannedReconcileSpan, now,
+			)
 		}
-		return false, nil
+		switch result.state {
+		case reconciliationComplete:
+			reconcileAfter = time.Time{}
+			reconcileInconclusiveAttempt = 0
+			reconcileInconclusiveRange = core.BlockRange{}
+		case reconciliationNeedsRetry:
+			if reconcileInconclusiveRange != result.blockRange {
+				reconcileInconclusiveRange = result.blockRange
+				reconcileInconclusiveAttempt = 0
+			}
+			delay := reconciliationRetryDelay(e.config.ReconcileInterval, reconcileInconclusiveAttempt)
+			reconcileAfter = now.Add(delay)
+			reconcileInconclusiveAttempt++
+		case reconciliationNoWork:
+			reconcileAfter = now.Add(e.config.ReconcileInterval)
+			reconcileInconclusiveAttempt = 0
+			reconcileInconclusiveRange = core.BlockRange{}
+		}
+		return nil
 	}
 
 	for {
@@ -727,12 +758,8 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 			}
 			retryAttempt = 0
 			poison.clear()
-			paused, reconcileErr := runReconciliation(plannedSpan)
-			if reconcileErr != nil {
+			if reconcileErr := runReconciliation(); reconcileErr != nil {
 				return reconcileErr
-			}
-			if paused {
-				continue
 			}
 			if err := e.sleepPoll(ctx); err != nil {
 				return err
@@ -826,12 +853,8 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 		)
 		poison.clear()
 		retryAttempt = 0
-		paused, reconcileErr := runReconciliation(plannedSpan)
-		if reconcileErr != nil {
+		if reconcileErr := runReconciliation(); reconcileErr != nil {
 			return reconcileErr
-		}
-		if paused {
-			continue
 		}
 		if !history {
 			lag := uint64(0)
@@ -894,7 +917,22 @@ func (e *Engine) countsAgainstRange(source cycleFailureSource, err error) bool {
 	return true
 }
 
+func reconciliationRetryDelay(interval time.Duration, attempt int) time.Duration {
+	delay := interval
+	for range min(attempt, 5) {
+		if delay > time.Duration(1<<63-1)/2 {
+			return time.Duration(1<<63 - 1)
+		}
+		delay *= 2
+	}
+	return delay
+}
+
 func (e *Engine) sleepRetry(ctx context.Context, attempt int) error {
+	return e.deps.Clock.Sleep(ctx, e.retryDelay(attempt))
+}
+
+func (e *Engine) retryDelay(attempt int) time.Duration {
 	capDelay := retryBaseBackoff
 	for range min(attempt, 30) {
 		if capDelay >= retryMaxBackoff/2 {
@@ -905,10 +943,9 @@ func (e *Engine) sleepRetry(ctx context.Context, attempt int) error {
 	}
 	capDelay = min(capDelay, retryMaxBackoff)
 	if capDelay <= 0 {
-		return e.deps.Clock.Sleep(ctx, 0)
+		return 0
 	}
-	delay := time.Duration(e.rand.Int64N(int64(capDelay) + 1))
-	return e.deps.Clock.Sleep(ctx, delay)
+	return time.Duration(e.rand.Int64N(int64(capDelay) + 1))
 }
 
 func (e *Engine) sleepPoll(ctx context.Context) error {

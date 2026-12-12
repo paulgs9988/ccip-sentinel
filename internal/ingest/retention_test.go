@@ -2,6 +2,8 @@ package ingest
 
 import (
 	"context"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,6 +92,71 @@ FROM reconciliation_runs`, cutoff).Scan(&repaired, &inconclusive, &boundary); er
 	if repaired != 1 || inconclusive != 1 || boundary != 1 {
 		t.Fatalf("kept repaired/inconclusive/boundary = %d/%d/%d, want 1/1/1",
 			repaired, inconclusive, boundary)
+	}
+}
+
+func TestPlanPruneReconciliationRunsUsesMatchedAgeIndex(t *testing.T) {
+	if os.Getenv("SENTINEL_TEST_PLANS") != "1" {
+		t.Skip("set SENTINEL_TEST_PLANS=1 to run query-plan tests")
+	}
+	h := newEngineHarness(t)
+	base := h.clock.Now().Add(-24 * time.Hour)
+	if _, err := h.pool.Exec(context.Background(), `INSERT INTO reconciliation_runs (
+chain_id, from_block, to_block, checked_at, outcome,
+logs_stored, logs_refetched, missing, extra
+)
+SELECT $1, g, g, $2::timestamptz + g * interval '1 microsecond',
+       CASE WHEN g <= 5000 THEN 'match' ELSE 'repaired' END,
+       1, 1, CASE WHEN g <= 5000 THEN 0 ELSE 1 END, 0
+FROM generate_series(1, 200000) AS g`, testChainID, base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.pool.Exec(context.Background(), `ANALYZE reconciliation_runs`); err != nil {
+		t.Fatal(err)
+	}
+	var plan string
+	if err := h.pool.QueryRow(context.Background(),
+		"EXPLAIN (FORMAT JSON) "+pruneReconciliationRunsSQL,
+		base.Add(48*time.Hour), 100,
+	).Scan(&plan); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan, "reconciliation_runs_match_age") {
+		t.Fatalf("matched-run prune plan did not use reconciliation_runs_match_age: %s", plan)
+	}
+}
+
+func TestPlanPruneOrphanedLogsUsesOrphanedAgeIndex(t *testing.T) {
+	if os.Getenv("SENTINEL_TEST_PLANS") != "1" {
+		t.Skip("set SENTINEL_TEST_PLANS=1 to run query-plan tests")
+	}
+	h := newEngineHarness(t)
+	base := h.clock.Now().Add(-24 * time.Hour)
+	if _, err := h.pool.Exec(context.Background(), `INSERT INTO raw_logs (
+chain_id, block_hash, log_index, block_number, block_time,
+tx_hash, tx_index, address, topics, data, canonical, source, ingested_at, orphaned_at
+)
+SELECT $1,
+       decode(lpad(to_hex(g), 64, '0'), 'hex'), 0, g, $2::timestamptz,
+       decode(lpad(to_hex(g), 64, '0'), 'hex'), 0,
+       decode(repeat('11', 20), 'hex'), ARRAY[decode(repeat('22', 32), 'hex')], ''::bytea,
+       g <= 495000, 'live', $2::timestamptz,
+       CASE WHEN g > 495000 THEN $2::timestamptz + (g - 495000) * interval '1 microsecond' END
+FROM generate_series(1, 500000) AS g`, testChainID, base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.pool.Exec(context.Background(), `ANALYZE raw_logs`); err != nil {
+		t.Fatal(err)
+	}
+	var plan string
+	if err := h.pool.QueryRow(context.Background(),
+		"EXPLAIN (FORMAT JSON) "+pruneOrphanedLogsSQL,
+		base.Add(48*time.Hour), 100,
+	).Scan(&plan); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan, "raw_logs_orphaned_age") {
+		t.Fatalf("orphan-log prune plan did not use raw_logs_orphaned_age: %s", plan)
 	}
 }
 
