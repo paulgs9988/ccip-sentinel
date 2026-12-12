@@ -4,10 +4,12 @@ import { MessagesPage } from "./MessagesPage";
 
 export type MessagePreset = "pending" | "delayed" | "failed";
 
-interface PresetDefinition {
+export interface PresetDefinition {
   title: string;
   description: string;
   label: string;
+  emptyTitle: string;
+  emptyDescription: string;
   states: MessageState[];
   flags: MessageFlag[];
 }
@@ -15,9 +17,11 @@ interface PresetDefinition {
 /** The named message views and their exact API filters. Stalled implies delayed under execution-delay/v1. */
 export const MESSAGE_PRESETS: Record<MessagePreset, PresetDefinition> = {
   pending: {
-    title: "Pending messages",
-    description: "Messages not yet executed: sent, source-finalized, committed, or failed.",
-    label: "Pending: sent, source finalized, committed, or failed",
+    title: "Not executed messages",
+    description: "Messages in sent, source-finalized, committed, or failed states. Failed executions are included here and also have their own Failed view.",
+    label: "Not executed: sent, source finalized, committed, or failed",
+    emptyTitle: "No not-executed messages",
+    emptyDescription: "No messages in the sent, source-finalized, committed, or failed states were found",
     states: ["sent", "source_finalized", "committed", "failed"],
     flags: [],
   },
@@ -25,6 +29,8 @@ export const MESSAGE_PRESETS: Record<MessagePreset, PresetDefinition> = {
     title: "Delayed or stalled messages",
     description: "Ready messages known to be beyond the lane's delay threshold; stalled messages are included because they are delayed too.",
     label: "Delayed, including stalled",
+    emptyTitle: "No delayed or stalled messages",
+    emptyDescription: "No messages beyond the lane's delay threshold were found",
     states: [],
     flags: ["delayed"],
   },
@@ -32,6 +38,8 @@ export const MESSAGE_PRESETS: Record<MessagePreset, PresetDefinition> = {
     title: "Failed messages",
     description: "Messages whose latest canonical execution attempt failed and has not been followed by a success.",
     label: "Failed",
+    emptyTitle: "No failed messages",
+    emptyDescription: "No messages with an unresolved failed execution were found",
     states: ["failed"],
     flags: [],
   },
@@ -40,8 +48,8 @@ export const MESSAGE_PRESETS: Record<MessagePreset, PresetDefinition> = {
 export function presetSearch(search: string, preset: MessagePreset): string {
   const definition = MESSAGE_PRESETS[preset];
   const params = new URLSearchParams(search);
-  params.delete("state");
-  params.delete("flag");
+  if (definition.states.length) params.delete("state");
+  if (definition.flags.length) params.delete("flag");
   if (params.get("sort") === "updatedAt_desc") params.delete("sort");
   for (const state of definition.states) params.append("state", state);
   for (const flag of definition.flags) params.append("flag", flag);
@@ -55,5 +63,5 @@ export function MessagePresetPage({ preset }: { preset: MessagePreset }) {
     return <Navigate replace to={{ pathname: location.pathname, search: canonical ? `?${canonical}` : "" }} />;
   }
   const definition = MESSAGE_PRESETS[preset];
-  return <MessagesPage title={definition.title} description={definition.description} fixedPreset={definition.label} />;
+  return <MessagesPage title={definition.title} description={definition.description} fixedPreset={definition} />;
 }

@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { useMessages } from "../api/queries";
 import { MESSAGE_FLAGS, MESSAGE_SORTS, MESSAGE_STATES, type MessageFlag, type MessageSort, type MessageState, type MessageSummary } from "../api/types";
-import { hasNextPage, useChainIndex, useCursorPages, useSearchState } from "../app/hooks";
+import { hasNextPage, useChainIndex, useSearchState } from "../app/hooks";
 import { PageHeader } from "../app/Page";
 import { ProvenanceBadge, Tag } from "../ui/Badge";
 import { ChainRefLabel } from "../ui/Entity";
@@ -14,6 +14,7 @@ import { StatusPill } from "../ui/StatusPill";
 import { useNow } from "../ui/clock";
 import { assessmentText } from "./shared";
 import { EmptyRows, EntityTable, type Column, type SortState } from "../ui/Table";
+import type { PresetDefinition } from "./MessagePresetPage";
 
 const SORT_LABEL: Record<MessageSort, string> = {
   sentAt_desc: "Newest sent first",
@@ -102,7 +103,7 @@ export function MessagesPage({
 }: {
   title?: string;
   description?: string;
-  fixedPreset?: string;
+  fixedPreset?: PresetDefinition;
 } = {}) {
   const search = useSearchState();
   const sourceSelector = search.get("sourceSelector");
@@ -115,10 +116,11 @@ export function MessagesPage({
   const followChanges = sort === "updatedAt_desc";
   const { list } = useChainIndex();
   const now = useNow();
-  const pages = useCursorPages(search.params.toString());
+  const cursors = search.getAll("cursor");
+  const pageCursor = cursors.at(-1);
   const messages = useMessages(
     followChanges
-      ? { sort, limit: 50, cursor: pages.cursor }
+      ? { sort, limit: 50, cursor: pageCursor }
       : {
           sourceSelector: sourceSelector || undefined,
           destSelector: destSelector || undefined,
@@ -127,14 +129,16 @@ export function MessagesPage({
           q: q || undefined,
           sort,
           limit: 50,
-          cursor: pages.cursor,
+          cursor: pageCursor,
         },
   );
   const setSort = (v: string) => {
-    if (v === "updatedAt_desc") search.setMany({ sort: v, q: "", sourceSelector: "", destSelector: "", state: [], flag: [] });
-    else search.set("sort", v === "sentAt_desc" ? "" : v);
+    if (v === "updatedAt_desc") search.setMany({ sort: v, q: "", sourceSelector: "", destSelector: "", state: [], flag: [], cursor: [] });
+    else search.setMany({ sort: v === "sentAt_desc" ? "" : v, cursor: [] });
   };
   const chainOptions = list.map((c) => ({ value: c.selector, label: c.displayName }));
+  const sortOptions = MESSAGE_SORTS.filter((v) => !fixedPreset || v !== "updatedAt_desc");
+  const laneFiltered = Boolean(sourceSelector || destSelector);
   const tableSort: SortState | undefined =
     sort === "sentAt_asc" ? { id: "sent", dir: "asc" } : sort === "sentAt_desc" ? { id: "sent", dir: "desc" } : undefined;
 
@@ -217,7 +221,7 @@ export function MessagesPage({
           label="Order"
           value={sort}
           onChange={setSort}
-          options={MESSAGE_SORTS.map((v) => ({ value: v, label: SORT_LABEL[v] }))}
+          options={sortOptions.map((v) => ({ value: v, label: SORT_LABEL[v] }))}
           allLabel={null}
         />
         {followChanges ? (
@@ -226,15 +230,29 @@ export function MessagesPage({
           </p>
         ) : (
           <>
-            <SearchBox value={q} onSubmit={(v) => search.set("q", v)} />
-            <SelectField label="Source" value={sourceSelector} onChange={(v) => search.set("sourceSelector", v)} options={chainOptions} allLabel="Any source" />
-            <SelectField label="Destination" value={destSelector} onChange={(v) => search.set("destSelector", v)} options={chainOptions} allLabel="Any destination" />
-            {fixedPreset ? <p className="muted small">Preset: {fixedPreset}. The state and flag filters are fixed for this named view.</p> : (
-              <>
-                <CheckboxGroup legend="State" options={MESSAGE_STATES.map((s) => ({ value: s, label: humanize(s) }))} values={states} onChange={(v) => search.set("state", v)} />
-                <CheckboxGroup legend="Flags" options={MESSAGE_FLAGS.map((f) => ({ value: f, label: humanize(f) }))} values={flags} onChange={(v) => search.set("flag", v)} />
-              </>
-            )}
+            <SearchBox value={q} onSubmit={(v) => search.setMany({ q: v, cursor: [] })} />
+            <SelectField label="Source" value={sourceSelector} onChange={(v) => search.setMany({ sourceSelector: v, cursor: [] })} options={chainOptions} allLabel="Any source" />
+            <SelectField label="Destination" value={destSelector} onChange={(v) => search.setMany({ destSelector: v, cursor: [] })} options={chainOptions} allLabel="Any destination" />
+            <div>
+              <CheckboxGroup
+                legend="State"
+                options={MESSAGE_STATES.map((s) => ({ value: s, label: humanize(s) }))}
+                values={states}
+                onChange={(v) => search.setMany({ state: v, cursor: [] })}
+                disabled={Boolean(fixedPreset?.states.length)}
+              />
+              {fixedPreset?.states.length ? <p className="muted small">State is fixed by the {fixedPreset.label} view.</p> : null}
+            </div>
+            <div>
+              <CheckboxGroup
+                legend="Flags"
+                options={MESSAGE_FLAGS.map((f) => ({ value: f, label: humanize(f) }))}
+                values={flags}
+                onChange={(v) => search.setMany({ flag: v, cursor: [] })}
+                disabled={Boolean(fixedPreset?.flags.length)}
+              />
+              {fixedPreset?.flags.length ? <p className="muted small">Flags are fixed by the {fixedPreset.label} view.</p> : null}
+            </div>
           </>
         )}
       </FilterBar>
@@ -258,14 +276,16 @@ export function MessagesPage({
         onRetry={() => void messages.refetch()}
         fetching={messages.isFetching && !messages.isPending}
         sort={tableSort}
-        onSortChange={(s) => search.set("sort", s.dir === "asc" ? "sentAt_asc" : "")}
+        onSortChange={(s) => search.setMany({ sort: s.dir === "asc" ? "sentAt_asc" : "", cursor: [] })}
         rowTone={(m) => (m.state === "failed" || m.flags.includes("stalled") ? "crit" : undefined)}
         pagination={{
-          page: pages.page,
-          hasPrevious: pages.hasPrevious,
+          page: cursors.length + 1,
+          hasPrevious: cursors.length > 0,
           hasNext: hasNextPage(messages.data),
-          onPrevious: pages.previous,
-          onNext: () => pages.next(messages.data?.nextCursor),
+          onPrevious: () => search.set("cursor", cursors.slice(0, -1)),
+          onNext: () => {
+            if (messages.data?.nextCursor !== null && messages.data?.nextCursor !== undefined) search.set("cursor", [...cursors, messages.data.nextCursor]);
+          },
         }}
         empty={
           <EmptyRows
@@ -273,7 +293,7 @@ export function MessagesPage({
               hasNextPage(messages.data)
                 ? "No matching messages on this page"
                 : search.active
-                  ? "No messages match these filters"
+                ? fixedPreset?.emptyTitle ?? "No messages match these filters"
                   : "No messages yet"
             }
             action={
@@ -286,8 +306,10 @@ export function MessagesPage({
           >
             {hasNextPage(messages.data)
               ? "The server examined part of the list and found none here; more remain. Use Next to continue."
-              : search.active
-                ? "Try a wider lane or state selection."
+              : fixedPreset
+                ? `${fixedPreset.emptyDescription}${laneFiltered ? " on the selected lane." : "."}`
+                : search.active
+                  ? "Try a wider lane or state selection."
                 : "Messages appear once a lane sends one."}
           </EmptyRows>
         }

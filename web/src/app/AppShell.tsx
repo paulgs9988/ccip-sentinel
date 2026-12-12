@@ -1,4 +1,4 @@
-import { NavLink, Outlet, useLocation } from "react-router";
+import { Link, Outlet, useLocation } from "react-router";
 import { config } from "../config";
 import { MockApiMarker } from "../ui/Badge";
 import { ErrorBoundary } from "../ui/States";
@@ -10,6 +10,10 @@ import { StreamIndicator } from "./StreamIndicator";
 const GROUPS: (NavGroup | null)[] = [null, "Activity", "Infrastructure"];
 
 function Nav() {
+  const { pathname } = useLocation();
+  const current = appRoutes
+    .filter((route) => route.nav && (route.path === "" ? pathname === "/" : pathname === `/${route.path}` || pathname.startsWith(`/${route.path}/`)))
+    .sort((a, b) => b.path.length - a.path.length)[0]?.path;
   return (
     <nav className="nav" aria-label="Main">
       {GROUPS.map((group) => {
@@ -20,9 +24,9 @@ function Nav() {
             <ul className="nav__list">
               {items.map((r) => (
                 <li key={r.path}>
-                  <NavLink to={`/${r.path}`} end={r.path === ""} className="nav__link">
+                  <Link to={`/${r.path}`} aria-current={r.path === current ? "page" : undefined} className={`nav__link${r.path === current ? " active" : ""}`}>
                     {r.nav?.label}
-                  </NavLink>
+                  </Link>
                 </li>
               ))}
             </ul>

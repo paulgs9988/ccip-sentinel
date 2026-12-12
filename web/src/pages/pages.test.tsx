@@ -40,6 +40,42 @@ describe("Overview", () => {
       "/messages",
     );
   });
+
+  it("links every overview message count to its exact filter", async () => {
+    renderApp("/");
+    const totals = await screen.findByRole("region", { name: "Totals" }, T);
+    const expected = new Map([
+      ["Messages", "/messages"],
+      ["Not executed", "/messages/pending?state=sent&state=source_finalized&state=committed&state=failed"],
+      ["Failed", "/messages/failed?state=failed"],
+      ["Delayed", "/messages/delayed?flag=delayed"],
+      ["Stalled", "/messages?flag=stalled"],
+    ]);
+    for (const [label, href] of expected) {
+      const item = within(totals).getByText(label, { selector: "dt" }).closest(".headline__item")!;
+      expect(within(item as HTMLElement).getByRole("link")).toHaveAttribute("href", href);
+    }
+  });
+
+  it("opens the stalled card with only flag=stalled and lets the user remove it", async () => {
+    const user = userEvent.setup();
+    let requestUrl: URL | undefined;
+    server.use(http.get("*/api/v1/messages", ({ request }) => {
+      requestUrl = new URL(request.url);
+      return HttpResponse.json({ items: [], nextCursor: null });
+    }));
+    const { router } = renderApp("/");
+    const totals = await screen.findByRole("region", { name: "Totals" }, T);
+    const item = within(totals).getByText("Stalled", { selector: "dt" }).closest(".headline__item")!;
+    await user.click(within(item as HTMLElement).getByRole("link"));
+    await waitFor(() => expect(requestUrl?.searchParams.getAll("flag")).toEqual(["stalled"]), T);
+    expect(requestUrl!.searchParams.has("state")).toBe(false);
+    expect(router.state.location.pathname).toBe("/messages");
+    const stalled = screen.getByRole("checkbox", { name: "Stalled" });
+    expect(stalled).toBeChecked();
+    await user.click(stalled);
+    await waitFor(() => expect(router.state.location.search).toBe(""), T);
+  });
 });
 
 describe("Overview aggregate data mode", () => {

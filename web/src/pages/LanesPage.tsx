@@ -6,15 +6,14 @@ import { PageHeader } from "../app/Page";
 import { ProvenanceBadge, Tag } from "../ui/Badge";
 import { Panel } from "../ui/Card";
 import { ChainRefLabel, EntityHeader } from "../ui/Entity";
-import { formatDuration, formatInt } from "../ui/format";
+import { formatAbsolute, formatDuration, formatInt } from "../ui/format";
 import { CopyableHash } from "../ui/Hash";
 import { KeyValueList } from "../ui/KeyValue";
 import { RelativeTime } from "../ui/RelativeTime";
 import { Empty, ErrorState, Loading } from "../ui/States";
 import { DataTable, EmptyRows, EntityTable, type Column } from "../ui/Table";
 import { LaneStatusCell, laneHealth } from "./LaneStatus";
-
-const PENDING_STATES = "state=sent&state=source_finalized&state=committed&state=failed";
+import { MESSAGE_PRESETS, presetSearch, type MessagePreset } from "./MessagePresetPage";
 
 function laneLabel(lane: Lane) {
   return (
@@ -101,7 +100,7 @@ function unreadReason(ramp: Ramp): string {
   if (!ramp.supported) return `The ramp is unsupported (${(ramp.unsupportedReason ?? "unknown reason").replaceAll("_", " ")}).`;
   if (!ramp.confirmed) return "The ramp is not confirmed at a final block yet.";
   if (!ramp.active) return "The Router no longer names this ramp for the lane.";
-  return "The service did not report a status reading for this ramp.";
+  return "No status reading was reported. The remote chain may not be watched, the pair may be inactive or unconfirmed, or the contracts may not have been readable.";
 }
 
 function gateRows(ramp: Ramp, role: "OnRamp" | "OffRamp"): GateRow[] {
@@ -115,7 +114,7 @@ function GateValue({ row, reason }: { row: GateRow; reason: string }) {
   if (row.value === null) return <span className="stack-tight"><Tag tone="warn">Unknown</Tag><span className="small">{reason}</span></span>;
   const blocks = row.value === row.blocksWhen;
   const label = row.name === "enabled" || row.name === "feeQuoterEnabled" ? (row.value ? "Enabled" : "Disabled") : row.value ? "Cursed" : "Not cursed";
-  return <Tag tone={blocks ? "crit" : "ok"}>{label}</Tag>;
+  return <span aria-label={`${label}; ${blocks ? "blocks lane" : "does not block lane"}`}><Tag tone={blocks ? "crit" : "ok"}>{label}</Tag></span>;
 }
 
 function RampGates({ ramp, role }: { ramp: Ramp; role: "OnRamp" | "OffRamp" }) {
@@ -128,7 +127,10 @@ function RampGates({ ramp, role }: { ramp: Ramp; role: "OnRamp" | "OffRamp" }) {
       id: "read",
       header: "Read at",
       cell: () => status?.blockNumber !== null && status?.blockNumber !== undefined ? (
-        <span className="stack-tight"><span>Block <span className="num">{String(status.blockNumber)}</span></span>{status.checkedAt ? <RelativeTime iso={status.checkedAt} focusable /> : <span className="muted">Time not reported</span>}</span>
+        <span className="stack-tight">
+          <span>Block <span className="num">{String(status.blockNumber)}</span></span>
+          {status.checkedAt ? <><RelativeTime iso={status.checkedAt} focusable /><span className="muted small">{formatAbsolute(status.checkedAt)}</span></> : <span className="muted">Time not reported</span>}
+        </span>
       ) : <span className="muted">Never read</span>,
     },
   ];
@@ -157,20 +159,20 @@ function LaneThresholds({ lane, rules }: { lane: Lane; rules: AlertRule[] }) {
   const failed = rules.find((r) => r.kind === "executions_failed");
   const commit = rules.find((r) => r.kind === "commit_unexecuted");
   const entries = [
-    ["Delayed after", effectiveThreshold(delayed, "delayedAfter", lane.id), "A ready message is flagged delayed after this long without execution."],
-    ["Stalled after", effectiveThreshold(delayed, "stalledAfter", lane.id), "A ready message is flagged stalled after this long without execution."],
-    ["Delay lookback", effectiveThreshold(delayed, "delayedLookback", lane.id), "The delayed-message rule evaluates ready messages no older than this."],
-    ["Failure age", effectiveThreshold(failed, "failedAfter", lane.id), "A failed execution must remain unfollowed for this long before its rule finds it."],
-    ["Failure lookback", effectiveThreshold(failed, "failedLookback", lane.id), "The failed-execution rule evaluates failures no older than this."],
-    ["Commit execution budget", effectiveThreshold(commit, "commitExecutionBudget", lane.id), "A 1.6 committed sequence is allowed this long for an execution attempt."],
-    ["Commit lookback", effectiveThreshold(commit, "commitLookback", lane.id), "The unexecuted-commit rule evaluates roots no older than this."],
+    ["Delayed after", effectiveThreshold(delayed, "delayedAfter", lane.id), delayed, "A ready message is flagged delayed after this long without execution."],
+    ["Stalled after", effectiveThreshold(delayed, "stalledAfter", lane.id), delayed, "A ready message is flagged stalled after this long without execution."],
+    ["Delay lookback", effectiveThreshold(delayed, "delayedLookback", lane.id), delayed, "The delayed-message rule evaluates ready messages no older than this."],
+    ["Failure age", effectiveThreshold(failed, "failedAfter", lane.id), failed, "A failed execution must remain unfollowed for this long before its rule finds it."],
+    ["Failure lookback", effectiveThreshold(failed, "failedLookback", lane.id), failed, "The failed-execution rule evaluates failures no older than this."],
+    ["Commit execution budget", effectiveThreshold(commit, "commitExecutionBudget", lane.id), commit, "A 1.6 committed sequence is allowed this long for an execution attempt."],
+    ["Commit lookback", effectiveThreshold(commit, "commitLookback", lane.id), commit, "The unexecuted-commit rule evaluates roots no older than this."],
   ] as const;
   return (
     <KeyValueList
       columns={2}
-      items={entries.map(([label, threshold, hint]) => ({
+      items={entries.map(([label, threshold, rule, hint]) => ({
         label,
-        value: threshold ? formatDuration(threshold.seconds) : <span className="muted">Not reported</span>,
+        value: threshold ? <span className="cluster"><span>{formatDuration(threshold.seconds)}</span>{rule?.enabled === false ? <Tag tone="neutral">Rule disabled; not applied</Tag> : null}</span> : <span className="muted">Not reported</span>,
         hint: <>{hint}{threshold?.laneId ? " Lane override." : ""}</>,
       }))}
     />
@@ -183,16 +185,16 @@ export function LaneDetailPage() {
   const alertRules = useAlertRules();
   const lane = lanes.data?.items.find((l) => l.id === laneId);
   useDocumentTitle(lane ? `Lane ${lane.id}` : "Lane");
-  if (lanes.isPending || alertRules.isPending) return <Loading label="Loading lane" />;
+  if (lanes.isPending) return <Loading label="Loading lane" />;
   if (lanes.isError) return <ErrorState error={lanes.error} onRetry={() => void lanes.refetch()} context="Lane" />;
-  if (alertRules.isError) return <ErrorState error={alertRules.error} onRetry={() => void alertRules.refetch()} context="Lane thresholds" />;
   if (!lane) return <Empty title="Lane not found">No lane with id <code className="code">{laneId}</code> was returned by the service.</Empty>;
   const laneQuery = `sourceSelector=${lane.source.selector}&destSelector=${lane.dest.selector}`;
+  const presetLink = (preset: MessagePreset) => `/messages/${preset}?${presetSearch(laneQuery, preset)}`;
   const links: [string, string][] = [
     ["All", `/messages?${laneQuery}`],
-    ["Pending", `/messages/pending?${laneQuery}&${PENDING_STATES}`],
-    ["Delayed or stalled", `/messages/delayed?${laneQuery}&flag=delayed`],
-    ["Failed", `/messages/failed?${laneQuery}&state=failed`],
+    ["Not executed", presetLink("pending")],
+    [MESSAGE_PRESETS.delayed.title.replace(" messages", ""), presetLink("delayed")],
+    [MESSAGE_PRESETS.failed.title.replace(" messages", ""), presetLink("failed")],
   ];
   return (
     <>
@@ -213,7 +215,9 @@ export function LaneDetailPage() {
             { label: "End-to-end p95", value: formatDuration(lane.counts.endToEnd?.p95) },
           ]} />
         </Panel>
-        <Panel title="Thresholds in effect"><LaneThresholds lane={lane} rules={alertRules.data.rules} /></Panel>
+        <Panel title="Thresholds in effect">
+          {alertRules.isPending ? <Loading label="Loading lane thresholds" /> : alertRules.isError ? <ErrorState error={alertRules.error} onRetry={() => void alertRules.refetch()} context="Lane thresholds" /> : <LaneThresholds lane={lane} rules={alertRules.data.rules} />}
+        </Panel>
       </div>
       {lane.onRamps.map((r) => <RampGates key={`on-${r.address}`} ramp={r} role="OnRamp" />)}
       {lane.offRamps.map((r) => <RampGates key={`off-${r.address}`} ramp={r} role="OffRamp" />)}

@@ -1,7 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 import { server, testFixtures } from "../mocks/server";
-import { fetchAllLanes } from "./queries";
+import { fetchAllLanes, MAX_LANE_PAGES } from "./queries";
 
 const lane = testFixtures().lanes[0]!;
 
@@ -43,6 +43,16 @@ describe("fetchAllLanes", () => {
     );
     await expect(fetchAllLanes()).rejects.toThrow(/repeated the cursor p2/);
     expect(requests).toBe(4);
+  });
+
+  it("fails after the named lane-page safety bound", async () => {
+    let requests = 0;
+    serveLanes(
+      (cursor) => `p${cursor === null ? 1 : Number(cursor.slice(1)) + 1}`,
+      () => (requests += 1),
+    );
+    await expect(fetchAllLanes()).rejects.toThrow(`safety limit of ${MAX_LANE_PAGES} pages`);
+    expect(requests).toBe(MAX_LANE_PAGES);
   });
 
   it("stops paging when its signal is aborted", async () => {

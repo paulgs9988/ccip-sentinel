@@ -122,15 +122,17 @@ export function useIncident(id: string) {
 }
 
 /**
- * Pages through every lane, following nextCursor until it is null (ARCHITECTURE.md 28.1); the number of pages has no
- * bound of its own. A server that hands out a cursor it has handed out before would never reach null, so a repeated
- * cursor is an error. An aborted signal stops the paging between pages and cancels the request in flight.
+ * Pages through every lane, following nextCursor until it is null (ARCHITECTURE.md 28.1). A repeated cursor or a
+ * response beyond the defensive page bound is an error. An aborted signal stops paging between pages and cancels
+ * the request in flight.
  */
+export const MAX_LANE_PAGES = 250;
+
 export async function fetchAllLanes(signal?: AbortSignal): Promise<{ items: Lane[] }> {
   const items: Lane[] = [];
   const seen = new Set<string>();
   let cursor: string | null = null;
-  for (;;) {
+  for (let page = 0; page < MAX_LANE_PAGES; page += 1) {
     signal?.throwIfAborted();
     const query: QueryParams<"listLanes"> = cursor === null ? { limit: 200 } : { limit: 200, cursor };
     const body = await unwrap(api().GET("/api/v1/lanes", { params: { query }, signal }));
@@ -140,6 +142,7 @@ export async function fetchAllLanes(signal?: AbortSignal): Promise<{ items: Lane
     if (seen.has(cursor)) throw new Error(`The list of lanes repeated the cursor ${cursor}, so it would never end.`);
     seen.add(cursor);
   }
+  throw new Error(`The list of lanes exceeded the safety limit of ${MAX_LANE_PAGES} pages.`);
 }
 
 export function useLanes() {

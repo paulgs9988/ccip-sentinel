@@ -64,7 +64,7 @@ function Thresholds({ rule }: { rule: AlertRule }) {
     <ul className="plain-list stack-tight">
       {rule.thresholds.map((t, i) => (
         <li key={`${t.name}-${t.laneId ?? t.chainSelector ?? "default"}-${i}`}>
-          <code className="code">{t.name}</code>: <strong>{formatDuration(t.seconds)}</strong> <span className="muted">(<ThresholdScope threshold={t} />)</span>
+          <code className="code">{t.name}</code>: <strong>{t.name === "headStallAfter" && t.seconds === 0 ? "Off" : formatDuration(t.seconds)}</strong> <span className="muted">(<ThresholdScope threshold={t} />)</span>
           {t.name === "headStallAfter" && t.seconds === 0 ? <Tag tone="neutral">Off for this chain</Tag> : null}
         </li>
       ))}
@@ -96,7 +96,7 @@ export function AlertRulesPage() {
   ];
   return (
     <>
-      <PageHeader title="Alert rules" description="The rules this service evaluates, their configured thresholds and severities, and the channels that deliver incident transitions. Configuration is read-only here." />
+      <PageHeader title="Alert rules" description="The rules this service evaluates, their configured thresholds and built-in severities, and the channels that deliver incident transitions. Severity is fixed by rule kind. Configuration is read-only here." />
       <Panel title="Evaluated rules" flush>
         <DataTable
           label="Alert rules"

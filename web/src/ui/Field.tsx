@@ -39,14 +39,16 @@ export function CheckboxGroup({
   options,
   values,
   onChange,
+  disabled = false,
 }: {
   legend: string;
   options: Option[];
   values: string[];
   onChange: (values: string[]) => void;
+  disabled?: boolean;
 }) {
   return (
-    <fieldset className="field field--group">
+    <fieldset className="field field--group" disabled={disabled}>
       <legend className="field__label">{legend}</legend>
       <div className="chips">
         {options.map((o) => {

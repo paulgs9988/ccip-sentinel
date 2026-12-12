@@ -2,7 +2,6 @@ import type { Lane, Ramp } from "../api/types";
 import { ProvenanceBadge, Tag, type Tone } from "../ui/Badge";
 import { CopyableHash } from "../ui/Hash";
 import { RelativeTime } from "../ui/RelativeTime";
-import { formatInt } from "../ui/format";
 
 type SideStatus = NonNullable<Ramp["status"]>;
 
@@ -67,7 +66,7 @@ function SideDetail({ s, role }: { s: SideStatus; role: "OnRamp" | "OffRamp" }) 
         {s.blockNumber !== null ? (
           <>
             {" "}
-            Read at block <span className="num">{formatInt(s.blockNumber)}</span>
+            Read at block <span className="num">{String(s.blockNumber)}</span>
             {s.checkedAt ? (
               <>
                 , <RelativeTime iso={s.checkedAt} />

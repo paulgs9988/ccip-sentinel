@@ -1,12 +1,12 @@
 import type { ReactNode } from "react";
 import type { RouteObject } from "react-router";
+import { AlertRulesPage } from "../pages/AlertRulesPage";
 import { ChainDetailPage } from "../pages/ChainDetailPage";
 import { ChainsPage } from "../pages/ChainsPage";
 import { IncidentDetailPage } from "../pages/IncidentDetailPage";
 import { IncidentsPage } from "../pages/IncidentsPage";
 import { LatencyPage } from "../pages/LatencyPage";
 import { LanesPage, LaneDetailPage } from "../pages/LanesPage";
-import { AlertRulesPage } from "../pages/AlertRulesPage";
 import { MessageDetailPage } from "../pages/MessageDetailPage";
 import { MessagePresetPage } from "../pages/MessagePresetPage";
 import { MessagesPage } from "../pages/MessagesPage";
@@ -35,7 +35,7 @@ export interface AppRoute {
 export const appRoutes: AppRoute[] = [
   { path: "", title: "Overview", element: <OverviewPage />, nav: { group: null, label: "Overview" }, kind: "list" },
   { path: "messages", title: "Messages", element: <MessagesPage />, nav: { group: "Activity", label: "Messages" }, kind: "list" },
-  { path: "messages/pending", title: "Pending messages", element: <MessagePresetPage preset="pending" />, nav: { group: "Activity", label: "Pending" }, kind: "list" },
+  { path: "messages/pending", title: "Not executed messages", element: <MessagePresetPage preset="pending" />, nav: { group: "Activity", label: "Not executed" }, kind: "list" },
   { path: "messages/delayed", title: "Delayed or stalled messages", element: <MessagePresetPage preset="delayed" />, nav: { group: "Activity", label: "Delayed or stalled" }, kind: "list" },
   { path: "messages/failed", title: "Failed messages", element: <MessagePresetPage preset="failed" />, nav: { group: "Activity", label: "Failed" }, kind: "list" },
   { path: "messages/:messageId", title: "Message", element: <MessageDetailPage />, kind: "detail" },
@@ -43,8 +43,8 @@ export const appRoutes: AppRoute[] = [
   { path: "lanes/:laneId", title: "Lane", element: <LaneDetailPage />, kind: "detail" },
   { path: "latency", title: "Latency", element: <LatencyPage />, nav: { group: "Activity", label: "Latency" }, kind: "list" },
   { path: "incidents", title: "Incidents", element: <IncidentsPage />, nav: { group: "Activity", label: "Incidents" }, kind: "list" },
-  { path: "alerts/rules", title: "Alert rules", element: <AlertRulesPage />, nav: { group: "Activity", label: "Alert rules" }, kind: "list", chainData: false },
   { path: "incidents/:incidentId", title: "Incident", element: <IncidentDetailPage />, kind: "detail" },
+  { path: "alerts/rules", title: "Alert rules", element: <AlertRulesPage />, nav: { group: "Activity", label: "Alert rules" }, kind: "list", chainData: false },
   { path: "chains", title: "Chains", element: <ChainsPage />, nav: { group: "Infrastructure", label: "Chains" }, kind: "list" },
   { path: "chains/:chainSelector", title: "Chain", element: <ChainDetailPage />, kind: "detail" },
   { path: "providers", title: "Providers", element: <ProvidersPage />, nav: { group: "Infrastructure", label: "Providers" }, kind: "list" },
