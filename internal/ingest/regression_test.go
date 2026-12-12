@@ -1,8 +1,10 @@
 package ingest
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -206,8 +208,11 @@ func TestHaltedRangeRollsBackBeforeItResumes(t *testing.T) {
 	oldBlockTwo := h.chain.CanonicalLogs(testFilter, 2, 2)[0]
 	mineLogs(h.chain, 2, 0xA4)
 
-	sink := &failThenSink{}
-	sink.remaining.Store(2)
+	sink := &selectiveFailureSink{
+		kind:  core.KindUnknown,
+		match: func(change core.Change) bool { return change.Batch != nil },
+	}
+	sink.remaining.Store(100)
 	engine := h.newEngine(t, sink, func(config *Config) {
 		config.PoisonAttempts = 2
 		config.HaltedRetryInterval = time.Second
@@ -227,8 +232,25 @@ func TestHaltedRangeRollsBackBeforeItResumes(t *testing.T) {
 		[]testkit.LogSpec{{Address: testAddress, Topics: []core.Hash{testTopic}, Data: []byte{0xA5, 1}}},
 		[]testkit.LogSpec{{Address: testAddress, Topics: []core.Hash{testTopic}, Data: []byte{0xA5, 2}}},
 	)
-	sink.remaining.Store(-1)
-	for range 4 {
+	for range 2 {
+		h.clock.Advance(2 * time.Second)
+		awaitWaiter(t, h.clock)
+	}
+	awaitCursorStatus(t, h, "halted", "range_failed")
+	var haltedNext, open int
+	if err := h.pool.QueryRow(context.Background(), `SELECT next_block FROM ingest_cursors
+WHERE chain_id = $1 AND stream = 'live'`, testChainID).Scan(&haltedNext); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM incidents
+WHERE kind = 'chain_halted' AND status = 'open'`).Scan(&open); err != nil {
+		t.Fatal(err)
+	}
+	if haltedNext != 2 || open != 1 {
+		t.Fatalf("rollback changed halt: next/open = %d/%d, want 2/1", haltedNext, open)
+	}
+	sink.remaining.Store(0)
+	for range 3 {
 		h.clock.Advance(2 * time.Second)
 		awaitWaiter(t, h.clock)
 	}
@@ -385,7 +407,7 @@ func TestReadFailuresPauseBeforeRetry(t *testing.T) {
 	}
 }
 
-func TestStatementTimeoutPoisonsOnlyAtOneBlock(t *testing.T) {
+func TestStatementTimeoutSpanReductionWaitsAndPoisonsOnlyAtOneBlock(t *testing.T) {
 	h := newEngineHarness(t)
 	mineLogs(h.chain, 4, 0xA8)
 	// store.IsStatementTimeout examines the PostgreSQL cause, so use a
@@ -411,15 +433,19 @@ WHERE chain_id = $1 AND stream = 'live'`, testChainID).Scan(&status); err != nil
 		cancel()
 		t.Fatalf("statement timeout halted before span one: %s", status)
 	}
-	var spans []uint64
-	for _, call := range h.upstream.Calls() {
-		if call.Method == testkit.MethodLogs {
-			spans = append(spans, call.To-call.From+1)
+	for _, want := range [][]uint64{{4, 2}, {4, 2, 1}} {
+		h.clock.Advance(time.Second)
+		awaitWaiter(t, h.clock)
+		var spans []uint64
+		for _, call := range h.upstream.Calls() {
+			if call.Method == testkit.MethodLogs {
+				spans = append(spans, call.To-call.From+1)
+			}
 		}
-	}
-	if !slices.Equal(spans[:min(len(spans), 3)], []uint64{4, 2, 1}) {
-		cancel()
-		t.Fatalf("timeout spans = %v, want prefix [4 2 1]", spans)
+		if !slices.Equal(spans, want) {
+			cancel()
+			t.Fatalf("timeout spans after pause = %v, want %v", spans, want)
+		}
 	}
 	h.clock.Advance(time.Second)
 	awaitCursorStatus(t, h, "halted", "range_failed")
@@ -433,6 +459,203 @@ WHERE chain_id = $1`, testChainID).Scan(&chainStatus); err != nil {
 	if chainStatus != core.ChainHalted {
 		cancel()
 		t.Fatalf("chain status after poison halt = %s, want halted", chainStatus)
+	}
+	cancel()
+	stopRun(t, func() {}, done)
+}
+
+func TestRangeHaltSurvivesPositionOnlySuccess(t *testing.T) {
+	h := newEngineHarness(t)
+	mineLogs(h.chain, 2, 0xC0)
+	setup := h.newEngine(t, databaseSink{}, nil)
+	lease := h.acquire(t, "position-halt-setup")
+	cancel, done := runToWait(t, setup, h.clock, lease, testFilter)
+	stopRun(t, cancel, done)
+	if err := h.leases.Release(context.Background(), lease); err != nil {
+		t.Fatal(err)
+	}
+
+	mineLogs(h.chain, 1, 0xC1)
+	sink := &selectiveFailureSink{
+		kind:  core.KindUnknown,
+		match: func(change core.Change) bool { return change.Batch != nil },
+	}
+	sink.remaining.Store(100)
+	engine := h.newEngine(t, sink, func(config *Config) {
+		config.PoisonAttempts = 1
+		config.HaltedRetryInterval = time.Second
+		config.InitialSpan = 1
+		config.MaxSpan = 1
+	})
+	lease = h.acquire(t, "position-halt-run")
+	ctx, cancel := context.WithCancel(context.Background())
+	doneChannel := make(chan error, 1)
+	go func() { doneChannel <- engine.Run(ctx, lease, testFilter) }()
+	awaitCursorStatus(t, h, "halted", "range_failed")
+	var incidentID int64
+	if err := h.pool.QueryRow(context.Background(), `SELECT id FROM incidents
+WHERE kind = 'chain_halted' AND status = 'open'`).Scan(&incidentID); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+
+	h.upstream.Lag(1)
+	h.clock.Advance(2 * time.Second)
+	awaitWaiter(t, h.clock)
+	awaitCursorStatus(t, h, "halted", "range_failed")
+	var gotID int64
+	var open, total int
+	if err := h.pool.QueryRow(context.Background(), `SELECT
+count(*) FILTER (WHERE status = 'open'), count(*), min(id)
+FROM incidents WHERE kind = 'chain_halted'`).Scan(&open, &total, &gotID); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	if open != 1 || total != 1 || gotID != incidentID {
+		cancel()
+		t.Fatalf("position success changed incident: id/open/total = %d/%d/%d, want %d/1/1",
+			gotID, open, total, incidentID)
+	}
+	var chainStatus core.ChainStatus
+	if err := h.pool.QueryRow(context.Background(), `SELECT status FROM chain_state
+WHERE chain_id = $1`, testChainID).Scan(&chainStatus); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	if chainStatus != core.ChainHalted {
+		cancel()
+		t.Fatalf("position success changed halted chain status to %s", chainStatus)
+	}
+
+	h.upstream.Lag(0)
+	sink.remaining.Store(0)
+	for range 2 {
+		h.clock.Advance(2 * time.Second)
+		awaitWaiter(t, h.clock)
+	}
+	driveUntilNext(t, h.pool, h.clock, 4)
+	awaitCursorStatus(t, h, "active", "")
+	if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM incidents
+WHERE kind = 'chain_halted' AND id = $1 AND status = 'resolved'`, incidentID).Scan(&total); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	if total != 1 {
+		cancel()
+		t.Fatal("the successful range did not resolve the original incident")
+	}
+	cancel()
+	stopRun(t, func() {}, doneChannel)
+}
+
+func TestFailureAccountingBySourceAndKind(t *testing.T) {
+	engine := &Engine{}
+	kinds := []core.ErrorKind{
+		core.KindUnknown,
+		core.KindTransient,
+		core.KindRateLimited,
+		core.KindCanceled,
+		core.KindNotFound,
+		core.KindInconsistent,
+		core.KindUnsupported,
+		core.KindRangeTooLarge,
+		core.KindResponseTooLarge,
+		core.KindInvalidRequest,
+		core.KindFatal,
+	}
+	for _, source := range []cycleFailureSource{failureAuxiliary, failureRangeRead, failureRangeWrite} {
+		for _, kind := range kinds {
+			err := core.E(kind, "test.failure", errors.New("injected"))
+			want := source != failureAuxiliary &&
+				kind != core.KindTransient && kind != core.KindRateLimited && kind != core.KindCanceled
+			if source == failureRangeRead && (kind == core.KindNotFound || kind == core.KindInconsistent ||
+				kind == core.KindUnsupported || kind == core.KindRangeTooLarge) {
+				want = false
+			}
+			if got := engine.countsAgainstRange(source, err); got != want {
+				t.Errorf("source %d kind %s counts = %t, want %t", source, kind, got, want)
+			}
+		}
+	}
+	timeout := &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}
+	for _, source := range []cycleFailureSource{failureAuxiliary, failureRangeRead, failureRangeWrite} {
+		if got, want := engine.countsAgainstRange(source, timeout), source == failureRangeWrite; got != want {
+			t.Errorf("source %d statement timeout counts = %t, want %t", source, got, want)
+		}
+	}
+}
+
+func TestObservationUnknownNeverPoisonsAndDegrades(t *testing.T) {
+	h := newEngineHarness(t)
+	mineLogs(h.chain, 2, 0xC2)
+	setup := h.newEngine(t, databaseSink{}, nil)
+	lease := h.acquire(t, "unknown-observe-setup")
+	cancel, done := runToWait(t, setup, h.clock, lease, testFilter)
+	stopRun(t, cancel, done)
+	if err := h.leases.Release(context.Background(), lease); err != nil {
+		t.Fatal(err)
+	}
+	h.upstream.Fail(testkit.MethodHeaderByTag,
+		core.E(core.KindUnknown, "test.observe", errors.New("injected")), 200)
+	engine := h.newEngine(t, databaseSink{}, func(config *Config) {
+		config.PoisonAttempts = 1
+		config.DegradedAfter = time.Millisecond
+	})
+	lease = h.acquire(t, "unknown-observe-run")
+	ctx, cancel := context.WithCancel(context.Background())
+	doneChannel := make(chan error, 1)
+	go func() { doneChannel <- engine.Run(ctx, lease, testFilter) }()
+	awaitWaiter(t, h.clock)
+	for range 2 {
+		h.clock.Advance(time.Second)
+		awaitWaiter(t, h.clock)
+	}
+	assertRunActive(t, doneChannel)
+	var cursorStatus, haltKind string
+	var chainStatus core.ChainStatus
+	if err := h.pool.QueryRow(context.Background(), `SELECT status, COALESCE(halt_kind, '')
+FROM ingest_cursors WHERE chain_id = $1 AND stream = 'live'`, testChainID).Scan(&cursorStatus, &haltKind); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	if err := h.pool.QueryRow(context.Background(), `SELECT status FROM chain_state
+WHERE chain_id = $1`, testChainID).Scan(&chainStatus); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	if cursorStatus != "active" || haltKind != "" || chainStatus != core.ChainDegraded {
+		cancel()
+		t.Fatalf("persistent unknown observation produced cursor %s/%s and chain %s",
+			cursorStatus, haltKind, chainStatus)
+	}
+	cancel()
+	stopRun(t, func() {}, doneChannel)
+}
+
+func TestSinkNotFoundPoisonsRange(t *testing.T) {
+	h := newEngineHarness(t)
+	mineLogs(h.chain, 1, 0xC3)
+	sink := &selectiveFailureSink{
+		kind:  core.KindNotFound,
+		match: func(change core.Change) bool { return change.Batch != nil },
+	}
+	sink.remaining.Store(100)
+	engine := h.newEngine(t, sink, func(config *Config) {
+		config.PoisonAttempts = 2
+		config.InitialSpan = 1
+		config.MaxSpan = 1
+	})
+	lease := h.acquire(t, "sink-not-found")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- engine.Run(ctx, lease, testFilter) }()
+	awaitWaiter(t, h.clock)
+	h.clock.Advance(time.Second)
+	awaitCursorStatus(t, h, "halted", "range_failed")
+	assertRunActive(t, done)
+	if sink.failures.Load() != 2 {
+		cancel()
+		t.Fatalf("sink failures before halt = %d, want 2", sink.failures.Load())
 	}
 	cancel()
 	stopRun(t, func() {}, done)
@@ -717,6 +940,263 @@ WHERE chain_id = $1 AND stream = 'live'`, testChainID).Scan(&status); err != nil
 	}
 }
 
+func TestSecondOpinionPassingFailuresAreBoundedPerCycle(t *testing.T) {
+	t.Run("persistent failures release pins and degrade", func(t *testing.T) {
+		h := newEngineHarness(t)
+		h.useTagFinality(t)
+		mineLogs(h.chain, 6, 0xC4)
+		h.chain.SetFinalized(6)
+		second := h.chain.Client()
+		second.Freeze()
+		h.pinner = testkit.NewPinner(h.upstream, second)
+		engine := h.newEngine(t, databaseSink{}, func(config *Config) {
+			config.InitialSpan = 6
+			config.MaxSpan = 6
+			config.DegradedAfter = time.Millisecond
+		})
+		lease := h.acquire(t, "second-bounded")
+		cancel, done := runToWait(t, engine, h.clock, lease, testFilter)
+		defer stopRun(t, cancel, done)
+		second.Fail(testkit.MethodHeaderByTag,
+			core.E(core.KindTransient, "test.observe", errors.New("injected")), 200)
+		h.chain.ReorgFinalized(2,
+			[]testkit.LogSpec{{Address: testAddress, Topics: []core.Hash{testTopic}, Data: []byte{0xC5, 0}}},
+			[]testkit.LogSpec{{Address: testAddress, Topics: []core.Hash{testTopic}, Data: []byte{0xC5, 1}}},
+		)
+		h.clock.Advance(2 * time.Second)
+		for attempt := 1; attempt <= secondOpinionAttempts; attempt++ {
+			awaitWaiter(t, h.clock)
+			calls := countHeaderCalls(second.Calls())
+			if calls != attempt {
+				t.Fatalf("second-provider observations at attempt %d = %d", attempt, calls)
+			}
+			if attempt < secondOpinionAttempts {
+				h.clock.Advance(time.Second)
+			}
+		}
+		if h.pinner.PinsActive() != 0 {
+			t.Fatalf("pins active after bounded opinion failures = %d, want 0", h.pinner.PinsActive())
+		}
+		h.clock.Advance(time.Second)
+		awaitWaiter(t, h.clock)
+		var chainStatus core.ChainStatus
+		var cursorStatus string
+		if err := h.pool.QueryRow(context.Background(), `SELECT status FROM chain_state
+WHERE chain_id = $1`, testChainID).Scan(&chainStatus); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.pool.QueryRow(context.Background(), `SELECT status FROM ingest_cursors
+WHERE chain_id = $1 AND stream = 'live'`, testChainID).Scan(&cursorStatus); err != nil {
+			t.Fatal(err)
+		}
+		if chainStatus != core.ChainDegraded || cursorStatus != "active" {
+			t.Fatalf("bounded opinion failures produced chain/cursor %s/%s, want degraded/active",
+				chainStatus, cursorStatus)
+		}
+		if got := h.pinner.Distrusted(); len(got) != 0 {
+			t.Fatalf("passing opinion failures distrusted providers: %v", got)
+		}
+	})
+
+	t.Run("provider recovery settles the contradiction", func(t *testing.T) {
+		h := newEngineHarness(t)
+		h.useTagFinality(t)
+		mineLogs(h.chain, 6, 0xC6)
+		h.chain.SetFinalized(6)
+		second := h.chain.Client()
+		second.Freeze()
+		h.pinner = testkit.NewPinner(h.upstream, second)
+		engine := h.newEngine(t, databaseSink{}, func(config *Config) {
+			config.InitialSpan = 6
+			config.MaxSpan = 6
+			config.DegradedAfter = time.Millisecond
+		})
+		lease := h.acquire(t, "second-recovers")
+		cancel, done := runToWait(t, engine, h.clock, lease, testFilter)
+		defer stopRun(t, cancel, done)
+		second.Fail(testkit.MethodHeaderByTag,
+			core.E(core.KindRateLimited, "test.observe", errors.New("injected")), secondOpinionAttempts)
+		h.chain.ReorgFinalized(2,
+			[]testkit.LogSpec{{Address: testAddress, Topics: []core.Hash{testTopic}, Data: []byte{0xC7, 0}}},
+			[]testkit.LogSpec{{Address: testAddress, Topics: []core.Hash{testTopic}, Data: []byte{0xC7, 1}}},
+		)
+		h.clock.Advance(2 * time.Second)
+		for attempt := 1; attempt <= secondOpinionAttempts; attempt++ {
+			awaitWaiter(t, h.clock)
+			if attempt < secondOpinionAttempts {
+				h.clock.Advance(time.Second)
+			}
+		}
+		if h.pinner.PinsActive() != 0 {
+			t.Fatalf("pins active between opinion cycles = %d, want 0", h.pinner.PinsActive())
+		}
+		h.clock.Advance(time.Second)
+		awaitWaiter(t, h.clock)
+		if got := h.pinner.Distrusted(); !slices.Equal(got, []int{0}) {
+			t.Fatalf("distrusted providers after recovery = %v, want [0]", got)
+		}
+	})
+}
+
+func TestBehindSecondOpinionDoesNotSettleContradiction(t *testing.T) {
+	h := newEngineHarness(t)
+	h.useTagFinality(t)
+	mineLogs(h.chain, 6, 0xC8)
+	h.chain.SetFinalized(4)
+	behind := h.chain.Client()
+	behind.Freeze()
+	behind.Lag(3)
+	current := h.chain.Client()
+	current.Freeze()
+	h.pinner = testkit.NewPinner(h.upstream, behind, current)
+	engine := h.newEngine(t, databaseSink{}, func(config *Config) {
+		config.InitialSpan = 6
+		config.MaxSpan = 6
+	})
+	lease := h.acquire(t, "second-behind")
+	cancel, done := runToWait(t, engine, h.clock, lease, testFilter)
+	defer stopRun(t, cancel, done)
+	h.chain.ReorgFinalized(3,
+		[]testkit.LogSpec{{Address: testAddress, Topics: []core.Hash{testTopic}, Data: []byte{0xC9, 0}}},
+		[]testkit.LogSpec{{Address: testAddress, Topics: []core.Hash{testTopic}, Data: []byte{0xC9, 1}}},
+		[]testkit.LogSpec{{Address: testAddress, Topics: []core.Hash{testTopic}, Data: []byte{0xC9, 2}}},
+	)
+	h.clock.Advance(2 * time.Second)
+	awaitWaiter(t, h.clock)
+	if countHeaderCalls(behind.Calls()) == 0 {
+		t.Fatal("behind provider was not asked")
+	}
+	if countHeaderCalls(current.Calls()) == 0 {
+		t.Fatal("current provider was not asked after the behind opinion")
+	}
+	if got := h.pinner.Distrusted(); !slices.Equal(got, []int{0}) {
+		t.Fatalf("distrusted providers = %v, want only the first provider", got)
+	}
+}
+
+func countHeaderCalls(calls []testkit.Call) int {
+	count := 0
+	for _, call := range calls {
+		if call.Method == testkit.MethodHeaderByTag {
+			count++
+		}
+	}
+	return count
+}
+
+type duplicateLogsClient struct {
+	core.ChainClient
+	conflict bool
+}
+
+func (c duplicateLogsClient) Logs(
+	ctx context.Context,
+	filter core.LogFilter,
+	from uint64,
+	to uint64,
+) ([]core.Log, core.Header, error) {
+	logs, anchor, err := c.ChainClient.Logs(ctx, filter, from, to)
+	if err != nil || len(logs) == 0 {
+		return logs, anchor, err
+	}
+	duplicate := logs[0]
+	duplicate.Topics = slices.Clone(duplicate.Topics)
+	duplicate.Data = slices.Clone(duplicate.Data)
+	if c.conflict {
+		if len(duplicate.Data) == 0 {
+			duplicate.Data = []byte{1}
+		} else {
+			duplicate.Data[0] ^= 0xff
+		}
+	}
+	return append(logs, duplicate), anchor, nil
+}
+
+type oneClientPinner struct {
+	client core.ChainClient
+	active atomic.Int32
+}
+
+func (p *oneClientPinner) Pin(context.Context) (core.ChainClient, func(), error) {
+	p.active.Add(1)
+	return p.client, func() { p.active.Add(-1) }, nil
+}
+
+func (*oneClientPinner) PinOther(context.Context, ...core.ChainClient) (core.ChainClient, func(), error) {
+	return nil, func() {}, core.ErrNoProvider
+}
+
+func (*oneClientPinner) Distrust(core.ChainClient, error) {}
+
+func TestProviderDuplicateLogsAreNormalized(t *testing.T) {
+	t.Run("identical duplicate is stored and projected once", func(t *testing.T) {
+		h := newEngineHarness(t)
+		mineLogs(h.chain, 1, 0xCA)
+		pinner := &oneClientPinner{client: duplicateLogsClient{ChainClient: h.upstream}}
+		engine := h.newEngineUsing(t, databaseSink{}, pinner, func(config *Config) {
+			config.InitialSpan = 1
+			config.MaxSpan = 1
+		})
+		lease := h.acquire(t, "duplicate-identical")
+		cancel, done := runToWait(t, engine, h.clock, lease, testFilter)
+		defer stopRun(t, cancel, done)
+		var stored int
+		if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM raw_logs
+WHERE chain_id = $1`, testChainID).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		changes := readChanges(t, h.pool, 0)
+		if stored != 1 || len(changes) != 1 || changes[0].Batch == nil || len(changes[0].Batch.Logs) != 1 {
+			t.Fatalf("duplicate result stored/projected as %d/%+v", stored, changes)
+		}
+	})
+
+	t.Run("conflicting duplicate is inconsistent", func(t *testing.T) {
+		h := newEngineHarness(t)
+		mineLogs(h.chain, 1, 0xCB)
+		pinner := &oneClientPinner{client: duplicateLogsClient{ChainClient: h.upstream, conflict: true}}
+		engine := h.newEngineUsing(t, databaseSink{}, pinner, func(config *Config) {
+			config.InitialSpan = 1
+			config.MaxSpan = 1
+			config.PoisonAttempts = 1
+		})
+		lease := h.acquire(t, "duplicate-conflict")
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- engine.Run(ctx, lease, testFilter) }()
+		awaitWaiter(t, h.clock)
+		assertRunActive(t, done)
+		observations := countHeaderCalls(h.upstream.Calls())
+		h.clock.Advance(time.Second)
+		awaitWaiter(t, h.clock)
+		if got := countHeaderCalls(h.upstream.Calls()); got <= observations {
+			cancel()
+			t.Fatalf("conflicting duplicate did not force a new observation: %d -> %d", observations, got)
+		}
+		var next uint64
+		var stored, changes int
+		if err := h.pool.QueryRow(context.Background(), `SELECT next_block FROM ingest_cursors
+WHERE chain_id = $1 AND stream = 'live'`, testChainID).Scan(&next); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM raw_logs`).Scan(&stored); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM ingest_test_changes`).Scan(&changes); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		if next != 1 || stored != 0 || changes != 0 {
+			cancel()
+			t.Fatalf("conflicting duplicate changed next/logs/changes = %d/%d/%d", next, stored, changes)
+		}
+		cancel()
+		stopRun(t, func() {}, done)
+	})
+}
+
 type advancingHistorySink struct {
 	databaseSink
 	clock *testkit.Clock
@@ -813,6 +1293,107 @@ BEFORE INSERT ON raw_logs FOR EACH STATEMENT EXECUTE FUNCTION ingest_test_count_
 	}
 }
 
+func TestRawLogBulkInsertRoundTripsBoundaryValues(t *testing.T) {
+	h := newEngineHarness(t)
+	engine := h.newEngine(t, databaseSink{}, nil)
+	var allFF core.Hash
+	for index := range allFF {
+		allFF[index] = 0xff
+	}
+	var allZero core.Hash
+	address := testAddress
+	logs := []core.Log{
+		{
+			ChainID:     testChainID,
+			BlockNumber: uint64(1)<<62 + 12_345,
+			BlockHash:   allFF,
+			BlockTime:   h.clock.Now(),
+			TxHash:      allZero,
+			TxIndex:     math.MaxInt32,
+			LogIndex:    math.MaxInt32,
+			Address:     address,
+			Topics:      []core.Hash{allFF, allZero, testTopic},
+			Data:        []byte{0, 1, 0, 2},
+		},
+		{
+			ChainID:     testChainID,
+			BlockNumber: uint64(1)<<62 + 12_344,
+			BlockHash:   allZero,
+			BlockTime:   h.clock.Now(),
+			TxHash:      allFF,
+			Address:     address,
+			Topics:      []core.Hash{},
+			Data:        []byte{},
+		},
+	}
+	tx, err := h.pool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if err := engine.insertRawLogs(context.Background(), tx, logs, h.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := h.pool.Query(context.Background(), `SELECT block_hash, log_index, block_number,
+tx_hash, tx_index, topic0, topics, data
+FROM raw_logs WHERE chain_id = $1 ORDER BY log_index`, testChainID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("missing empty-topic boundary row")
+	}
+	var blockHash, txHash, topic0, data []byte
+	var topics [][]byte
+	var logIndex, txIndex int
+	var blockNumber uint64
+	if err := rows.Scan(&blockHash, &logIndex, &blockNumber, &txHash, &txIndex, &topic0, &topics, &data); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blockHash, allZero[:]) || !bytes.Equal(txHash, allFF[:]) || topic0 != nil ||
+		len(topics) != 0 || len(data) != 0 || blockNumber != uint64(1)<<62+12_344 {
+		t.Fatalf("empty boundary row did not round trip: hash=%x tx=%x topic0=%x topics=%v data=%x block=%d",
+			blockHash, txHash, topic0, topics, data, blockNumber)
+	}
+	if !rows.Next() {
+		t.Fatal("missing populated boundary row")
+	}
+	if err := rows.Scan(&blockHash, &logIndex, &blockNumber, &txHash, &txIndex, &topic0, &topics, &data); err != nil {
+		t.Fatal(err)
+	}
+	wantTopics := [][]byte{allFF[:], allZero[:], testTopic[:]}
+	if !bytes.Equal(blockHash, allFF[:]) || !bytes.Equal(txHash, allZero[:]) ||
+		logIndex != math.MaxInt32 || txIndex != math.MaxInt32 ||
+		blockNumber != uint64(1)<<62+12_345 || !bytes.Equal(topic0, allFF[:]) ||
+		!equalByteSlices(topics, wantTopics) || !bytes.Equal(data, []byte{0, 1, 0, 2}) {
+		t.Fatalf("populated boundary row did not round trip: hash=%x tx=%x index=%d/%d block=%d topic0=%x topics=%x data=%x",
+			blockHash, txHash, logIndex, txIndex, blockNumber, topic0, topics, data)
+	}
+	if rows.Next() {
+		t.Fatal("bulk insert returned more than two rows")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func equalByteSlices(got, want [][]byte) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for index := range got {
+		if !bytes.Equal(got[index], want[index]) {
+			return false
+		}
+	}
+	return true
+}
+
 func TestHeadClippedReadDoesNotBecomeGoodSpan(t *testing.T) {
 	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
 	state := spanState{span: 2_000}
@@ -850,6 +1431,7 @@ func TestIngestionModelDeepReorgHaltsAtFinality(t *testing.T) {
 	cancel, done := runToWait(t, engine, h.clock, lease, testFilter)
 	defer stopRun(t, cancel, done)
 	before := h.chain.CanonicalLogs(testFilter, 1, 6)
+	stateBefore := captureStoredState(t, h)
 	var changesBefore int
 	if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM ingest_test_changes`).Scan(&changesBefore); err != nil {
 		t.Fatalf("seed %d: changes before reorg: %v", seed, err)
@@ -866,6 +1448,11 @@ func TestIngestionModelDeepReorgHaltsAtFinality(t *testing.T) {
 	h.clock.Advance(2 * time.Second)
 	awaitCursorStatus(t, h, "halted", "finality_violation")
 	assertRunActive(t, done)
+	stateAfter := captureStoredState(t, h)
+	if stateAfter != stateBefore {
+		t.Fatalf("seed %d: finality violation changed stored state:\n before: %+v\n after:  %+v",
+			seed, stateBefore, stateAfter)
+	}
 	var changesAfter, violations, depth int
 	if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM ingest_test_changes`).Scan(&changesAfter); err != nil {
 		t.Fatalf("seed %d: changes after reorg: %v", seed, err)
@@ -878,6 +1465,14 @@ FROM reorgs WHERE chain_id = $1 AND beyond_finality`, testChainID).Scan(&violati
 		t.Fatalf("seed %d: changes %d -> %d, violations/depth %d/%d; want unchanged and 1/3",
 			seed, changesBefore, changesAfter, violations, depth)
 	}
+	var incidents int
+	if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM incidents
+WHERE kind = 'reorg_beyond_finality' AND status = 'open'`).Scan(&incidents); err != nil {
+		t.Fatalf("seed %d: finality incident: %v", seed, err)
+	}
+	if incidents != 1 {
+		t.Fatalf("seed %d: open finality incidents = %d, want 1", seed, incidents)
+	}
 	for _, log := range before {
 		var canonical bool
 		if err := h.pool.QueryRow(context.Background(), `SELECT canonical FROM raw_logs
@@ -889,4 +1484,35 @@ WHERE chain_id = $1 AND block_hash = $2 AND log_index = $3`,
 			t.Fatalf("seed %d: finality halt changed stored log at %d", seed, log.BlockNumber)
 		}
 	}
+}
+
+type storedStateSnapshot struct {
+	nextBlock uint64
+	rawLogs   int
+	blocks    int
+	position  string
+}
+
+func captureStoredState(t *testing.T, h *engineHarness) storedStateSnapshot {
+	t.Helper()
+	var snapshot storedStateSnapshot
+	var position []byte
+	err := h.pool.QueryRow(context.Background(), `SELECT
+(SELECT next_block FROM ingest_cursors WHERE chain_id = $1 AND stream = 'live'),
+(SELECT count(*) FROM raw_logs WHERE chain_id = $1),
+(SELECT count(*) FROM blocks WHERE chain_id = $1),
+(SELECT jsonb_build_object(
+    'head_number', head_number, 'head_hash', encode(head_hash, 'hex'),
+    'head_time', head_time, 'head_observed_at', head_observed_at,
+    'safe_number', safe_number, 'safe_hash', encode(safe_hash, 'hex'),
+    'finalized_number', finalized_number, 'finalized_hash', encode(finalized_hash, 'hex'),
+    'finalized_time', finalized_time, 'finalized_observed_at', finalized_observed_at
+) FROM chain_state WHERE chain_id = $1)`, testChainID).Scan(
+		&snapshot.nextBlock, &snapshot.rawLogs, &snapshot.blocks, &position,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.position = string(position)
+	return snapshot
 }

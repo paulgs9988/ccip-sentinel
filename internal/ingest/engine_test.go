@@ -1936,6 +1936,39 @@ func runIngestionModel(t *testing.T, seed uint64, historyMode bool) {
 			t.Fatalf("seed %d: orphaned log %+v has net application count %d", seed, id, count)
 		}
 	}
+
+	if historyMode {
+		stateBefore := captureStoredState(t, h)
+		var changesBefore int
+		if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM ingest_test_changes`).Scan(&changesBefore); err != nil {
+			t.Fatalf("seed %d: changes before finality script: %v", seed, err)
+		}
+		replacements := make([][]testkit.LogSpec, 3)
+		for index := range replacements {
+			replacements[index] = []testkit.LogSpec{{
+				Address: testAddress,
+				Topics:  []core.Hash{testTopic},
+				Data:    []byte{byte(seed), 0xF1, byte(index)}, // #nosec G115 -- deterministic fixture bytes.
+			}}
+		}
+		h.chain.ReorgFinalized(3, replacements...)
+		h.clock.Advance(2 * time.Second)
+		awaitCursorStatus(t, h, "halted", "finality_violation")
+		assertRunActive(t, done)
+		stateAfter := captureStoredState(t, h)
+		var changesAfter, incidents int
+		if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM ingest_test_changes`).Scan(&changesAfter); err != nil {
+			t.Fatalf("seed %d: changes after finality script: %v", seed, err)
+		}
+		if err := h.pool.QueryRow(context.Background(), `SELECT count(*) FROM incidents
+WHERE kind = 'reorg_beyond_finality' AND status = 'open'`).Scan(&incidents); err != nil {
+			t.Fatalf("seed %d: finality incident: %v", seed, err)
+		}
+		if stateAfter != stateBefore || changesAfter != changesBefore || incidents != 1 {
+			t.Fatalf("seed %d: finality script changed state %+v -> %+v, changes %d -> %d, incidents %d",
+				seed, stateBefore, stateAfter, changesBefore, changesAfter, incidents)
+		}
+	}
 }
 
 func assertCanonicalModel(

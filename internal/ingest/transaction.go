@@ -43,6 +43,25 @@ func (e *Engine) fetchRange(
 	if err := validateHeader(anchor, blockRange.To); err != nil {
 		return rangeWork{}, err
 	}
+	type logIdentity struct {
+		blockHash core.Hash
+		logIndex  uint32
+	}
+	uniqueLogs := make([]core.Log, 0, len(logs))
+	seenLogs := make(map[logIdentity]int, len(logs))
+	for _, log := range logs {
+		identity := logIdentity{blockHash: log.BlockHash, logIndex: log.LogIndex}
+		if previous, ok := seenLogs[identity]; ok {
+			if !sameLog(log, uniqueLogs[previous]) {
+				return rangeWork{}, core.Errorf(core.KindInconsistent, "ingest.fetch.logs",
+					"provider returned conflicting values for log %s/%d", log.BlockHash, log.LogIndex)
+			}
+			continue
+		}
+		seenLogs[identity] = len(uniqueLogs)
+		uniqueLogs = append(uniqueLogs, log)
+	}
+	logs = uniqueLogs
 	if len(logs) > e.config.MaxLogsPerBatch && blockRange.Len() > 1 {
 		return rangeWork{}, errTooManyLogs
 	}
@@ -155,6 +174,19 @@ func (e *Engine) fetchRange(
 		position:    position,
 		readAt:      e.deps.Clock.Now(),
 	}, nil
+}
+
+func sameLog(first, second core.Log) bool {
+	return first.ChainID == second.ChainID &&
+		first.BlockNumber == second.BlockNumber &&
+		first.BlockHash == second.BlockHash &&
+		first.BlockTime.Equal(second.BlockTime) &&
+		first.TxHash == second.TxHash &&
+		first.TxIndex == second.TxIndex &&
+		first.LogIndex == second.LogIndex &&
+		first.Address == second.Address &&
+		slices.Equal(first.Topics, second.Topics) &&
+		slices.Equal(first.Data, second.Data)
 }
 
 func validateHeader(header core.Header, expected uint64) error {
@@ -304,7 +336,7 @@ func (e *Engine) recordPosition(
 			return err
 		}
 		status, reason := e.statusFor(observation.Head.Number, cursor.nextBlock, headStalled)
-		if !previous.known || previous.status != status || previous.statusReason != reason {
+		if !allowHalted && (!previous.known || previous.status != status || previous.statusReason != reason) {
 			if err := e.deps.Window.SetStatus(ctx, tx, e.chain, status, reason, now); err != nil {
 				return err
 			}
@@ -320,22 +352,6 @@ func (e *Engine) recordPosition(
 		if !previous.finalizedKnown || observation.Finalized.Number > previous.finalized.Number {
 			if _, err := e.deps.Window.Prune(ctx, tx, e.chain, observation.Finalized.Number); err != nil {
 				return err
-			}
-		}
-		if allowHalted {
-			if _, err := e.deps.Incidents.Resolve(
-				ctx, tx, core.IncidentChainHalted, e.chain.String(), core.ResolutionCleared, now,
-			); err != nil {
-				return err
-			}
-			result, err := tx.Exec(ctx, `UPDATE ingest_cursors
-SET status = 'active', halt_kind = NULL, status_reason = NULL, updated_at = $3
-WHERE chain_id = $1 AND stream = $2`, e.chain, "live", now)
-			if err != nil {
-				return store.Classify(err)
-			}
-			if result.RowsAffected() != 1 {
-				return core.Errorf(core.KindUnknown, "ingest.position.cursor", "live cursor disappeared")
 			}
 		}
 		return nil
@@ -448,7 +464,9 @@ tx_hash, tx_index, address, topic0, topics, data, canonical, source, ingested_at
 SELECT $1, decode(row.block_hash, 'hex'), row.log_index, row.block_number, row.block_time,
        decode(row.tx_hash, 'hex'), row.tx_index, decode(row.address, 'hex'),
        CASE WHEN row.topic0 IS NULL THEN NULL ELSE decode(row.topic0, 'hex') END,
-       ARRAY(SELECT decode(value, 'hex') FROM jsonb_array_elements_text(row.topics)),
+       ARRAY(SELECT decode(topic.value, 'hex')
+             FROM jsonb_array_elements_text(row.topics) WITH ORDINALITY AS topic(value, ordinal)
+             ORDER BY topic.ordinal),
        decode(row.data, 'hex'), TRUE, 'live', $3, NULL
 FROM jsonb_to_recordset($2::jsonb) AS row(
     block_hash text, log_index integer, block_number bigint, block_time timestamptz,
