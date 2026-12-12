@@ -48,6 +48,7 @@ export type Expectations = Schemas["Expectations"];
 export type Anomaly = Schemas["Anomaly"];
 export type Overview = Schemas["Overview"];
 export type LatencyStage = Schemas["LatencyStage"];
+export type Latency = Schemas["Latency"];
 export type LatencyStats = Schemas["LatencyStats"];
 export type HistogramBucket = Schemas["HistogramBucket"];
 export type AlertRule = Schemas["AlertRule"];

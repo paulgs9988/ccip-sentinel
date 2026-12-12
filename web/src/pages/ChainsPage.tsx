@@ -3,7 +3,7 @@ import { useChains } from "../api/queries";
 import type { Chain } from "../api/types";
 import { PageHeader } from "../app/Page";
 import { Sparkline } from "../ui/charts";
-import { formatDecimal, formatInt, humanize } from "../ui/format";
+import { formatInt, humanize } from "../ui/format";
 import { RelativeTime } from "../ui/RelativeTime";
 import { StatusPill } from "../ui/StatusPill";
 import { EmptyRows, EntityTable, type Column } from "../ui/Table";
@@ -71,12 +71,14 @@ export function ChainsPage() {
       id: "lag",
       header: "Ingest lag (trend since this page opened)",
       align: "end",
-      sortValue: (c) => c.ingest.lagSeconds,
-      cell: (c) => (
+      sortValue: (c) => (c.ingest ? c.ingest.lagBlocks : null),
+      cell: (c) =>
+        c.ingest === null ? (
+          <span className="muted">Not started</span>
+        ) : (
         <span className="lag-cell">
           <span className="stack-tight">
             <span className="num">{formatInt(c.ingest.lagBlocks)} blocks</span>
-            <span className="muted small">{formatDecimal(c.ingest.lagSeconds)}s</span>
           </span>
           <Sparkline values={lag[c.selector] ?? []} label={`Ingest lag of ${c.displayName} in blocks since this page opened`} format={(n) => `${formatInt(n)} blocks`} />
         </span>

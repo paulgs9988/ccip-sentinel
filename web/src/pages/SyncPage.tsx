@@ -11,6 +11,12 @@ import { RelativeTime } from "../ui/RelativeTime";
 import { StatusPill } from "../ui/StatusPill";
 import { EmptyRows, EntityTable, type Column } from "../ui/Table";
 
+/** How a halted stream resumes, by the kind of halt (ARCHITECTURE.md 7.7). */
+const HALT_TEXT: Record<NonNullable<SyncStream["haltKind"]>, string> = {
+  range_failed: "A range kept failing; it is retried on its own and the stream resumes at the first success.",
+  finality_violation: "A block recorded as final was replaced; the stream stays halted until it is resumed by hand.",
+};
+
 export function SyncTable({
   query,
   nameOf,
@@ -21,7 +27,18 @@ export function SyncTable({
   const columns: Column<SyncStream>[] = [
     { id: "stream", header: "Stream", sortValue: (s) => s.stream, cell: (s) => <code className="code">{s.stream}</code> },
     { id: "kind", header: "Kind", sortValue: (s) => s.kind, cell: (s) => (s.kind === "live" ? "Live tail" : "Backfill") },
-    { id: "status", header: "Status", sortValue: (s) => s.status, cell: (s) => <StatusPill value={s.status} /> },
+    {
+      id: "status",
+      header: "Status",
+      sortValue: (s) => s.status,
+      cell: (s) => (
+        <span className="stack-tight" data-halt-kind={s.haltKind ?? undefined}>
+          <StatusPill value={s.status} />
+          {s.haltKind ? <span className="small">{HALT_TEXT[s.haltKind]}</span> : null}
+          {s.statusReason ? <span className="muted small">{s.statusReason}</span> : null}
+        </span>
+      ),
+    },
     {
       id: "range",
       header: "Range",

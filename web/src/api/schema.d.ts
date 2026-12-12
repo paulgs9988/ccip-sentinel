@@ -30,7 +30,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List chains */
+        /**
+         * List chains
+         * @description Every configured chain. The configuration bounds the list, so it is returned whole (ARCHITECTURE.md 28.1).
+         */
         get: operations["listChains"];
         put?: never;
         post?: never;
@@ -64,7 +67,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List RPC provider health */
+        /**
+         * List RPC provider health
+         * @description The configuration bounds the list, so it is returned whole (ARCHITECTURE.md 28.1).
+         */
         get: operations["listProviders"];
         put?: never;
         post?: never;
@@ -81,7 +87,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List sync streams */
+        /**
+         * List sync streams
+         * @description The configuration bounds the list, so it is returned whole (ARCHITECTURE.md 28.1).
+         */
         get: operations["listSyncStreams"];
         put?: never;
         post?: never;
@@ -208,7 +217,7 @@ export interface paths {
         };
         /**
          * List lanes
-         * @description Every lane with its ramps, the status of each side as last read, and counts for a window (ARCHITECTURE.md 21.4, 28.4).
+         * @description Lanes with their ramps, the status of each side as last read, and figures for a window (ARCHITECTURE.md 21.4, 28.4). Paged although the configuration bounds the list, because the bound is large and each lane costs several queries; sorted by source selector, then destination selector (ARCHITECTURE.md 28.1).
          */
         get: operations["listLanes"];
         put?: never;
@@ -306,7 +315,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Liveness probe */
+        /**
+         * Liveness probe
+         * @description For probes (ARCHITECTURE.md 28.1). The conventions of /api/v1 do not apply: it takes no parameters and ignores any it is given. Every response carries Cache-Control: no-store.
+         */
         get: operations["getLiveness"];
         put?: never;
         post?: never;
@@ -325,7 +337,7 @@ export interface paths {
         };
         /**
          * Readiness probe
-         * @description 200 when the database answers and its schema is the version the binary expects (ARCHITECTURE.md 28.5).
+         * @description For probes (ARCHITECTURE.md 28.1, 28.5). The conventions of /api/v1 do not apply: it takes no parameters and ignores any it is given, and a readiness that fails is 503 with the same JSON object, which says what is not ready. 200 when the database answers and its schema is the version the binary expects. Every response carries Cache-Control: no-store.
          */
         get: operations["getReadiness"];
         put?: never;
@@ -345,7 +357,7 @@ export interface paths {
         };
         /**
          * Prometheus metrics
-         * @description Served by every process on its HTTP listener (ARCHITECTURE.md 4, 16, 30).
+         * @description Served by every process on its HTTP listener (ARCHITECTURE.md 4, 16, 30). For scrapers: the conventions of /api/v1 do not apply, and it ignores any parameter (ARCHITECTURE.md 28.1).
          */
         get: operations["getMetrics"];
         put?: never;
@@ -362,15 +374,20 @@ export interface components {
     schemas: {
         /**
          * Format: date-time
-         * @description RFC 3339 time in UTC (ARCHITECTURE.md 28.1).
+         * @description RFC 3339 time in UTC, always with a trailing Z (ARCHITECTURE.md 28.1).
          * @example 2026-12-11T10:45:20Z
          */
         Timestamp: string;
         /**
-         * @description CCIP chain selector: an unsigned 64-bit integer as a decimal string, because it exceeds the range of a JSON number that clients can hold exactly (ARCHITECTURE.md 28.1).
+         * @description CCIP chain selector as a decimal string: positive, without a leading zero, at most 20 digits. The value fits an unsigned 64-bit integer (at most 18446744073709551615); it is a string because it exceeds the range of a JSON number that clients can hold exactly (ARCHITECTURE.md 28.1).
          * @example 5009297550715157269
          */
         ChainSelector: string;
+        /**
+         * @description The id of an incident, a reorganisation or a reconciliation run: the stored id as a decimal string, positive, without a leading zero, at most 19 digits (ARCHITECTURE.md 28.1).
+         * @example 17
+         */
+        DecimalId: string;
         /**
          * @description Non-negative integer, such as a token amount in the token's smallest unit, as a decimal string (ARCHITECTURE.md 28.1).
          * @example 2500000000
@@ -481,7 +498,7 @@ export interface components {
             apiVersion: "v1";
         };
         /**
-         * @description Ingestion status of a chain (core.ChainStatus). syncing: catching up to the head. live: following the head. degraded: ingestion is impaired, for example no provider is healthy or the head has stopped advancing. halted: ingestion stopped and needs an operator. unknown: nothing has been recorded yet.
+         * @description Ingestion status of a chain (core.ChainStatus). syncing: catching up to the head. live: following the head. degraded: ingestion is impaired, for example no provider is healthy or the head has stopped advancing. halted: the chain's live stream is halted; the stream's haltKind says why and whether it resumes by itself (ARCHITECTURE.md 7.7). unknown: nothing has been recorded yet, or the chain's first contract discovery has not succeeded.
          * @enum {string}
          */
         ChainStatus: "syncing" | "live" | "degraded" | "halted" | "unknown";
@@ -531,21 +548,24 @@ export interface components {
              * @enum {string}
              */
             source: "preset" | "configured";
+            /**
+             * Format: int64
+             * @description The chain's expectedFinality, in seconds, from the configuration of the deployment (ARCHITECTURE.md 24, 28.5). It sets the default of finalityStallAfter; no judgement about a message rests on it.
+             */
+            expectedFinalitySeconds: number;
         };
-        /** @description How far the live stream of a chain has come. */
+        /** @description The position of the chain's live stream (ARCHITECTURE.md 28.5). There is no lag in seconds: the block time of a cursor's position is not stored. */
         IngestProgress: {
             /**
              * Format: int64
-             * @description First block not yet ingested.
+             * @description The next block the live stream reads.
              */
             nextBlock: number;
             /**
              * Format: int64
-             * @description Blocks between the head and the ingested position.
+             * @description Blocks between the recorded head and the last block read.
              */
             lagBlocks: number;
-            /** @description Seconds between the block time of the head and that of the ingested position. */
-            lagSeconds: number;
         };
         /** @description A configured chain and its recorded position (tables chains and chain_state). */
         Chain: {
@@ -587,7 +607,8 @@ export interface components {
              * @description Highest block that was read again after it became final and matched what is stored. Absent until the first reconciliation pass.
              */
             verifiedThrough?: number;
-            ingest: components["schemas"]["IngestProgress"];
+            /** @description The position of the live stream; null while the chain has no live stream, which is the case until its first ramp is confirmed (ARCHITECTURE.md 21.2, 28.5). */
+            ingest: components["schemas"]["IngestProgress"] | (never | null);
             /**
              * Format: int64
              * @description Providers currently healthy.
@@ -603,7 +624,7 @@ export interface components {
             /** @description When the recorded position last changed. */
             updatedAt: components["schemas"]["Timestamp"];
         };
-        /** @description Every configured chain. */
+        /** @description Every configured chain. The configuration bounds the list, so it is returned whole, not paged (ARCHITECTURE.md 28.1). */
         ChainList: {
             /** @description The chains. */
             items: components["schemas"]["Chain"][];
@@ -685,12 +706,12 @@ export interface components {
             /** @description When the snapshot was written. */
             updatedAt: components["schemas"]["Timestamp"];
         };
-        /** @description Providers, optionally of one chain. */
+        /** @description Providers, optionally of one chain. The configuration bounds the list, so it is returned whole, not paged (ARCHITECTURE.md 28.1). */
         ProviderList: {
             /** @description The providers. */
             items: components["schemas"]["Provider"][];
         };
-        /** @description One ingestion stream of a chain: its live stream or a bounded backfill (table ingest_cursors). */
+        /** @description One ingestion stream of a chain: its live stream or a bounded backfill, a row of table ingest_cursors (ARCHITECTURE.md 28.5). */
         SyncStream: {
             chainSelector: components["schemas"]["ChainSelector"];
             /**
@@ -718,7 +739,7 @@ export interface components {
             toBlock: number | null;
             /**
              * Format: int64
-             * @description First block not yet ingested.
+             * @description The next block the stream reads.
              */
             nextBlock: number;
             /**
@@ -726,24 +747,33 @@ export interface components {
              * @enum {string}
              */
             status: "active" | "complete" | "halted";
+            /**
+             * @description Why a halted stream halted, which decides how it resumes (ARCHITECTURE.md 7.7); null unless status is halted. range_failed: a range kept failing; the engine retries it on its own and the stream becomes active again at the first success. finality_violation: a block recorded as final was replaced; the stream stays halted until it is resumed by hand.
+             * @enum {string|null}
+             */
+            haltKind: "range_failed" | "finality_violation" | null;
+            /** @description Why the stream halted; null unless status is halted. */
+            statusReason: string | null;
             /** @description Progress from 0 to 100; null for the live stream. */
             percent: number | null;
-            /** @description Current throughput; null when unknown. */
+            /** @description Backfill streams that have made progress: the mean rate over the stream's whole life, (nextBlock - fromBlock) / (updatedAt - createdAt) in seconds, pauses included. Null otherwise, and always for the live stream (ARCHITECTURE.md 28.5). */
             blocksPerSecond: number | null;
-            /** @description Estimated seconds to completion; null when unknown. */
+            /** @description Active backfill streams with a blocksPerSecond: the blocks that remain (toBlock - nextBlock + 1) divided by blocksPerSecond. Null otherwise, and always for the live stream (ARCHITECTURE.md 28.5). */
             etaSeconds: number | null;
+            /** @description When the stream was created. */
+            createdAt: components["schemas"]["Timestamp"];
             /** @description When the stream last moved. */
             updatedAt: components["schemas"]["Timestamp"];
         };
-        /** @description Sync streams, optionally of one chain. */
+        /** @description Sync streams, optionally of one chain. The configuration bounds the list, so it is returned whole, not paged (ARCHITECTURE.md 28.1). */
         SyncStreamList: {
             /** @description The streams. */
             items: components["schemas"]["SyncStream"][];
         };
         /** @description A detected reorganisation: a block the service had stored is no longer on the canonical chain (table reorgs, core.Reorg). */
         Reorg: {
-            /** @description Reorganisation id: the decimal form of the stored id. */
-            id: string;
+            /** @description Reorganisation id. */
+            id: components["schemas"]["DecimalId"];
             chainSelector: components["schemas"]["ChainSelector"];
             /**
              * Format: int64
@@ -781,13 +811,13 @@ export interface components {
         ReorgPage: {
             /** @description The reorganisations. */
             items: components["schemas"]["Reorg"][];
-            /** @description Cursor of the next page; null when the list has ended. */
+            /** @description Cursor of the next page; null when, and only when, the list has ended. Compare it with null: it is never empty. */
             nextCursor: string | null;
         };
         /** @description A pass that read a final block range again and compared it with what is stored (table reconciliation_runs). */
         ReconciliationRun: {
-            /** @description Run id: the decimal form of the stored id. */
-            id: string;
+            /** @description Run id. */
+            id: components["schemas"]["DecimalId"];
             chainSelector: components["schemas"]["ChainSelector"];
             /**
              * Format: int64
@@ -837,7 +867,7 @@ export interface components {
         ReconciliationPage: {
             /** @description The runs. */
             items: components["schemas"]["ReconciliationRun"][];
-            /** @description Cursor of the next page; null when the list has ended. */
+            /** @description Cursor of the next page; null when, and only when, the list has ended. Compare it with null: it is never empty. */
             nextCursor: string | null;
         };
         /**
@@ -857,8 +887,8 @@ export interface components {
         IncidentResolution: "cleared" | "expired";
         /** @description A detected problem, open or resolved (table incidents). */
         Incident: {
-            /** @description Incident id: the decimal form of the stored id. */
-            id: string;
+            /** @description Incident id. */
+            id: components["schemas"]["DecimalId"];
             kind: components["schemas"]["IncidentKind"];
             severity: components["schemas"]["Severity"];
             status: components["schemas"]["IncidentStatus"];
@@ -886,7 +916,7 @@ export interface components {
         IncidentPage: {
             /** @description The incidents. */
             items: components["schemas"]["Incident"][];
-            /** @description Cursor of the next page; null when the list has ended. */
+            /** @description Cursor of the next page; null when, and only when, the list has ended. Compare it with null: it is never empty. */
             nextCursor: string | null;
         };
         /** @description Liveness probe result. */
@@ -922,12 +952,12 @@ export interface components {
          */
         MessageVersion: "1.6" | "2.0";
         /**
-         * @description Lifecycle state (core.MessageState, ARCHITECTURE.md 23.1), computed from the evidence that is canonical now. sent: the source OnRamp accepted the message. source_finalized: the finality the message asked for has been reached on the source chain; the one inferred state (rule source-ready/v1). committed: a commit report covering the message was accepted (1.6 only). failed: execution was attempted and failed, and no success has been seen. executed: execution succeeded. orphaned: every event of the message was seen only on blocks that are no longer canonical.
+         * @description Lifecycle state (core.MessageState, ARCHITECTURE.md 23.1), computed from the evidence that is canonical now. sent: the source OnRamp accepted the message. source_finalized: the finality the message asked for has been reached on the source chain; the one inferred state (rule source-ready/v1). committed: a commit report covering the message was accepted (1.6 only). failed: the destination OffRamp recorded a failed execution and no successful one has been seen. That need not be the message's fault: in 1.6 it is a failed attempt to execute a committed message, and a manual attempt with wrong off-chain token data fails too; in 2.0 anyone can call execute, and a call with wrong verifier data is recorded as a failure as well. executed: execution succeeded. orphaned: every event of the message was seen only on blocks that are no longer canonical.
          * @enum {string}
          */
         MessageState: "sent" | "source_finalized" | "committed" | "failed" | "executed" | "orphaned";
         /**
-         * @description A condition reported beside the state (core.MessageFlag, ARCHITECTURE.md 25.1). delayed and stalled: execution is overdue by the lane's first or second threshold. manual_execution_eligible: the destination contract's rules let anyone execute the message now. reorged: some event of the message was seen on a block that is no longer canonical.
+         * @description A condition reported beside the state (core.MessageFlag, ARCHITECTURE.md 25.1, 28.2). reorged is observed: a stored mark that some event of the message was seen on a block that is no longer canonical. delayed, stalled and manual_execution_eligible are conclusions of rule execution-delay/v1, computed when the request is served; their inputs are in the message's own resource (MessageDetail.expectations). delayed and stalled: execution is overdue by the lane's first or second threshold. manual_execution_eligible: the destination contract's rules let anyone execute the message now.
          * @enum {string}
          */
         MessageFlag: "delayed" | "stalled" | "manual_execution_eligible" | "reorged";
@@ -1093,8 +1123,13 @@ export interface components {
                 finalityPolicy: components["schemas"]["FinalityPolicy"];
             };
         };
-        /** @description The short form of the lateness assessment, computed when the request is served (core.AssessMessage, rule execution-delay/v1, ARCHITECTURE.md 28.2). The full form, with its inputs, is MessageDetail.expectations. */
+        /** @description The short form of the lateness assessment, computed when the request is served (core.AssessMessage, rule execution-delay/v1, ARCHITECTURE.md 28.1, 28.2): the rule and its outcome. Its inputs are in the message's own resource, MessageDetail.expectations. */
         Assessment: {
+            /**
+             * @description Always inferred.
+             * @enum {string}
+             */
+            provenance: "inferred";
             /**
              * @description The rule.
              * @enum {string}
@@ -1150,7 +1185,7 @@ export interface components {
             firstAttemptAt: components["schemas"]["Timestamp"] | (null);
             /** @description Block time of the last attempt. */
             lastAttemptAt: components["schemas"]["Timestamp"] | (null);
-            /** @description Flags that apply now, in the order delayed, stalled, manual_execution_eligible, reorged. Inferred by execution-delay/v1, except reorged, which is the summary's own mark. */
+            /** @description Flags that apply now, in the order delayed, stalled, manual_execution_eligible, reorged (ARCHITECTURE.md 28.2). reorged is observed, the summary's own stored mark. The other three are the conclusions of rule execution-delay/v1, computed when the request is served; their inputs are in the message's own resource. They change as time passes without any event, and no stream hint announces it. */
             flags: components["schemas"]["MessageFlag"][];
             assessment: components["schemas"]["Assessment"];
             /** @description The block time of the send, or of the first attempt when the send was not observed. Lists are ordered by (orderingTime, messageId). */
@@ -1162,7 +1197,7 @@ export interface components {
         MessagePage: {
             /** @description The messages. */
             items: components["schemas"]["MessageSummary"][];
-            /** @description Cursor of the next page; null when the list has ended. */
+            /** @description Cursor of the next page; null when, and only when, the list has ended. Compare it with null: it is never empty. */
             nextCursor: string | null;
         };
         /** @description A token transfer carried by a send, as emitted (ARCHITECTURE.md 20.2, 20.5). A field the version does not carry is null. */
@@ -1274,9 +1309,9 @@ export interface components {
             status: components["schemas"]["TimelineStatus"];
             /** @description observed for send, commit and execution; inferred for source_finality; null for verification, which states that nothing can be seen. */
             provenance: components["schemas"]["Provenance"] | (null);
-            /** @description False for an entry whose block is no longer canonical. */
-            canonical: boolean;
-            /** @description Whether the entry's block is at or below the chain's recorded finalized block; null for entries without a block. */
+            /** @description For an entry that is an event row (send, commit, execution): false when its block is no longer canonical. Null for source_finality and verification, which are not event rows (ARCHITECTURE.md 23.4). */
+            canonical: boolean | null;
+            /** @description For an entry that is an event row: whether its block is at or below the chain's recorded finalized block. Null for source_finality and verification (ARCHITECTURE.md 23.4). */
             final: boolean | null;
             /** @description Block time for send, commit and execution. For source_finality, sourceReady.readyHeadTime: the source chain's clock when the service recorded the message ready, an upper bound only when sourceReady.witnessed is false; null while pending. Null for verification. */
             at: components["schemas"]["Timestamp"] | (null);
@@ -1394,7 +1429,7 @@ export interface components {
              * @description The latency in whole seconds.
              */
             seconds: number;
-            /** @description observed when both ends are block times of observed events; inferred when one end is sourceReady.readyHeadTime. */
+            /** @description observed when both ends are block times of observed events; inferred when one end is sourceReady.readyHeadTime, because readiness comes from rule source-ready/v1. Either way the value is a difference of two block timestamps. */
             provenance: components["schemas"]["Provenance"];
             /** @description source-ready/v1 when inferred; null when observed. */
             rule: components["schemas"]["RuleId"] | (null);
@@ -1465,7 +1500,7 @@ export interface components {
             firstAttemptAt: components["schemas"]["Timestamp"] | (null);
             /** @description Block time of the last attempt. */
             lastAttemptAt: components["schemas"]["Timestamp"] | (null);
-            /** @description Flags that apply now, in the order delayed, stalled, manual_execution_eligible, reorged. Inferred by execution-delay/v1, except reorged, which is the summary's own mark. */
+            /** @description Flags that apply now, in the order delayed, stalled, manual_execution_eligible, reorged (ARCHITECTURE.md 28.2). reorged is observed, the summary's own stored mark. The other three are the conclusions of rule execution-delay/v1, computed when the request is served; their inputs are in the message's own resource. They change as time passes without any event, and no stream hint announces it. */
             flags: components["schemas"]["MessageFlag"][];
             assessment: components["schemas"]["Assessment"];
             /** @description The block time of the send, or of the first attempt when the send was not observed. Lists are ordered by (orderingTime, messageId). */
@@ -1576,7 +1611,7 @@ export interface components {
              */
             p95: number;
         };
-        /** @description Counts over the messages of a lane whose orderingTime lies in the window. */
+        /** @description The figures of a lane for a window ending at the moment of the request (ARCHITECTURE.md 28.4). The counts select the messages whose orderingTime lies in the window. The two percentiles are those of the stage end_to_end for the same window, which selects by the time of the execution: a message sent before the window and executed within it is in the percentiles and not in the counts. */
         LaneCounts: {
             /**
              * Format: int64
@@ -1585,22 +1620,22 @@ export interface components {
             windowSeconds: number;
             /**
              * Format: int64
-             * @description Messages.
+             * @description Messages whose orderingTime lies in the window.
              */
             messages: number;
             /**
              * Format: int64
-             * @description Messages not yet executed (states sent, source_finalized, committed and failed).
+             * @description Of those, messages not yet executed (states sent, source_finalized, committed and failed).
              */
             notExecuted: number;
             /**
              * Format: int64
-             * @description Messages in state failed.
+             * @description Of those, messages in state failed.
              */
             failed: number;
-            /** @description Messages with the flag delayed. */
+            /** @description Of those, messages with the flag delayed as the request is served. */
             delayed: components["schemas"]["LowerBoundCount"];
-            /** @description End-to-end latency of the messages executed in the window; null when there is none. */
+            /** @description Median and 95th percentile of the stage end_to_end over the window, selected by the time of the execution; null when there is no sample. */
             endToEnd: components["schemas"]["LatencySummary"] | (never | null);
         };
         /** @description A lane: a pair of selectors, with the ramps that serve it and counts for a window (ARCHITECTURE.md 21.4, 28.4). */
@@ -1617,10 +1652,12 @@ export interface components {
             offRamps: components["schemas"]["Ramp"][];
             counts: components["schemas"]["LaneCounts"];
         };
-        /** @description Every lane: the union of the pairs in lane_contracts and lanes (ARCHITECTURE.md 21.4). */
-        LaneList: {
+        /** @description A page of lanes, the union of the pairs in lane_contracts and lanes (ARCHITECTURE.md 21.4), sorted by source selector, then destination selector, both as unsigned integers (ARCHITECTURE.md 28.1). */
+        LanePage: {
             /** @description The lanes. */
             items: components["schemas"]["Lane"][];
+            /** @description Cursor of the next page; null when, and only when, the list has ended. Compare it with null: it is never empty. */
+            nextCursor: string | null;
         };
         /** @description Messages in each state. */
         MessageStateCounts: {
@@ -1718,7 +1755,7 @@ export interface components {
             chains: components["schemas"]["ChainStatusCounts"];
         };
         /**
-         * @description A latency (ARCHITECTURE.md 28.4). end_to_end: exec_time - sent_at of executed messages whose send was observed, placed in the window by exec_time. source_finality: source_ready_head_time - sent_at of messages whose readiness was witnessed, placed by source_ready_head_time. commit: committed_at - sent_at of 1.6 messages with a commit and an observed send, placed by committed_at. execution_after_ready: exec_time - source_ready_head_time, zero when negative, of executed messages whose readiness was witnessed, placed by exec_time.
+         * @description A latency (ARCHITECTURE.md 28.4). Every sample is a difference of two block timestamps, in whole seconds. end_to_end: exec_time - sent_at of executed messages whose send was observed, placed in the window by exec_time. source_finality: source_ready_head_time - sent_at of messages whose readiness was witnessed, placed by source_ready_head_time. commit: committed_at - sent_at of 1.6 messages with a commit and an observed send, placed by committed_at. execution_after_ready: exec_time - source_ready_head_time, zero when negative, of executed messages whose readiness was witnessed, placed by exec_time.
          * @enum {string}
          */
         LatencyStage: "end_to_end" | "source_finality" | "commit" | "execution_after_ready";
@@ -1762,7 +1799,7 @@ export interface components {
         LatencyStats: {
             dataMode: components["schemas"]["DataMode"];
             stage: components["schemas"]["LatencyStage"];
-            /** @description inferred for source_finality and execution_after_ready, which use the service's clock (rule source-ready/v1); observed otherwise. */
+            /** @description inferred for source_finality and execution_after_ready, because the moment of readiness comes from rule source-ready/v1; observed for end_to_end and commit. Every sample is a difference of two block timestamps. */
             provenance: components["schemas"]["Provenance"];
             /** @description source-ready/v1 when inferred; null when observed. */
             rule: components["schemas"]["RuleId"] | (null);
@@ -1833,7 +1870,7 @@ export interface components {
             /** @description The data sources the channel delivers. */
             dataSources: components["schemas"]["DataSource"][];
         };
-        /** @description The rules as configured, and the delivery channels (ARCHITECTURE.md 28.4). The configuration file is the only way to change them. */
+        /** @description The rules as configured, and the delivery channels (ARCHITECTURE.md 28.4). The configuration file is the only way to change them, and it bounds the lists, so they are returned whole, not paged (ARCHITECTURE.md 28.1). */
         AlertRuleList: {
             /** @description The rules, one per kind. */
             rules: components["schemas"]["AlertRule"][];
@@ -1854,7 +1891,7 @@ export interface components {
          *         "status": "resolved",
          *         "resolution": "cleared",
          *         "title": "Executions failed from Arbitrum One to Ethereum",
-         *         "summary": "The OffRamp recorded a failed execution that nothing followed for 10 minutes.",
+         *         "summary": "The destination OffRamp recorded a failed execution and no successful one followed for 10 minutes. A recorded failure need not be the message's fault (ARCHITECTURE.md 23.1).",
          *         "provenance": "inferred",
          *         "dataSource": "live",
          *         "laneId": "4949039107694359620-5009297550715157269",
@@ -1915,13 +1952,13 @@ export interface components {
         /** @description Data of reorg.detected: a reorganisation was recorded. */
         ReorgDetectedEvent: {
             /** @description Id of the reorganisation, as Reorg.id. */
-            reorgId: string;
+            reorgId: components["schemas"]["DecimalId"];
             chainSelector: components["schemas"]["ChainSelector"];
         };
         /** @description Data of incident.updated: an incident opened, changed or resolved. */
         IncidentUpdatedEvent: {
             /** @description Id of the incident, as Incident.id. */
-            incidentId: string;
+            incidentId: components["schemas"]["DecimalId"];
         };
         /** @description Data of lane.updated: a lane's contracts or their status changed. */
         LaneUpdatedEvent: {
@@ -2032,7 +2069,7 @@ export interface components {
         };
     };
     parameters: {
-        /** @description Chain selector. */
+        /** @description Chain selector. A malformed selector is 400. */
         ChainSelectorPath: components["schemas"]["ChainSelector"];
         /** @description Only items of this chain. */
         ChainSelectorQuery: components["schemas"]["ChainSelector"];
@@ -2040,8 +2077,8 @@ export interface components {
         Limit: number;
         /** @description The nextCursor of the previous page. It is opaque: it encodes the sort key of the last row the server examined, which need not be a row it returned, and a digest of the filters. A cursor used with other filters is 400 (ARCHITECTURE.md 28.1). */
         Cursor: string;
-        /** @description Incident id. */
-        IncidentId: string;
+        /** @description Incident id. A malformed id is 400. */
+        IncidentId: components["schemas"]["DecimalId"];
         /** @description Message id. */
         MessageId: components["schemas"]["Hash32"];
         /** @description Length of the window, in seconds, that ends at the moment of the request. At most 30 days (ARCHITECTURE.md 28.4). */
@@ -2129,7 +2166,8 @@ export interface operations {
                      *           "finality": {
                      *             "mode": "tag",
                      *             "safeTag": true,
-                     *             "source": "preset"
+                     *             "source": "preset",
+                     *             "expectedFinalitySeconds": 960
                      *           },
                      *           "status": "live",
                      *           "head": {
@@ -2151,8 +2189,7 @@ export interface operations {
                      *           "verifiedThrough": 21400499,
                      *           "ingest": {
                      *             "nextBlock": 21400626,
-                     *             "lagBlocks": 0,
-                     *             "lagSeconds": 2
+                     *             "lagBlocks": 0
                      *           },
                      *           "providersHealthy": 2,
                      *           "providersTotal": 2,
@@ -2170,7 +2207,8 @@ export interface operations {
                      *           "finality": {
                      *             "mode": "tag",
                      *             "safeTag": true,
-                     *             "source": "preset"
+                     *             "source": "preset",
+                     *             "expectedFinalitySeconds": 1140
                      *           },
                      *           "status": "live",
                      *           "head": {
@@ -2192,8 +2230,7 @@ export interface operations {
                      *           "verifiedThrough": 301274000,
                      *           "ingest": {
                      *             "nextBlock": 301280017,
-                     *             "lagBlocks": 0,
-                     *             "lagSeconds": 1
+                     *             "lagBlocks": 0
                      *           },
                      *           "providersHealthy": 2,
                      *           "providersTotal": 2,
@@ -2215,7 +2252,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Chain selector. */
+                /** @description Chain selector. A malformed selector is 400. */
                 chainSelector: components["parameters"]["ChainSelectorPath"];
             };
             cookie?: never;
@@ -2243,7 +2280,8 @@ export interface operations {
                      *       "finality": {
                      *         "mode": "tag",
                      *         "safeTag": true,
-                     *         "source": "preset"
+                     *         "source": "preset",
+                     *         "expectedFinalitySeconds": 1140
                      *       },
                      *       "status": "live",
                      *       "head": {
@@ -2265,8 +2303,7 @@ export interface operations {
                      *       "verifiedThrough": 301274000,
                      *       "ingest": {
                      *         "nextBlock": 301280017,
-                     *         "lagBlocks": 0,
-                     *         "lagSeconds": 1
+                     *         "lagBlocks": 0
                      *       },
                      *       "providersHealthy": 2,
                      *       "providersTotal": 2,
@@ -2376,10 +2413,49 @@ export interface operations {
                      *           "toBlock": null,
                      *           "nextBlock": 21400626,
                      *           "status": "active",
+                     *           "haltKind": null,
+                     *           "statusReason": null,
                      *           "percent": null,
-                     *           "blocksPerSecond": 0.08,
+                     *           "blocksPerSecond": null,
                      *           "etaSeconds": null,
+                     *           "createdAt": "2026-12-08T00:00:02Z",
                      *           "updatedAt": "2026-12-11T10:45:13Z"
+                     *         },
+                     *         {
+                     *           "chainSelector": "4949039107694359620",
+                     *           "chainId": 42161,
+                     *           "dataSource": "live",
+                     *           "stream": "backfill-1",
+                     *           "kind": "backfill",
+                     *           "fromBlock": 300000000,
+                     *           "toBlock": 300999999,
+                     *           "nextBlock": 300600000,
+                     *           "status": "active",
+                     *           "haltKind": null,
+                     *           "statusReason": null,
+                     *           "percent": 60,
+                     *           "blocksPerSecond": 100,
+                     *           "etaSeconds": 4000,
+                     *           "createdAt": "2026-12-11T09:05:00Z",
+                     *           "updatedAt": "2026-12-11T10:45:00Z"
+                     *         },
+                     *         {
+                     *           "chainSelector": "4949039107694359620",
+                     *           "chainId": 42161,
+                     *           "dataSource": "live",
+                     *           "stream": "backfill-0",
+                     *           "kind": "backfill",
+                     *           "fromBlock": 299000000,
+                     *           "toBlock": 299999999,
+                     *           "nextBlock": 299400000,
+                     *           "status": "halted",
+                     *           "haltKind": "range_failed",
+                     *           "statusReason": "blocks 299400000-299400099: every provider answered with an error; retried every minute",
+                     *           "percent": 40,
+                     *           "blocksPerSecond": 50,
+                     *           "etaSeconds": null,
+                     *           "createdAt": "2026-12-11T06:00:00Z",
+                     *           "updatedAt": "2026-12-11T08:13:20Z"
                      *         }
                      *       ]
                      *     }
@@ -2573,7 +2649,7 @@ export interface operations {
                      *           "status": "resolved",
                      *           "resolution": "cleared",
                      *           "title": "Executions failed from Arbitrum One to Ethereum",
-                     *           "summary": "The OffRamp recorded a failed execution that nothing followed for 10 minutes.",
+                     *           "summary": "The destination OffRamp recorded a failed execution and no successful one followed for 10 minutes. A recorded failure need not be the message's fault (ARCHITECTURE.md 23.1).",
                      *           "provenance": "inferred",
                      *           "dataSource": "live",
                      *           "laneId": "4949039107694359620-5009297550715157269",
@@ -2608,7 +2684,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Incident id. */
+                /** @description Incident id. A malformed id is 400. */
                 incidentId: components["parameters"]["IncidentId"];
             };
             cookie?: never;
@@ -2681,13 +2757,13 @@ export interface operations {
                 receiver?: components["schemas"]["HexBytes"];
                 /** @description The message was sent, committed or executed in this transaction. */
                 txHash?: components["schemas"]["Hash32"];
-                /** @description orderingTime at or after this time. */
+                /** @description orderingTime at or after this time, in UTC with a trailing Z. */
                 sentAfter?: components["schemas"]["Timestamp"];
-                /** @description orderingTime before this time. */
+                /** @description orderingTime before this time, in UTC with a trailing Z. */
                 sentBefore?: components["schemas"]["Timestamp"];
                 /** @description Search. 32 bytes of hex: a message id or a transaction hash. 20 bytes: a sender or receiver. Anything else is 400. */
                 q?: string;
-                /** @description sentAt_desc (default) and sentAt_asc order by (orderingTime, messageId); updatedAt_desc by (updatedAt, messageId). */
+                /** @description sentAt_desc (default) and sentAt_asc order by (orderingTime, messageId). updatedAt_desc orders by (updatedAt, messageId); it exists to follow changes and takes no other filter: with any parameter besides limit and cursor the answer is 400, because no index serves the combination (ARCHITECTURE.md 28.2). */
                 sort?: "sentAt_desc" | "sentAt_asc" | "updatedAt_desc";
                 /** @description Most items in one page. A page can be shorter than limit, or empty, and still have a nextCursor (ARCHITECTURE.md 28.1). */
                 limit?: components["parameters"]["Limit"];
@@ -2767,7 +2843,8 @@ export interface operations {
                      *               "finalityPolicy": {
                      *                 "mode": "tag",
                      *                 "safeTag": true,
-                     *                 "source": "preset"
+                     *                 "source": "preset",
+                     *                 "expectedFinalitySeconds": 960
                      *               }
                      *             }
                      *           },
@@ -2783,6 +2860,7 @@ export interface operations {
                      *             "delayed"
                      *           ],
                      *           "assessment": {
+                     *             "provenance": "inferred",
                      *             "rule": "execution-delay/v1",
                      *             "reason": "assessed"
                      *           },
@@ -2845,7 +2923,8 @@ export interface operations {
                      *               "finalityPolicy": {
                      *                 "mode": "tag",
                      *                 "safeTag": true,
-                     *                 "source": "preset"
+                     *                 "source": "preset",
+                     *                 "expectedFinalitySeconds": 1140
                      *               }
                      *             }
                      *           },
@@ -2869,6 +2948,7 @@ export interface operations {
                      *           "lastAttemptAt": "2026-12-11T10:30:47Z",
                      *           "flags": [],
                      *           "assessment": {
+                     *             "provenance": "inferred",
                      *             "rule": "execution-delay/v1",
                      *             "reason": "executed"
                      *           },
@@ -2933,6 +3013,7 @@ export interface operations {
                      *           "lastAttemptAt": "2026-12-11T09:41:35Z",
                      *           "flags": [],
                      *           "assessment": {
+                     *             "provenance": "inferred",
                      *             "rule": "execution-delay/v1",
                      *             "reason": "executed"
                      *           },
@@ -2995,7 +3076,8 @@ export interface operations {
                      *               "finalityPolicy": {
                      *                 "mode": "tag",
                      *                 "safeTag": true,
-                     *                 "source": "preset"
+                     *                 "source": "preset",
+                     *                 "expectedFinalitySeconds": 960
                      *               }
                      *             }
                      *           },
@@ -3021,6 +3103,7 @@ export interface operations {
                      *             "reorged"
                      *           ],
                      *           "assessment": {
+                     *             "provenance": "inferred",
                      *             "rule": "execution-delay/v1",
                      *             "reason": "executed"
                      *           },
@@ -3071,6 +3154,10 @@ export interface operations {
             query?: {
                 /** @description Length of the window, in seconds, that ends at the moment of the request. At most 30 days (ARCHITECTURE.md 28.4). */
                 windowSeconds?: components["parameters"]["WindowSeconds"];
+                /** @description Most items in one page. A page can be shorter than limit, or empty, and still have a nextCursor (ARCHITECTURE.md 28.1). */
+                limit?: components["parameters"]["Limit"];
+                /** @description The nextCursor of the previous page. It is opaque: it encodes the sort key of the last row the server examined, which need not be a row it returned, and a digest of the filters. A cursor used with other filters is 400 (ARCHITECTURE.md 28.1). */
+                cursor?: components["parameters"]["Cursor"];
             };
             header?: never;
             path?: never;
@@ -3078,7 +3165,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Every lane. */
+            /** @description A page of lanes. */
             200: {
                 headers: {
                     "X-Request-Id": components["headers"]["XRequestId"];
@@ -3089,6 +3176,195 @@ export interface operations {
                     /**
                      * @example {
                      *       "items": [
+                     *         {
+                     *           "id": "124615329519749607-5009297550715157269",
+                     *           "source": {
+                     *             "selector": "124615329519749607",
+                     *             "indexed": false,
+                     *             "chainId": null,
+                     *             "name": null,
+                     *             "displayName": null,
+                     *             "dataSource": null
+                     *           },
+                     *           "dest": {
+                     *             "selector": "5009297550715157269",
+                     *             "indexed": true,
+                     *             "chainId": 1,
+                     *             "name": "ethereum-mainnet",
+                     *             "displayName": "Ethereum",
+                     *             "dataSource": "live"
+                     *           },
+                     *           "dataSource": "live",
+                     *           "versions": [
+                     *             "1.6"
+                     *           ],
+                     *           "onRamps": [],
+                     *           "offRamps": [
+                     *             {
+                     *               "address": "0xd137d34390e73c961897a2d55962e8ef396947e9",
+                     *               "chainSelector": "5009297550715157269",
+                     *               "typeAndVersion": "OffRamp 1.6.0",
+                     *               "family": "1.6",
+                     *               "supported": true,
+                     *               "unsupportedReason": null,
+                     *               "active": true,
+                     *               "confirmed": true,
+                     *               "status": null
+                     *             }
+                     *           ],
+                     *           "counts": {
+                     *             "windowSeconds": 86400,
+                     *             "messages": 1,
+                     *             "notExecuted": 0,
+                     *             "failed": 0,
+                     *             "delayed": {
+                     *               "count": 0,
+                     *               "lowerBound": false
+                     *             },
+                     *             "endToEnd": null
+                     *           }
+                     *         },
+                     *         {
+                     *           "id": "4949039107694359620-5009297550715157269",
+                     *           "source": {
+                     *             "selector": "4949039107694359620",
+                     *             "indexed": true,
+                     *             "chainId": 42161,
+                     *             "name": "arbitrum-mainnet",
+                     *             "displayName": "Arbitrum One",
+                     *             "dataSource": "live"
+                     *           },
+                     *           "dest": {
+                     *             "selector": "5009297550715157269",
+                     *             "indexed": true,
+                     *             "chainId": 1,
+                     *             "name": "ethereum-mainnet",
+                     *             "displayName": "Ethereum",
+                     *             "dataSource": "live"
+                     *           },
+                     *           "dataSource": "live",
+                     *           "versions": [
+                     *             "2.0"
+                     *           ],
+                     *           "onRamps": [
+                     *             {
+                     *               "address": "0x673c48b940264db785a2b7205d6c8933533d724f",
+                     *               "chainSelector": "4949039107694359620",
+                     *               "typeAndVersion": "OnRamp 2.0.0",
+                     *               "family": "2.0",
+                     *               "supported": true,
+                     *               "unsupportedReason": null,
+                     *               "active": true,
+                     *               "confirmed": true,
+                     *               "status": {
+                     *                 "provenance": "inferred",
+                     *                 "rule": "lane-status/v1",
+                     *                 "gates": {
+                     *                   "enabled": true,
+                     *                   "feeQuoterEnabled": true,
+                     *                   "cursed": false,
+                     *                   "globallyCursed": false,
+                     *                   "routerCursed": false
+                     *                 },
+                     *                 "enabled": "enabled",
+                     *                 "cursed": "not_cursed",
+                     *                 "blockNumber": 301279980,
+                     *                 "checkedAt": "2026-12-11T10:45:06Z",
+                     *                 "unknownReason": null
+                     *               }
+                     *             }
+                     *           ],
+                     *           "offRamps": [
+                     *             {
+                     *               "address": "0x6fac13fabcf490da93b254d7ab477640754e4717",
+                     *               "chainSelector": "5009297550715157269",
+                     *               "typeAndVersion": "OffRamp 2.0.0",
+                     *               "family": "2.0",
+                     *               "supported": true,
+                     *               "unsupportedReason": null,
+                     *               "active": true,
+                     *               "confirmed": true,
+                     *               "status": {
+                     *                 "provenance": "inferred",
+                     *                 "rule": "lane-status/v1",
+                     *                 "gates": {
+                     *                   "enabled": true,
+                     *                   "feeQuoterEnabled": null,
+                     *                   "cursed": false,
+                     *                   "globallyCursed": false,
+                     *                   "routerCursed": false
+                     *                 },
+                     *                 "enabled": "enabled",
+                     *                 "cursed": "not_cursed",
+                     *                 "blockNumber": 21400620,
+                     *                 "checkedAt": "2026-12-11T10:45:02Z",
+                     *                 "unknownReason": null
+                     *               }
+                     *             }
+                     *           ],
+                     *           "counts": {
+                     *             "windowSeconds": 86400,
+                     *             "messages": 1,
+                     *             "notExecuted": 0,
+                     *             "failed": 0,
+                     *             "delayed": {
+                     *               "count": 0,
+                     *               "lowerBound": false
+                     *             },
+                     *             "endToEnd": {
+                     *               "p50": 2516,
+                     *               "p95": 2516
+                     *             }
+                     *           }
+                     *         },
+                     *         {
+                     *           "id": "5009297550715157269-124615329519749607",
+                     *           "source": {
+                     *             "selector": "5009297550715157269",
+                     *             "indexed": true,
+                     *             "chainId": 1,
+                     *             "name": "ethereum-mainnet",
+                     *             "displayName": "Ethereum",
+                     *             "dataSource": "live"
+                     *           },
+                     *           "dest": {
+                     *             "selector": "124615329519749607",
+                     *             "indexed": false,
+                     *             "chainId": null,
+                     *             "name": null,
+                     *             "displayName": null,
+                     *             "dataSource": null
+                     *           },
+                     *           "dataSource": "live",
+                     *           "versions": [
+                     *             "1.6"
+                     *           ],
+                     *           "onRamps": [
+                     *             {
+                     *               "address": "0x928e3c464edecde47f081f6d45750e6b75202d17",
+                     *               "chainSelector": "5009297550715157269",
+                     *               "typeAndVersion": "OnRamp 1.6.0",
+                     *               "family": "1.6",
+                     *               "supported": true,
+                     *               "unsupportedReason": null,
+                     *               "active": true,
+                     *               "confirmed": true,
+                     *               "status": null
+                     *             }
+                     *           ],
+                     *           "offRamps": [],
+                     *           "counts": {
+                     *             "windowSeconds": 86400,
+                     *             "messages": 0,
+                     *             "notExecuted": 0,
+                     *             "failed": 0,
+                     *             "delayed": {
+                     *               "count": 0,
+                     *               "lowerBound": false
+                     *             },
+                     *             "endToEnd": null
+                     *           }
+                     *         },
                      *         {
                      *           "id": "5009297550715157269-4949039107694359620",
                      *           "source": {
@@ -3192,200 +3468,12 @@ export interface operations {
                      *               "p95": 1131
                      *             }
                      *           }
-                     *         },
-                     *         {
-                     *           "id": "4949039107694359620-5009297550715157269",
-                     *           "source": {
-                     *             "selector": "4949039107694359620",
-                     *             "indexed": true,
-                     *             "chainId": 42161,
-                     *             "name": "arbitrum-mainnet",
-                     *             "displayName": "Arbitrum One",
-                     *             "dataSource": "live"
-                     *           },
-                     *           "dest": {
-                     *             "selector": "5009297550715157269",
-                     *             "indexed": true,
-                     *             "chainId": 1,
-                     *             "name": "ethereum-mainnet",
-                     *             "displayName": "Ethereum",
-                     *             "dataSource": "live"
-                     *           },
-                     *           "dataSource": "live",
-                     *           "versions": [
-                     *             "2.0"
-                     *           ],
-                     *           "onRamps": [
-                     *             {
-                     *               "address": "0x673c48b940264db785a2b7205d6c8933533d724f",
-                     *               "chainSelector": "4949039107694359620",
-                     *               "typeAndVersion": "OnRamp 2.0.0",
-                     *               "family": "2.0",
-                     *               "supported": true,
-                     *               "unsupportedReason": null,
-                     *               "active": true,
-                     *               "confirmed": true,
-                     *               "status": {
-                     *                 "provenance": "inferred",
-                     *                 "rule": "lane-status/v1",
-                     *                 "gates": {
-                     *                   "enabled": true,
-                     *                   "feeQuoterEnabled": true,
-                     *                   "cursed": false,
-                     *                   "globallyCursed": false,
-                     *                   "routerCursed": false
-                     *                 },
-                     *                 "enabled": "enabled",
-                     *                 "cursed": "not_cursed",
-                     *                 "blockNumber": 301279980,
-                     *                 "checkedAt": "2026-12-11T10:45:06Z",
-                     *                 "unknownReason": null
-                     *               }
-                     *             }
-                     *           ],
-                     *           "offRamps": [
-                     *             {
-                     *               "address": "0x6fac13fabcf490da93b254d7ab477640754e4717",
-                     *               "chainSelector": "5009297550715157269",
-                     *               "typeAndVersion": "OffRamp 2.0.0",
-                     *               "family": "2.0",
-                     *               "supported": true,
-                     *               "unsupportedReason": null,
-                     *               "active": true,
-                     *               "confirmed": true,
-                     *               "status": {
-                     *                 "provenance": "inferred",
-                     *                 "rule": "lane-status/v1",
-                     *                 "gates": {
-                     *                   "enabled": true,
-                     *                   "feeQuoterEnabled": null,
-                     *                   "cursed": false,
-                     *                   "globallyCursed": false,
-                     *                   "routerCursed": false
-                     *                 },
-                     *                 "enabled": "enabled",
-                     *                 "cursed": "not_cursed",
-                     *                 "blockNumber": 21400620,
-                     *                 "checkedAt": "2026-12-11T10:45:02Z",
-                     *                 "unknownReason": null
-                     *               }
-                     *             }
-                     *           ],
-                     *           "counts": {
-                     *             "windowSeconds": 86400,
-                     *             "messages": 1,
-                     *             "notExecuted": 0,
-                     *             "failed": 0,
-                     *             "delayed": {
-                     *               "count": 0,
-                     *               "lowerBound": false
-                     *             },
-                     *             "endToEnd": {
-                     *               "p50": 2516,
-                     *               "p95": 2516
-                     *             }
-                     *           }
-                     *         },
-                     *         {
-                     *           "id": "124615329519749607-5009297550715157269",
-                     *           "source": {
-                     *             "selector": "124615329519749607",
-                     *             "indexed": false,
-                     *             "chainId": null,
-                     *             "name": null,
-                     *             "displayName": null,
-                     *             "dataSource": null
-                     *           },
-                     *           "dest": {
-                     *             "selector": "5009297550715157269",
-                     *             "indexed": true,
-                     *             "chainId": 1,
-                     *             "name": "ethereum-mainnet",
-                     *             "displayName": "Ethereum",
-                     *             "dataSource": "live"
-                     *           },
-                     *           "dataSource": "live",
-                     *           "versions": [
-                     *             "1.6"
-                     *           ],
-                     *           "onRamps": [],
-                     *           "offRamps": [
-                     *             {
-                     *               "address": "0xd137d34390e73c961897a2d55962e8ef396947e9",
-                     *               "chainSelector": "5009297550715157269",
-                     *               "typeAndVersion": "OffRamp 1.6.0",
-                     *               "family": "1.6",
-                     *               "supported": true,
-                     *               "unsupportedReason": null,
-                     *               "active": true,
-                     *               "confirmed": true,
-                     *               "status": null
-                     *             }
-                     *           ],
-                     *           "counts": {
-                     *             "windowSeconds": 86400,
-                     *             "messages": 1,
-                     *             "notExecuted": 0,
-                     *             "failed": 0,
-                     *             "delayed": {
-                     *               "count": 0,
-                     *               "lowerBound": false
-                     *             },
-                     *             "endToEnd": null
-                     *           }
-                     *         },
-                     *         {
-                     *           "id": "5009297550715157269-124615329519749607",
-                     *           "source": {
-                     *             "selector": "5009297550715157269",
-                     *             "indexed": true,
-                     *             "chainId": 1,
-                     *             "name": "ethereum-mainnet",
-                     *             "displayName": "Ethereum",
-                     *             "dataSource": "live"
-                     *           },
-                     *           "dest": {
-                     *             "selector": "124615329519749607",
-                     *             "indexed": false,
-                     *             "chainId": null,
-                     *             "name": null,
-                     *             "displayName": null,
-                     *             "dataSource": null
-                     *           },
-                     *           "dataSource": "live",
-                     *           "versions": [
-                     *             "1.6"
-                     *           ],
-                     *           "onRamps": [
-                     *             {
-                     *               "address": "0x928e3c464edecde47f081f6d45750e6b75202d17",
-                     *               "chainSelector": "5009297550715157269",
-                     *               "typeAndVersion": "OnRamp 1.6.0",
-                     *               "family": "1.6",
-                     *               "supported": true,
-                     *               "unsupportedReason": null,
-                     *               "active": true,
-                     *               "confirmed": true,
-                     *               "status": null
-                     *             }
-                     *           ],
-                     *           "offRamps": [],
-                     *           "counts": {
-                     *             "windowSeconds": 86400,
-                     *             "messages": 0,
-                     *             "notExecuted": 0,
-                     *             "failed": 0,
-                     *             "delayed": {
-                     *               "count": 0,
-                     *               "lowerBound": false
-                     *             },
-                     *             "endToEnd": null
-                     *           }
                      *         }
-                     *       ]
+                     *       ],
+                     *       "nextCursor": null
                      *     }
                      */
-                    "application/json": components["schemas"]["LaneList"];
+                    "application/json": components["schemas"]["LanePage"];
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -3680,7 +3768,7 @@ export interface operations {
                      *             },
                      *             {
                      *               "name": "headStallAfter",
-                     *               "seconds": 300,
+                     *               "seconds": 0,
                      *               "laneId": null,
                      *               "chainSelector": "4949039107694359620"
                      *             }
@@ -3807,6 +3895,7 @@ export interface operations {
             /** @description The process is alive. */
             200: {
                 headers: {
+                    "Cache-Control": components["headers"]["CacheControl"];
                     "X-Request-Id": components["headers"]["XRequestId"];
                     [name: string]: unknown;
                 };
@@ -3819,7 +3908,6 @@ export interface operations {
                     "application/json": components["schemas"]["Liveness"];
                 };
             };
-            default: components["responses"]["Error"];
         };
     };
     getReadiness: {
@@ -3834,6 +3922,7 @@ export interface operations {
             /** @description The service is ready. */
             200: {
                 headers: {
+                    "Cache-Control": components["headers"]["CacheControl"];
                     "X-Request-Id": components["headers"]["XRequestId"];
                     [name: string]: unknown;
                 };
@@ -3857,9 +3946,10 @@ export interface operations {
                     "application/json": components["schemas"]["Readiness"];
                 };
             };
-            /** @description The service is not ready. */
+            /** @description The service is not ready: the same object, saying what is not ready. */
             503: {
                 headers: {
+                    "Cache-Control": components["headers"]["CacheControl"];
                     "X-Request-Id": components["headers"]["XRequestId"];
                     [name: string]: unknown;
                 };
@@ -3883,7 +3973,6 @@ export interface operations {
                     "application/json": components["schemas"]["Readiness"];
                 };
             };
-            default: components["responses"]["Error"];
         };
     };
     getMetrics: {

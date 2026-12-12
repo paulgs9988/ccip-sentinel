@@ -3,7 +3,7 @@ import { useChain, useProviders, useReorgs, useSyncStreams } from "../api/querie
 import { useDocumentTitle } from "../app/hooks";
 import { Panel } from "../ui/Card";
 import { EntityHeader } from "../ui/Entity";
-import { formatDecimal, formatInt, humanize } from "../ui/format";
+import { formatDuration, formatInt, humanize } from "../ui/format";
 import { CopyableHash } from "../ui/Hash";
 import { KeyValueList } from "../ui/KeyValue";
 import { RelativeTime } from "../ui/RelativeTime";
@@ -91,12 +91,19 @@ export function ChainDetailPage() {
               },
               { label: "Finality policy", value: <FinalityPolicyText finality={c.finality} /> },
               {
+                label: "Expected finality",
+                value: formatDuration(c.finality.expectedFinalitySeconds),
+                hint: "From the deployment's configuration; it sets the default of the finality-stall alert. No judgement about a message rests on it.",
+              },
+              {
                 label: "Ingest",
-                value: (
+                value: c.ingest ? (
                   <>
                     Next block <span className="num">{formatInt(c.ingest.nextBlock)}</span>, lag{" "}
-                    <span className="num">{formatInt(c.ingest.lagBlocks)}</span> blocks ({formatDecimal(c.ingest.lagSeconds)}s)
+                    <span className="num">{formatInt(c.ingest.lagBlocks)}</span> blocks
                   </>
+                ) : (
+                  <span className="muted">Not started: no live stream yet</span>
                 ),
               },
               { label: "Last reorg", value: c.lastReorgAt ? <RelativeTime iso={c.lastReorgAt} focusable /> : "None recorded" },

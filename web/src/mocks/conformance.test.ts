@@ -9,8 +9,56 @@ import { testFixtures } from "./server";
  * API serves, conforms to the schema the description gives for it. The checker
  * covers the subset of OpenAPI 3.0 schemas the description uses: $ref, type,
  * nullable, enum, allOf, anyOf, required, properties, additionalProperties,
- * items, pattern, minimum, maximum, minItems, maxItems and minLength.
+ * items, pattern, format, minimum, maximum, minItems, maxItems and minLength,
+ * with the formats date-time, uri-reference, int32 and int64. A schema with
+ * any other keyword or format fails the check rather than pass unchecked.
  */
+
+/** Keywords the checker validates. */
+const VALIDATED = new Set([
+  "$ref",
+  "type",
+  "nullable",
+  "enum",
+  "allOf",
+  "anyOf",
+  "required",
+  "properties",
+  "additionalProperties",
+  "items",
+  "pattern",
+  "format",
+  "minimum",
+  "maximum",
+  "minItems",
+  "maxItems",
+  "minLength",
+]);
+/** Keywords that only annotate and constrain nothing. */
+const ANNOTATIONS = new Set(["description", "example", "default", "title"]);
+const FORMATS = new Set(["date-time", "uri-reference", "int32", "int64"]);
+
+/** Throws on a keyword or format the checker does not implement, so that nothing passes unchecked. */
+function assertKnown(schema: Schema, at: string): void {
+  for (const k of Object.keys(schema)) {
+    if (!VALIDATED.has(k) && !ANNOTATIONS.has(k)) throw new Error(`${at}: the checker does not implement the keyword ${k}`);
+  }
+  if (schema.format !== undefined && !FORMATS.has(schema.format)) throw new Error(`${at}: the checker does not implement the format ${schema.format}`);
+}
+
+/** RFC 3986 URI reference: allowed characters only, well-formed percent escapes, and a reference a URL parser accepts. */
+export function isUriReference(v: string): boolean {
+  if (!/^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]*$/.test(v)) return false;
+  if (/%(?![0-9A-Fa-f]{2})/.test(v)) return false;
+  const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(v);
+  if (!scheme && /^[^/?#]*:/.test(v)) return false;
+  try {
+    new URL(v, "http://reference.invalid/");
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 interface Schema {
   $ref?: string;
@@ -62,6 +110,7 @@ function resolveRef<T>(ref: string): T {
 }
 
 function validate(schema: Schema, value: unknown, at = "$"): string[] {
+  assertKnown(schema, at);
   if (schema.$ref) return validate(resolveRef<Schema>(schema.$ref), value, at);
   const errors: string[] = [];
   if (schema.allOf) for (const s of schema.allOf) errors.push(...validate(s, value, at));
@@ -95,11 +144,14 @@ function validate(schema: Schema, value: unknown, at = "$"): string[] {
       if (typeof value !== "string") return [...errors, `${at}: expected a string`];
       if (schema.pattern && !new RegExp(schema.pattern).test(value)) errors.push(`${at}: ${value} does not match ${schema.pattern}`);
       if (schema.minLength !== undefined && value.length < schema.minLength) errors.push(`${at}: shorter than ${schema.minLength}`);
-      if (schema.format === "date-time" && !UTC.test(value)) errors.push(`${at}: ${value} is not an RFC 3339 time in UTC`);
+      if (schema.format === "date-time" && (!UTC.test(value) || Number.isNaN(Date.parse(value)))) errors.push(`${at}: ${value} is not an RFC 3339 time in UTC`);
+      if (schema.format === "uri-reference" && !isUriReference(value)) errors.push(`${at}: ${value} is not a URI reference`);
       break;
     case "integer":
     case "number":
       if (typeof value !== "number" || (schema.type === "integer" && !Number.isInteger(value))) return [...errors, `${at}: expected ${schema.type}`];
+      if (schema.format === "int32" && (value < -(2 ** 31) || value > 2 ** 31 - 1)) errors.push(`${at}: outside int32`);
+      if (schema.format === "int64" && !Number.isSafeInteger(value)) errors.push(`${at}: not an integer a client can hold exactly`);
       if (schema.minimum !== undefined && value < schema.minimum) errors.push(`${at}: below ${schema.minimum}`);
       if (schema.maximum !== undefined && value > schema.maximum) errors.push(`${at}: above ${schema.maximum}`);
       break;
@@ -125,6 +177,64 @@ function jsonResponses(): { where: string; path: string; operationId: string; st
   }
   return out;
 }
+
+/** Every schema in the description: components, parameters, responses and the stream's event data. */
+function everySchema(): { at: string; schema: Schema }[] {
+  const out: { at: string; schema: Schema }[] = [];
+  const visit = (schema: Schema, at: string) => {
+    out.push({ at, schema });
+    for (const [k, v] of Object.entries(schema.properties ?? {})) visit(v, `${at}.properties.${k}`);
+    if (schema.items) visit(schema.items, `${at}.items`);
+    if (typeof schema.additionalProperties === "object") visit(schema.additionalProperties, `${at}.additionalProperties`);
+    (schema.allOf ?? []).forEach((s, i) => visit(s, `${at}.allOf[${i}]`));
+    (schema.anyOf ?? []).forEach((s, i) => visit(s, `${at}.anyOf[${i}]`));
+  };
+  const walk = (node: unknown, at: string) => {
+    if (Array.isArray(node)) return node.forEach((n, i) => walk(n, `${at}[${i}]`));
+    if (!node || typeof node !== "object") return;
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      if (k === "schema") visit(v as Schema, `${at}.schema`);
+      else if (k === "schemas" || k === "x-sse-events") for (const [n, s] of Object.entries(v as Record<string, Schema>)) visit(s, `${at}.${k}.${n}`);
+      else if (k !== "example" && k !== "examples") walk(v, `${at}.${k}`);
+    }
+  };
+  walk(doc, "#");
+  return out;
+}
+
+describe("the conformance checker", () => {
+  it("implements every keyword and format the description uses", () => {
+    const unknown: string[] = [];
+    for (const { at, schema } of everySchema()) {
+      try {
+        assertKnown(schema, at);
+      } catch (err) {
+        unknown.push((err as Error).message);
+      }
+    }
+    expect(unknown).toEqual([]);
+  });
+
+  it("refuses a keyword or a format it does not implement", () => {
+    expect(() => validate({ type: "string", maxLength: 3 } as Schema, "abcd")).toThrow(/keyword maxLength/);
+    expect(() => validate({ type: "string", oneOf: [] } as Schema, "x")).toThrow(/keyword oneOf/);
+    expect(() => validate({ type: "string", format: "email" }, "x")).toThrow(/format email/);
+  });
+
+  it.each([
+    ["about:blank", true],
+    ["/api/v1/messages/0xab", true],
+    ["https://example.org/problems/bad-request?x=1#y", true],
+    ["../relative/path", true],
+    ["%41", true],
+    ["has space", false],
+    ["bad%zz", false],
+    ["a<b", false],
+    ["1abc:def", false],
+  ])("validates uri-reference: %s is %s", (value, ok) => {
+    expect(validate({ type: "string", format: "uri-reference" }, value)).toHaveLength(ok ? 0 : 1);
+  });
+});
 
 describe("api/openapi.yaml examples", () => {
   const cases = jsonResponses().flatMap(({ where, media }) => [
@@ -167,7 +277,7 @@ describe("mock API responses", () => {
     "/api/v1/chains/{chainSelector}": [`/api/v1/chains/${fx.chains[0]!.selector}`],
     "/api/v1/incidents/{incidentId}": fx.incidents.slice(0, 5).map((i) => `/api/v1/incidents/${i.id}`),
     "/api/v1/messages/{messageId}": fx.messages.map((m) => `/api/v1/messages/${m.summary.messageId}`),
-    "/api/v1/messages": ["/api/v1/messages?limit=200", "/api/v1/messages?state=orphaned&limit=200", "/api/v1/messages?flag=delayed&sort=updatedAt_desc"],
+    "/api/v1/messages": ["/api/v1/messages?limit=200", "/api/v1/messages?state=orphaned&limit=200", "/api/v1/messages?sort=updatedAt_desc", "/api/v1/messages?flag=delayed&sort=sentAt_asc"],
     "/api/v1/stats/latency": [
       "/api/v1/stats/latency",
       "/api/v1/stats/latency?stage=source_finality&windowSeconds=2592000",

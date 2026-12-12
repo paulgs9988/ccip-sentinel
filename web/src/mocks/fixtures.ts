@@ -111,7 +111,7 @@ const CHAIN_SEEDS: ChainSeed[] = [
     blockTimeSec: 12,
     head: 21_400_000,
     finalityLagBlocks: 64,
-    finality: { mode: "tag", safeTag: true, source: "preset" },
+    finality: { mode: "tag", safeTag: true, source: "preset", expectedFinalitySeconds: 960 },
     finalitySec: 900,
     status: "live",
   },
@@ -125,7 +125,7 @@ const CHAIN_SEEDS: ChainSeed[] = [
     blockTimeSec: 0.25,
     head: 301_250_000,
     finalityLagBlocks: 4_000,
-    finality: { mode: "tag", safeTag: true, source: "preset" },
+    finality: { mode: "tag", safeTag: true, source: "preset", expectedFinalitySeconds: 1_140 },
     finalitySec: 1_080,
     status: "live",
   },
@@ -139,7 +139,7 @@ const CHAIN_SEEDS: ChainSeed[] = [
     blockTimeSec: 1,
     head: 54_800_000,
     finalityLagBlocks: 3,
-    finality: { mode: "tag", tagOffset: 2, safeTag: false, source: "preset" },
+    finality: { mode: "tag", tagOffset: 2, safeTag: false, source: "preset", expectedFinalitySeconds: 10 },
     finalitySec: 10,
     status: "live",
   },
@@ -153,7 +153,7 @@ const CHAIN_SEEDS: ChainSeed[] = [
     blockTimeSec: 2,
     head: 66_900_000,
     finalityLagBlocks: 500,
-    finality: { mode: "depth", depth: 500, safeTag: false, source: "preset" },
+    finality: { mode: "depth", depth: 500, safeTag: false, source: "preset", expectedFinalitySeconds: 1_020 },
     finalitySec: 1_000,
     status: "degraded",
     statusReason: "Two of three providers are rate limited or have an open circuit.",
@@ -168,7 +168,7 @@ const CHAIN_SEEDS: ChainSeed[] = [
     blockTimeSec: 1,
     head: 48_200,
     finalityLagBlocks: 2,
-    finality: { mode: "tag", safeTag: true, source: "configured" },
+    finality: { mode: "tag", safeTag: true, source: "configured", expectedFinalitySeconds: 10 },
     finalitySec: 2,
     status: "live",
   },
@@ -182,10 +182,25 @@ const CHAIN_SEEDS: ChainSeed[] = [
     blockTimeSec: 1,
     head: 47_950,
     finalityLagBlocks: 2,
-    finality: { mode: "tag", safeTag: true, source: "configured" },
+    finality: { mode: "tag", safeTag: true, source: "configured", expectedFinalitySeconds: 10 },
     finalitySec: 2,
     status: "syncing",
     statusReason: "Backfill of historical blocks is in progress.",
+  },
+  {
+    chainId: 8453,
+    selector: "15971525489660198786",
+    name: "base-mainnet",
+    displayName: "Base",
+    networkType: "mainnet",
+    dataSource: "live",
+    blockTimeSec: 2,
+    head: 23_000_000,
+    finalityLagBlocks: 600,
+    finality: { mode: "tag", safeTag: true, source: "preset", expectedFinalitySeconds: 1_080 },
+    finalitySec: 1_080,
+    status: "unknown",
+    statusReason: "No ramp of the chain is confirmed yet, so it has no live stream (ARCHITECTURE.md 21.2).",
   },
 ];
 
@@ -231,7 +246,6 @@ const UNINDEXED_REF: ChainRef = { selector: UNINDEXED_SELECTOR, indexed: false, 
 function buildChains(rng: Rng, now: number, force?: DataSource): Chain[] {
   return CHAIN_SEEDS.map((s, i) => {
     const lagBlocks = s.status === "syncing" ? 1_840 : s.status === "degraded" ? rng.int(40, 90) : rng.int(0, 3);
-    const lagSeconds = Math.round(lagBlocks * s.blockTimeSec * 10) / 10 + (lagBlocks === 0 ? 1.2 : 0);
     const headAt = now - rng.int(0, 4) * 1000;
     const finalizedNumber = s.head - s.finalityLagBlocks;
     const finalizedAt = headAt - s.finalityLagBlocks * s.blockTimeSec * 1000;
@@ -254,7 +268,7 @@ function buildChains(rng: Rng, now: number, force?: DataSource): Chain[] {
         observedAt: iso(finalizedAt + 1_500),
       },
       verifiedThrough: finalizedNumber - rng.int(20, 400),
-      ingest: { nextBlock: s.head - lagBlocks + 1, lagBlocks, lagSeconds },
+      ingest: { nextBlock: s.head - lagBlocks + 1, lagBlocks },
       providersHealthy: i === 3 ? 1 : 2,
       providersTotal: i === 3 ? 3 : 2,
       updatedAt: iso(now - rng.int(0, 5) * 1000),
@@ -263,6 +277,15 @@ function buildChains(rng: Rng, now: number, force?: DataSource): Chain[] {
     if (s.finality.safeTag) chain.safe = { number: s.head - Math.ceil(s.finalityLagBlocks / 2), hash: rng.hex(32) };
     if (i === 0 || i === 3) chain.lastReorgAt = iso(now - rng.int(10, 300) * 60_000);
     if (s.status === "syncing") delete chain.verifiedThrough;
+    if (s.status === "unknown") {
+      // Nothing recorded yet, and no live stream until a ramp is confirmed (ARCHITECTURE.md 28.5).
+      delete chain.head;
+      delete chain.finalized;
+      delete chain.safe;
+      delete chain.verifiedThrough;
+      delete chain.lastReorgAt;
+      chain.ingest = null;
+    }
     return chain;
   });
 }
@@ -276,7 +299,7 @@ function buildViews(now: number, chains: Chain[]): Record<string, DestinationVie
   chains.forEach((c, i) => {
     const live = c.status === "live";
     const headMs = c.head ? Date.parse(c.head.timestamp) : null;
-    const liveFrom = iso(now - (i === 1 ? 20 : 72) * 3_600_000);
+    const liveFrom = iso(now - (i === 1 ? 4 : 72) * 3_600_000);
     const catchingUp = i === 2;
     out[c.selector] = {
       indexed: true,
@@ -356,6 +379,7 @@ function buildProviders(rng: Rng, now: number, chains: Chain[]): Provider[] {
 function buildSync(rng: Rng, now: number, chains: Chain[]): SyncStream[] {
   const out: SyncStream[] = [];
   chains.forEach((c, i) => {
+    if (c.ingest === null) return;
     const head = c.head?.number ?? 0;
     out.push({
       chainSelector: c.selector,
@@ -367,9 +391,12 @@ function buildSync(rng: Rng, now: number, chains: Chain[]): SyncStream[] {
       toBlock: null,
       nextBlock: c.ingest.nextBlock,
       status: c.status === "halted" ? "halted" : "active",
+      haltKind: c.status === "halted" ? "range_failed" : null,
+      statusReason: c.status === "halted" ? "A range kept failing; it is retried on its own." : null,
       percent: null,
-      blocksPerSecond: Math.round((1 / itemAt(CHAIN_SEEDS, i).blockTimeSec) * 100) / 100,
+      blocksPerSecond: null,
       etaSeconds: null,
+      createdAt: iso(now - 3 * 86_400_000),
       updatedAt: iso(now - rng.int(0, 5) * 1000),
     });
     if (i % 2 === 1 || c.status === "syncing") {
@@ -378,8 +405,12 @@ function buildSync(rng: Rng, now: number, chains: Chain[]): SyncStream[] {
       const complete = i === 1;
       const halted = i === 3;
       const pct = complete ? 100 : halted ? 41.7 : Math.round(rng.next() * 900) / 10;
-      const next = Math.round(from + ((to - from) * pct) / 100);
-      const bps = complete || halted ? null : rng.int(120, 900);
+      const next = complete ? to + 1 : Math.round(from + ((to - from) * pct) / 100);
+      const updatedAt = now - rng.int(0, 120) * 1000;
+      const createdAt = updatedAt - rng.int(1_800, 20_000) * 1000;
+      // The mean rate over the stream's whole life, pauses included (ARCHITECTURE.md 28.5).
+      const bps = next > from ? Math.round(((next - from) / ((updatedAt - createdAt) / 1000)) * 100) / 100 : null;
+      const status = complete ? "complete" : halted ? "halted" : "active";
       out.push({
         chainSelector: c.selector,
         chainId: c.chainId,
@@ -388,12 +419,15 @@ function buildSync(rng: Rng, now: number, chains: Chain[]): SyncStream[] {
         kind: "backfill",
         fromBlock: from,
         toBlock: to,
-        nextBlock: complete ? to + 1 : next,
-        status: complete ? "complete" : halted ? "halted" : "active",
+        nextBlock: next,
+        status,
+        haltKind: halted ? "range_failed" : null,
+        statusReason: halted ? `blocks ${next}-${next + 99}: every provider answered with an error; the range is retried on its own` : null,
         percent: pct,
         blocksPerSecond: bps,
-        etaSeconds: bps ? Math.round((to - next) / bps) : null,
-        updatedAt: iso(now - rng.int(0, 120) * 1000),
+        etaSeconds: status === "active" && bps ? Math.round((to - next + 1) / bps) : null,
+        createdAt: iso(createdAt),
+        updatedAt: iso(updatedAt),
       });
     }
   });
@@ -606,24 +640,80 @@ function buildMessages(rng: Rng, now: number, lanes: LaneInfo[], views: Record<s
   );
 }
 
-/** The lateness judgement of ARCHITECTURE.md 25.1, as core.AssessMessage makes it. */
-export function assessReason(input: {
+/** The inputs of core.AssessMessage (ARCHITECTURE.md 25.1), times in epoch milliseconds. */
+export interface AssessInput {
   state: MessageState;
+  version: MessageVersion;
+  /** Block time of the send; null when the send was not observed. */
   sentAt: number | null;
   ready: boolean;
+  readyHeadTime: number | null;
+  readyObservedAt: number | null;
+  readyWitnessed: boolean;
   view: DestinationView | null;
-}): Schemas["AssessmentReason"] {
-  const { state, sentAt, ready, view } = input;
-  if (state === "executed") return "executed";
-  if (state === "orphaned") return "orphaned";
-  if (sentAt === null) return "send_not_observed";
-  if (!ready) return "not_ready";
-  if (!view || !view.indexed) return "destination_not_indexed";
-  if (view.status !== "live" || view.seenUntil === null || view.seenAt === null) return "destination_not_live";
-  if (view.incomplete) return "destination_incomplete";
-  if (view.liveFrom === null || sentAt < Date.parse(view.liveFrom)) return "before_coverage";
-  if (view.coverageFrom === null || sentAt < Date.parse(view.coverageFrom)) return "destination_catching_up";
-  return "assessed";
+  delayedAfterSeconds: number;
+  stalledAfterSeconds: number;
+  committedAt: number | null;
+  /** 1.6: the OffRamp's manual-execution threshold; null when not known. */
+  manualExecutionThresholdSeconds: number | null;
+  reorged: boolean;
+}
+
+export interface AssessOutput {
+  reason: Schemas["AssessmentReason"];
+  flags: MessageFlag[];
+  base: number | null;
+  baseWitnessed: boolean | null;
+  executionDue: number | null;
+  stalledAt: number | null;
+}
+
+/** The lateness judgement of ARCHITECTURE.md 25.1, as core.AssessMessage makes it. */
+export function assessMessage(input: AssessInput): AssessOutput {
+  const { state, sentAt, view } = input;
+  const out: AssessOutput = { reason: "assessed", flags: [], base: null, baseWitnessed: null, executionDue: null, stalledAt: null };
+  let delayed = false;
+  let stalled = false;
+  if (state === "executed") out.reason = "executed";
+  else if (state === "orphaned") out.reason = "orphaned";
+  else if (sentAt === null) out.reason = "send_not_observed";
+  else if (!input.ready || input.readyHeadTime === null || input.readyObservedAt === null) out.reason = "not_ready";
+  else if (!view || !view.indexed) out.reason = "destination_not_indexed";
+  else if (view.status !== "live" || view.seenUntil === null || view.seenAt === null) out.reason = "destination_not_live";
+  else if (view.incomplete) out.reason = "destination_incomplete";
+  else if (view.liveFrom === null || sentAt < Date.parse(view.liveFrom)) out.reason = "before_coverage";
+  else if (view.coverageFrom === null || sentAt < Date.parse(view.coverageFrom)) out.reason = "destination_catching_up";
+  else {
+    const base = input.readyHeadTime;
+    const observed = input.readyObservedAt;
+    const seenUntil = Date.parse(view.seenUntil);
+    const seenAt = Date.parse(view.seenAt);
+    // Seen for at least d after readiness, on the chains' clocks and on the service's own (ARCHITECTURE.md 25.1).
+    const seenFor = (seconds: number) => seenUntil >= base + seconds * 1000 && seenAt >= observed + seconds * 1000;
+    out.base = base;
+    out.baseWitnessed = input.readyWitnessed;
+    out.executionDue = base + input.delayedAfterSeconds * 1000;
+    out.stalledAt = base + input.stalledAfterSeconds * 1000;
+    delayed = seenFor(input.delayedAfterSeconds);
+    stalled = seenFor(input.stalledAfterSeconds);
+  }
+  if (delayed) out.flags.push("delayed");
+  if (stalled) out.flags.push("stalled");
+  if (manualExecutionEligible(input)) out.flags.push("manual_execution_eligible");
+  if (input.reorged) out.flags.push("reorged");
+  return out;
+}
+
+/**
+ * A failed message waits for someone to execute it in both families. A committed 1.6 message becomes open to anyone
+ * once more than the OffRamp's threshold has passed since the commit, on the destination chain's clock.
+ */
+function manualExecutionEligible(input: AssessInput): boolean {
+  if (input.state === "failed") return true;
+  if (input.version !== "1.6" || input.state !== "committed") return false;
+  const seenUntil = input.view?.seenUntil ?? null;
+  if (input.manualExecutionThresholdSeconds === null || input.committedAt === null || seenUntil === null) return false;
+  return Date.parse(seenUntil) - input.committedAt > input.manualExecutionThresholdSeconds * 1000;
 }
 
 function buildMessage(
@@ -642,7 +732,8 @@ function buildMessage(
   const execSec = rng.int(8, 240);
   const sendObserved = srcChain !== undefined;
   const isReady = sendObserved && state !== "sent" && state !== "orphaned";
-  const hasCommit = v16 && dstChain !== undefined && (state === "committed" || state === "failed" || state === "executed") && rng.chance(0.9);
+  // A committed message always has a canonical commit that covers it; a later state may lack one that was not seen.
+  const hasCommit = v16 && dstChain !== undefined && (state === "committed" || ((state === "failed" || state === "executed") && rng.chance(0.9)));
   const attempted = state === "failed" || state === "executed";
   const retried = state === "executed" && rng.chance(0.15);
 
@@ -717,24 +808,31 @@ function buildMessage(
         }
       : null;
 
-  // Assessment, as core.AssessMessage would make it (ARCHITECTURE.md 25.1).
+  // Assessment, as core.AssessMessage would make it (ARCHITECTURE.md 25.1). reorged holds exactly when some event row
+  // of the message is not canonical: all of them for an orphaned message, a replaced copy of the send otherwise.
   const view = dstChain ? (views[dstChain.selector] ?? null) : null;
-  const reason = assessReason({ state, sentAt: sendObserved ? sentAtMs : null, ready: isReady, view });
-  const assessed = reason === "assessed";
-  const baseMs = assessed ? readyHeadMs : null;
-  const seenUntilMs = view?.seenUntil ? Date.parse(view.seenUntil) : null;
-  const seenAtMs = view?.seenAt ? Date.parse(view.seenAt) : null;
-  const flags: MessageFlag[] = [];
-  const late = (threshold: number) =>
-    baseMs !== null && readyObservedMs !== null && seenUntilMs !== null && seenAtMs !== null && seenUntilMs >= baseMs + threshold * 1000 && seenAtMs >= readyObservedMs + threshold * 1000;
-  if (assessed && late(DELAYED_AFTER_SEC)) flags.push("delayed");
-  if (assessed && late(STALLED_AFTER_SEC)) flags.push("stalled");
-  const manual =
-    state === "failed" ||
-    (v16 && state === "committed" && commitAtMs !== null && seenUntilMs !== null && seenUntilMs - commitAtMs > MANUAL_THRESHOLD_SEC * 1000);
-  if (manual) flags.push("manual_execution_eligible");
-  const reorged = state === "orphaned" || rng.chance(0.04);
-  if (reorged) flags.push("reorged");
+  const reorged = state === "orphaned" || (sendRef !== null && rng.chance(0.04));
+  const manualThreshold = v16 && dstChain ? MANUAL_THRESHOLD_SEC : null;
+  const assessment = assessMessage({
+    state,
+    version,
+    sentAt: sendObserved ? sentAtMs : null,
+    ready: isReady,
+    readyHeadTime: readyHeadMs,
+    readyObservedAt: readyObservedMs,
+    readyWitnessed: witnessed,
+    view,
+    delayedAfterSeconds: DELAYED_AFTER_SEC,
+    stalledAfterSeconds: STALLED_AFTER_SEC,
+    committedAt: commitAtMs,
+    manualExecutionThresholdSeconds: manualThreshold,
+    reorged,
+  });
+  const { reason, flags } = assessment;
+  const replacedSend =
+    reorged && canonical && sendRef
+      ? { ...sendRef, blockNumber: sendRef.blockNumber - rng.int(0, 2), blockHash: rng.hex(32), final: false }
+      : null;
 
   const orderingMs = sentAtMs !== null && sendObserved ? sentAtMs : (failAtMs ?? execAtMs ?? sentAtMs);
   const lastWrite = Math.max(readyAtMs ?? 0, commitAtMs ?? 0, execAtMs ?? 0, sendObserved ? sentAtMs : 0);
@@ -765,7 +863,7 @@ function buildMessage(
     firstAttemptAt: failAtMs !== null ? iso(failAtMs) : execAtMs !== null ? iso(execAtMs) : null,
     lastAttemptAt: execAtMs !== null ? iso(execAtMs) : null,
     flags,
-    assessment: { rule: "execution-delay/v1", reason },
+    assessment: { provenance: "inferred", rule: "execution-delay/v1", reason },
     orderingTime: iso(orderingMs),
     updatedAt: iso(lastWrite + 2_000),
   };
@@ -781,13 +879,27 @@ function buildMessage(
     txHash: r.txHash,
   });
   if (sendRef) {
+    if (replacedSend) {
+      timeline.push({
+        ...empty,
+        kind: "send",
+        status: "done",
+        provenance: "observed",
+        canonical: false,
+        final: false,
+        at: iso(sentAtMs),
+        ref: pointer(replacedSend),
+        detail: "CCIPMessageSent, first seen on a block that a reorganisation replaced.",
+      });
+    }
     timeline.push({ ...empty, kind: "send", status: "done", provenance: "observed", canonical, final: sendRef.final, at: iso(sentAtMs), ref: pointer(sendRef), detail: "CCIPMessageSent on the source OnRamp." });
     timeline.push({
       ...empty,
       kind: "source_finality",
       status: isReady ? "done" : "pending",
       provenance: "inferred",
-      canonical,
+      // Not an event row: neither canonical nor final applies (ARCHITECTURE.md 23.4).
+      canonical: null,
       final: null,
       at: sourceReady?.readyHeadTime ?? null,
       ref: null,
@@ -828,7 +940,7 @@ function buildMessage(
       kind: "verification",
       status: "not_observable",
       provenance: null,
-      canonical: true,
+      canonical: null,
       final: null,
       at: null,
       ref: null,
@@ -866,16 +978,17 @@ function buildMessage(
   if (failRef && failAtMs !== null) timeline.push(attempt(failRef, failAtMs, false));
   if (execRef && execAtMs !== null) timeline.push(attempt(execRef, execAtMs, success));
 
-  const row = (r: NonNullable<typeof sendRef>, contract: string, eventName: EventRow["eventName"], rootIndex: number | null = null): EventRow => ({
+  const row = (r: NonNullable<typeof sendRef>, contract: string, eventName: EventRow["eventName"], rootIndex: number | null = null, onCanonical = canonical): EventRow => ({
     ...pointer(r),
     rootIndex,
     contract,
     eventName,
     version,
-    canonical,
+    canonical: onCanonical,
     final: r.final,
   });
   const events: EventRow[] = [];
+  if (replacedSend) events.push(row(replacedSend, onRamp, "CCIPMessageSent", null, false));
   if (sendRef) events.push(row(sendRef, onRamp, "CCIPMessageSent"));
   if (commitRef) events.push(row(commitRef, offRamp, "CommitReportAccepted", 0));
   if (failRef) events.push(row(failRef, offRamp, "ExecutionStateChanged"));
@@ -922,14 +1035,14 @@ function buildMessage(
       provenance: "inferred",
       rule: "execution-delay/v1",
       reason,
-      base: baseMs !== null ? iso(baseMs) : null,
-      baseWitnessed: assessed ? witnessed : null,
-      executionDue: baseMs !== null ? iso(baseMs + DELAYED_AFTER_SEC * 1000) : null,
-      stalledAt: baseMs !== null ? iso(baseMs + STALLED_AFTER_SEC * 1000) : null,
+      base: assessment.base !== null ? iso(assessment.base) : null,
+      baseWitnessed: assessment.baseWitnessed,
+      executionDue: assessment.executionDue !== null ? iso(assessment.executionDue) : null,
+      stalledAt: assessment.stalledAt !== null ? iso(assessment.stalledAt) : null,
       inputs: {
         delayedAfterSeconds: DELAYED_AFTER_SEC,
         stalledAfterSeconds: STALLED_AFTER_SEC,
-        manualExecutionThresholdSeconds: v16 && dstChain ? MANUAL_THRESHOLD_SEC : null,
+        manualExecutionThresholdSeconds: manualThreshold,
         destination: view ?? {
           indexed: false,
           status: null,
@@ -994,14 +1107,14 @@ export function laneCounts(lane: Lane, messages: MockMessage[], views: Record<st
 const INCIDENT_TEMPLATES: { kind: IncidentKind; severity: Severity; scope: "chain" | "lane"; title: (x: string) => string; summary: string }[] = [
   { kind: "messages_delayed", severity: "warning", scope: "lane", title: (l) => `Messages delayed from ${l}`, summary: "Messages of the lane are past their execution due time." },
   { kind: "head_stalled", severity: "warning", scope: "chain", title: (c) => `${c} head has stopped advancing`, summary: "The block time of the recorded head is older than the chain's head-stall threshold." },
-  { kind: "executions_failed", severity: "warning", scope: "lane", title: (l) => `Executions failed from ${l}`, summary: "Messages of the lane failed to execute and have not been retried successfully." },
-  { kind: "reorg_beyond_finality", severity: "critical", scope: "chain", title: (c) => `Reorganisation beyond finality on ${c}`, summary: "A block recorded as final was replaced. Ingestion of the chain halted until an operator intervenes." },
+  { kind: "executions_failed", severity: "warning", scope: "lane", title: (l) => `Executions failed from ${l}`, summary: "The destination OffRamp recorded a failed execution for messages of the lane, and no successful one has been seen. That need not be the message's fault (ARCHITECTURE.md 23.1)." },
+  { kind: "reorg_beyond_finality", severity: "critical", scope: "chain", title: (c) => `Reorganisation beyond finality on ${c}`, summary: "A block recorded as final was replaced. The live stream halted with kind finality_violation and stays halted until it is resumed by hand (ARCHITECTURE.md 7.7)." },
   { kind: "reconciliation_mismatch", severity: "warning", scope: "chain", title: (c) => `Reconciliation mismatch on ${c}`, summary: "A final range, read again, differed from what was stored." },
   { kind: "finality_stalled", severity: "critical", scope: "chain", title: (c) => `Finality stalled on ${c}`, summary: "The finalized block has stopped following the head for longer than the chain's threshold." },
   { kind: "lane_cursed", severity: "critical", scope: "lane", title: (l) => `Lane cursed: ${l}`, summary: "The last status check found the lane cursed." },
   { kind: "lane_disabled", severity: "info", scope: "lane", title: (l) => `Lane disabled: ${l}`, summary: "The last status check found the lane disabled on one side." },
   { kind: "commit_unexecuted", severity: "warning", scope: "chain", title: (c) => `Committed messages not executed on ${c}`, summary: "Committed sequence numbers have no execution attempt." },
-  { kind: "chain_halted", severity: "critical", scope: "chain", title: (c) => `${c} ingestion halted`, summary: "A range kept failing and the live stream halted." },
+  { kind: "chain_halted", severity: "critical", scope: "chain", title: (c) => `${c} ingestion halted`, summary: "A range kept failing and the live stream halted with kind range_failed. The range is retried on its own; the first success resumes the stream (ARCHITECTURE.md 7.7)." },
   { kind: "all_providers_down", severity: "critical", scope: "chain", title: (c) => `All RPC providers down on ${c}`, summary: "No provider of the chain could be used." },
   { kind: "unsupported_contract", severity: "warning", scope: "chain", title: (c) => `Unsupported contract on ${c}`, summary: "Discovery found a ramp of a version that is not indexed." },
   { kind: "decode_failures", severity: "warning", scope: "chain", title: (c) => `Logs that do not decode on ${c}`, summary: "Logs of indexed contracts are quarantined because they do not decode." },

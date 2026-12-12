@@ -47,6 +47,11 @@ export function useSearchState() {
  * Cursor pagination state: a stack of cursors so Previous works with opaque
  * forward-only cursors. Resets when `resetKey` (the filters) changes.
  */
+/** Whether a page has a next one: its nextCursor is not null. An empty or short page can still have one. */
+export function hasNextPage(page: { nextCursor: string | null } | undefined): boolean {
+  return page !== undefined && page.nextCursor !== null;
+}
+
 export function useCursorPages(resetKey: string) {
   const [state, setState] = useState<{ key: string; stack: (string | undefined)[] }>({ key: resetKey, stack: [undefined] });
   const stack = state.key === resetKey ? state.stack : [undefined];
@@ -55,8 +60,9 @@ export function useCursorPages(resetKey: string) {
     cursor,
     page: stack.length,
     hasPrevious: stack.length > 1,
+    /** Moves to the page a nextCursor names. A list has ended only when nextCursor is null (ARCHITECTURE.md 28.1). */
     next: (nextCursor: string | null | undefined) => {
-      if (nextCursor) setState({ key: resetKey, stack: [...stack, nextCursor] });
+      if (nextCursor !== null && nextCursor !== undefined) setState({ key: resetKey, stack: [...stack, nextCursor] });
     },
     previous: () => setState({ key: resetKey, stack: stack.length > 1 ? stack.slice(0, -1) : stack }),
   };

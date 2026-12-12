@@ -101,12 +101,61 @@ describe("Messages", () => {
     }, T);
 
     server.use(http.get("*/api/v1/messages", () => HttpResponse.json({ items: [], nextCursor: null })));
-    await user.type(screen.getByRole("searchbox"), "0xdeadbeef{Enter}");
+    await user.type(screen.getByRole("searchbox"), `0x${"de".repeat(20)}{Enter}`);
     expect(await screen.findByText("No messages match these filters", undefined, T)).toBeInTheDocument();
     const clearButtons = screen.getAllByRole("button", { name: "Clear filters" });
     await user.click(clearButtons[clearButtons.length - 1]!);
     await waitFor(() => expect(router.state.location.search).toBe(""));
     server.events.removeAllListeners();
+  });
+});
+
+describe("Messages: assessment, search and order", () => {
+  it("shows the assessment of every row that is not executed, and says why one could not be judged", async () => {
+    renderApp("/messages?limit=200");
+    const table = await screen.findByRole("table", { name: "Messages" }, T);
+    await waitFor(() => expect(table.querySelectorAll("[data-assessment]").length).toBeGreaterThan(0), T);
+    const cells = [...table.querySelectorAll<HTMLElement>("[data-assessment]")];
+    const notAssessed = cells.filter((c) => c.dataset.assessment !== "assessed");
+    const assessed = cells.filter((c) => c.dataset.assessment === "assessed");
+    expect(notAssessed.length).toBeGreaterThan(0);
+    for (const c of notAssessed) expect(c).toHaveTextContent(/^Not assessed: /);
+    for (const c of assessed) expect(c).toHaveTextContent(/^Assessed: (late|not late)/);
+    for (const c of cells) expect(c.querySelector("[data-provenance-badge='inferred']")).not.toBeNull();
+  });
+
+  it("refuses a search the API would refuse, says so and sends nothing", async () => {
+    const user = userEvent.setup();
+    const urls: string[] = [];
+    server.events.on("request:start", ({ request }) => {
+      if (request.url.includes("/api/v1/messages")) urls.push(request.url);
+    });
+    const { router } = renderApp("/messages");
+    await screen.findByRole("table", { name: "Messages" }, T);
+    await waitFor(() => expect(urls.length).toBeGreaterThan(0), T);
+    const before = urls.length;
+    await user.type(screen.getByRole("searchbox"), "hello world{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Nothing was searched");
+    expect(screen.getByRole("searchbox")).toHaveAttribute("aria-invalid", "true");
+    expect(router.state.location.search).toBe("");
+    expect(urls.slice(before).some((u) => u.includes("q="))).toBe(false);
+  });
+
+  it("offers no filter with the order that follows changes, and sends none", async () => {
+    const user = userEvent.setup();
+    let lastUrl = "";
+    server.events.on("request:start", ({ request }) => {
+      if (request.url.includes("/api/v1/messages")) lastUrl = request.url;
+    });
+    const { router } = renderApp("/messages?state=failed");
+    await screen.findByRole("table", { name: "Messages" }, T);
+    await user.selectOptions(screen.getByRole("combobox", { name: "Order" }), "updatedAt_desc");
+    await waitFor(() => expect(router.state.location.search).toBe("?sort=updatedAt_desc"));
+    await waitFor(() => expect(lastUrl).toContain("sort=updatedAt_desc"), T);
+    expect(new URL(lastUrl).searchParams.has("state")).toBe(false);
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: "Failed" })).toBeNull();
+    expect(document.querySelector("[data-filters-unavailable]")).not.toBeNull();
   });
 });
 
@@ -121,6 +170,31 @@ describe("Message detail", () => {
   });
 });
 
+describe("Message timeline and latencies", () => {
+  it("titles the 2.0 verification step as not observable, never as completed", async () => {
+    const fx = testFixtures();
+    const m = fx.messages.find((x) => x.summary.version === "2.0" && x.summary.state === "executed")!;
+    renderApp(`/messages/${m.summary.messageId}`);
+    const timeline = await screen.findByRole("list", { name: "Message lifecycle" }, T);
+    expect(within(timeline).getByText("Off-chain verification (not observable)")).toBeInTheDocument();
+    expect(within(timeline).queryByText(/Verified off-chain/)).toBeNull();
+    expect(within(timeline).queryByText(/reorged out/)).toBeNull();
+  });
+
+  it("shows the inferred latencies with their provenance and rule", async () => {
+    const fx = testFixtures();
+    const m = fx.messages.find((x) => x.summary.state === "executed" && x.summary.sourceReady?.witnessed === true)!;
+    renderApp(`/messages/${m.summary.messageId}`);
+    await screen.findByRole("list", { name: "Message lifecycle" }, T);
+    const inferred = [...document.querySelectorAll<HTMLElement>("[data-latency-provenance='inferred']")];
+    expect(inferred).toHaveLength(2);
+    for (const el of inferred) {
+      expect(el.querySelector("[data-provenance-badge='inferred']")).not.toBeNull();
+      expect(el).toHaveTextContent("source-ready/v1");
+    }
+  });
+});
+
 describe("Message readiness", () => {
   it.each([true, false])("says in words whether readiness was witnessed (%s)", async (witnessed) => {
     const fx = testFixtures();
@@ -132,6 +206,19 @@ describe("Message readiness", () => {
       expect(screen.getByText("Not measured: readiness not witnessed")).toBeInTheDocument();
       expect(screen.getByText(/^at least /)).toBeInTheDocument();
     }
+  });
+});
+
+describe("Chains without a live stream", () => {
+  it("say not started where the ingest position would be", async () => {
+    const fx = testFixtures();
+    const c = fx.chains.find((x) => x.ingest === null)!;
+    expect(c).toBeDefined();
+    renderApp("/chains");
+    const table = await screen.findByRole("table", { name: "Chains" }, T);
+    await waitFor(() => expect(within(table).getAllByText("Not started").length).toBeGreaterThan(0), T);
+    renderApp(`/chains/${c.selector}`);
+    expect(await screen.findByText("Not started: no live stream yet", undefined, T)).toBeInTheDocument();
   });
 });
 
@@ -204,6 +291,13 @@ describe("Providers and Sync", () => {
     await waitFor(() => expect(within(table).getAllByRole("progressbar").length).toBeGreaterThan(0), T);
     expect(within(table).getAllByText("Live tail").length).toBeGreaterThan(0);
   });
+
+  it("says how a halted stream resumes, neutrally", async () => {
+    renderApp("/sync");
+    const table = await screen.findByRole("table", { name: "Sync streams" });
+    await waitFor(() => expect(table.querySelector("[data-halt-kind='range_failed']")).not.toBeNull(), T);
+    expect(table.querySelector("[data-halt-kind='range_failed']")).toHaveTextContent("retried on its own");
+  });
 });
 
 describe("entities show their own data source, not their chain's", () => {
@@ -257,6 +351,54 @@ describe("Latency", () => {
     await waitFor(() => expect(within(lanes).getAllByRole("button", { name: "Show distribution" }).length).toBeGreaterThan(0), T);
     await user.click(within(lanes).getAllByRole("button", { name: "Show distribution" })[0]!);
     await waitFor(() => expect(router.state.location.search).toMatch(/sourceSelector=\d+&destSelector=\d+/));
+  });
+
+  it("labels an inferred stage with its provenance and rule", async () => {
+    renderApp("/latency?stage=execution_after_ready&window=2592000");
+    await waitFor(() => expect(document.querySelector("[data-stats-provenance='inferred']")).not.toBeNull(), T);
+    const p = document.querySelector<HTMLElement>("[data-stats-provenance]")!;
+    expect(p.querySelector("[data-provenance-badge='inferred']")).not.toBeNull();
+    expect(p).toHaveTextContent("source-ready/v1");
+  });
+
+  it("shows each lane's contract status, and never as healthy when a gate is closed or unknown", async () => {
+    const fx = testFixtures();
+    renderApp("/latency");
+    const lanes = await screen.findByRole("table", { name: "Lanes" }, T);
+    await waitFor(() => expect(lanes.querySelectorAll("[data-lane-health]").length).toBe(fx.lanes.length), T);
+    const health = [...lanes.querySelectorAll<HTMLElement>("[data-lane-health]")].map((d) => d.dataset.laneHealth);
+    expect(health).toContain("disabled");
+    expect(health).toContain("unknown");
+    expect(health).toContain("open");
+    const unknown = lanes.querySelector<HTMLDetailsElement>("[data-lane-health='unknown']")!;
+    expect(unknown).toHaveTextContent("Status unknown");
+    expect(unknown).toHaveTextContent(/Unknown because routerCursed/);
+    expect(unknown.querySelector("[data-provenance-badge='inferred']")).not.toBeNull();
+    expect(unknown).toHaveTextContent("lane-status/v1");
+    const marks = lanes.textContent ?? "";
+    expect(marks).toContain("Unsupported: older version");
+    expect(marks).toContain("Not confirmed yet");
+    expect(marks).toContain("No longer named by the Router");
+  });
+
+  it("reads every page of lanes", async () => {
+    const fx = testFixtures();
+    const cursors: (string | null)[] = [];
+    server.events.on("request:start", ({ request }) => {
+      if (request.url.includes("/api/v1/lanes")) cursors.push(new URL(request.url).searchParams.get("cursor"));
+    });
+    // Pages of one lane each: the dashboard must follow nextCursor to the end.
+    server.use(
+      http.get("*/api/v1/lanes", ({ request }) => {
+        const cursor = new URL(request.url).searchParams.get("cursor");
+        const i = cursor === null ? 0 : Number(cursor);
+        return HttpResponse.json({ items: [fx.lanes[i]!], nextCursor: i + 1 < fx.lanes.length ? String(i + 1) : null });
+      }),
+    );
+    renderApp("/latency");
+    const lanes = await screen.findByRole("table", { name: "Lanes" }, T);
+    await waitFor(() => expect(lanes.querySelectorAll("[data-lane-health]").length).toBe(fx.lanes.length), T);
+    expect(cursors.length).toBeGreaterThanOrEqual(fx.lanes.length);
   });
 
   it("explains an empty sample", async () => {

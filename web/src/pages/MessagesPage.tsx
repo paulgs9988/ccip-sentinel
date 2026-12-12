@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { useMessages } from "../api/queries";
 import { MESSAGE_FLAGS, MESSAGE_SORTS, MESSAGE_STATES, type MessageFlag, type MessageSort, type MessageState, type MessageSummary } from "../api/types";
-import { useChainIndex, useCursorPages, useSearchState } from "../app/hooks";
+import { hasNextPage, useChainIndex, useCursorPages, useSearchState } from "../app/hooks";
 import { PageHeader } from "../app/Page";
 import { ProvenanceBadge, Tag } from "../ui/Badge";
 import { ChainRefLabel } from "../ui/Entity";
@@ -12,6 +12,7 @@ import { CopyableHash } from "../ui/Hash";
 import { RelativeTime } from "../ui/RelativeTime";
 import { StatusPill } from "../ui/StatusPill";
 import { useNow } from "../ui/clock";
+import { assessmentText } from "./shared";
 import { EmptyRows, EntityTable, type Column, type SortState } from "../ui/Table";
 
 const SORT_LABEL: Record<MessageSort, string> = {
@@ -20,19 +21,31 @@ const SORT_LABEL: Record<MessageSort, string> = {
   updatedAt_desc: "Recently updated first",
 };
 
-function SearchBox({ value, onSubmit }: { value: string; onSubmit: (v: string) => void }) {
+/** What the q parameter accepts: 32 bytes of hex (a message id or transaction hash) or 20 bytes (an address) (ARCHITECTURE.md 28.2). */
+const SEARCH_PATTERN = /^0x([0-9a-f]{40}|[0-9a-f]{64})$/;
+
+function SearchBox({ value, onSubmit, disabled = false }: { value: string; onSubmit: (v: string) => void; disabled?: boolean }) {
   const [draft, setDraft] = useState(value);
   const [synced, setSynced] = useState(value);
+  const [invalid, setInvalid] = useState(false);
   if (synced !== value) {
     setSynced(value);
     setDraft(value);
+    setInvalid(false);
   }
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    onSubmit(draft.trim().toLowerCase().slice(0, 128));
+    const v = draft.trim().toLowerCase();
+    // Anything the server would refuse is refused here, and nothing is sent.
+    if (v !== "" && !SEARCH_PATTERN.test(v)) {
+      setInvalid(true);
+      return;
+    }
+    setInvalid(false);
+    onSubmit(v);
   };
   return (
-    <form className="field field--search" onSubmit={submit} role="search">
+    <form className="field field--search" onSubmit={submit} role="search" noValidate>
       <label className="field__label" htmlFor="message-search">
         Search
       </label>
@@ -44,13 +57,39 @@ function SearchBox({ value, onSubmit }: { value: string; onSubmit: (v: string) =
           placeholder="Message id, transaction hash or address"
           value={draft}
           maxLength={128}
-          onChange={(e) => setDraft(e.target.value)}
+          disabled={disabled}
+          aria-invalid={invalid}
+          aria-describedby={invalid ? "message-search-error" : undefined}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            setInvalid(false);
+          }}
         />
-        <button type="submit" className="button">
+        <button type="submit" className="button" disabled={disabled}>
           Search
         </button>
       </div>
+      {invalid ? (
+        <p id="message-search-error" className="field__error" role="alert">
+          Enter a message id or transaction hash (0x and 64 hex digits) or an address (0x and 40 hex digits). Nothing was searched.
+        </p>
+      ) : null}
     </form>
+  );
+}
+
+function AssessmentCell({ m }: { m: MessageSummary }) {
+  if (m.state === "executed") return <span className="muted">Executed</span>;
+  const a = m.assessment;
+  return (
+    <span className="cluster" data-assessment={a.reason}>
+      {a.reason === "assessed" ? (
+        <span>{m.flags.some((f) => f === "delayed" || f === "stalled") ? "Assessed: late" : "Assessed: not late"}</span>
+      ) : (
+        <Tag tone="info">{assessmentText(a.reason)}</Tag>
+      )}
+      <ProvenanceBadge provenance={a.provenance} rule={a.rule} />
+    </span>
   );
 }
 
@@ -62,19 +101,29 @@ export function MessagesPage() {
   const flags = search.getAll("flag") as MessageFlag[];
   const q = search.get("q");
   const sort = (search.get("sort") || "sentAt_desc") as MessageSort;
+  // updatedAt_desc follows changes and takes no other filter (ARCHITECTURE.md 28.2).
+  const followChanges = sort === "updatedAt_desc";
   const { list } = useChainIndex();
   const now = useNow();
   const pages = useCursorPages(search.params.toString());
-  const messages = useMessages({
-    sourceSelector: sourceSelector || undefined,
-    destSelector: destSelector || undefined,
-    state: states,
-    flag: flags,
-    q: q || undefined,
-    sort,
-    limit: 50,
-    cursor: pages.cursor,
-  });
+  const messages = useMessages(
+    followChanges
+      ? { sort, limit: 50, cursor: pages.cursor }
+      : {
+          sourceSelector: sourceSelector || undefined,
+          destSelector: destSelector || undefined,
+          state: states,
+          flag: flags,
+          q: q || undefined,
+          sort,
+          limit: 50,
+          cursor: pages.cursor,
+        },
+  );
+  const setSort = (v: string) => {
+    if (v === "updatedAt_desc") search.setMany({ sort: v, q: "", sourceSelector: "", destSelector: "", state: [], flag: [] });
+    else search.set("sort", v === "sentAt_desc" ? "" : v);
+  };
   const chainOptions = list.map((c) => ({ value: c.selector, label: c.displayName }));
   const tableSort: SortState | undefined =
     sort === "sentAt_asc" ? { id: "sent", dir: "asc" } : sort === "sentAt_desc" ? { id: "sent", dir: "desc" } : undefined;
@@ -119,6 +168,7 @@ export function MessagesPage() {
           <span className="muted">–</span>
         ),
     },
+    { id: "assessment", header: "Assessment", cell: (m) => <AssessmentCell m={m} /> },
     { id: "seq", header: "Seq", align: "end", cell: (m) => <span className="num">{formatInt(m.sequenceNumber)}</span> },
     {
       id: "sender",
@@ -153,18 +203,26 @@ export function MessagesPage() {
     <>
       <PageHeader title="Messages" description="Cross-chain messages, newest first. Filter by lane, state and flags, or search by id, transaction hash or address." />
       <FilterBar active={search.active} onReset={search.clear}>
-        <SearchBox value={q} onSubmit={(v) => search.set("q", v)} />
-        <SelectField label="Source" value={sourceSelector} onChange={(v) => search.set("sourceSelector", v)} options={chainOptions} allLabel="Any source" />
-        <SelectField label="Destination" value={destSelector} onChange={(v) => search.set("destSelector", v)} options={chainOptions} allLabel="Any destination" />
         <SelectField
           label="Order"
           value={sort}
-          onChange={(v) => search.set("sort", v === "sentAt_desc" ? "" : v)}
+          onChange={setSort}
           options={MESSAGE_SORTS.map((v) => ({ value: v, label: SORT_LABEL[v] }))}
           allLabel={null}
         />
-        <CheckboxGroup legend="State" options={MESSAGE_STATES.map((s) => ({ value: s, label: humanize(s) }))} values={states} onChange={(v) => search.set("state", v)} />
-        <CheckboxGroup legend="Flags" options={MESSAGE_FLAGS.map((f) => ({ value: f, label: humanize(f) }))} values={flags} onChange={(v) => search.set("flag", v)} />
+        {followChanges ? (
+          <p className="muted small" data-filters-unavailable>
+            The order &ldquo;{SORT_LABEL.updatedAt_desc}&rdquo; follows changes and takes no filter. Choose another order to filter or search.
+          </p>
+        ) : (
+          <>
+            <SearchBox value={q} onSubmit={(v) => search.set("q", v)} />
+            <SelectField label="Source" value={sourceSelector} onChange={(v) => search.set("sourceSelector", v)} options={chainOptions} allLabel="Any source" />
+            <SelectField label="Destination" value={destSelector} onChange={(v) => search.set("destSelector", v)} options={chainOptions} allLabel="Any destination" />
+            <CheckboxGroup legend="State" options={MESSAGE_STATES.map((s) => ({ value: s, label: humanize(s) }))} values={states} onChange={(v) => search.set("state", v)} />
+            <CheckboxGroup legend="Flags" options={MESSAGE_FLAGS.map((f) => ({ value: f, label: humanize(f) }))} values={flags} onChange={(v) => search.set("flag", v)} />
+          </>
+        )}
       </FilterBar>
       <EntityTable
         label="Messages"
@@ -191,14 +249,14 @@ export function MessagesPage() {
         pagination={{
           page: pages.page,
           hasPrevious: pages.hasPrevious,
-          hasNext: Boolean(messages.data?.nextCursor),
+          hasNext: hasNextPage(messages.data),
           onPrevious: pages.previous,
           onNext: () => pages.next(messages.data?.nextCursor),
         }}
         empty={
           <EmptyRows
             title={
-              messages.data?.nextCursor
+              hasNextPage(messages.data)
                 ? "No matching messages on this page"
                 : search.active
                   ? "No messages match these filters"
@@ -212,7 +270,7 @@ export function MessagesPage() {
               ) : undefined
             }
           >
-            {messages.data?.nextCursor
+            {hasNextPage(messages.data)
               ? "The server examined part of the list and found none here; more remain. Use Next to continue."
               : search.active
                 ? "Try a wider lane or state selection."

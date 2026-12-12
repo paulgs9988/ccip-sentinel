@@ -1,6 +1,6 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { api, unwrap } from "./client";
-import type { QueryParams } from "./types";
+import type { Lane, QueryParams } from "./types";
 
 /**
  * Query keys. The first element names the resource; live-update hints invalidate
@@ -119,10 +119,24 @@ export function useIncident(id: string) {
   });
 }
 
+/** Pages through every lane (ARCHITECTURE.md 28.1). A list ends only when nextCursor is null. */
+export async function fetchAllLanes(maxPages = 100): Promise<{ items: Lane[] }> {
+  const items: Lane[] = [];
+  let cursor: string | null = null;
+  for (let page = 0; page < maxPages; page++) {
+    const query: QueryParams<"listLanes"> = cursor === null ? { limit: 200 } : { limit: 200, cursor };
+    const body = await unwrap(api().GET("/api/v1/lanes", { params: { query } }));
+    items.push(...body.items);
+    cursor = body.nextCursor;
+    if (cursor === null) return { items };
+  }
+  throw new Error(`The list of lanes did not end within ${maxPages} pages.`);
+}
+
 export function useLanes() {
   return useQuery({
     queryKey: queryKeys.lanes(),
-    queryFn: () => unwrap(api().GET("/api/v1/lanes")),
+    queryFn: () => fetchAllLanes(),
   });
 }
 

@@ -58,7 +58,7 @@ describe("Problem responses", () => {
   });
 
   it("render a not-found detail view with its request id", async () => {
-    renderApp(`/incidents/inc-missing`);
+    renderApp(`/incidents/999999`);
     const alert = await screen.findByRole("alert", undefined, { timeout: 4_000 });
     expect(alert).toHaveTextContent("Not Found");
     expect(alert.querySelector("[data-request-id]")?.getAttribute("data-request-id")).toMatch(/^req-mock-/);

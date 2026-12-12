@@ -7,7 +7,7 @@ import { DataModeTag } from "../ui/Badge";
 import { Panel } from "../ui/Card";
 import { ProgressBar } from "../ui/charts";
 import { EntityCard } from "../ui/Entity";
-import { formatDecimal, formatDuration, formatInt } from "../ui/format";
+import { formatDuration, formatInt } from "../ui/format";
 import { KeyValueList } from "../ui/KeyValue";
 import { RelativeTime } from "../ui/RelativeTime";
 import { Empty, ErrorState, Loading } from "../ui/States";
@@ -83,11 +83,7 @@ function ChainHealth() {
               },
               {
                 label: "Ingest lag",
-                value: (
-                  <span className="num">
-                    {formatInt(c.ingest.lagBlocks)} blocks, {formatDecimal(c.ingest.lagSeconds)}s
-                  </span>
-                ),
+                value: c.ingest ? <span className="num">{formatInt(c.ingest.lagBlocks)} blocks</span> : <span className="muted">Not started</span>,
               },
               {
                 label: "Providers",

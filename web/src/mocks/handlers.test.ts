@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { config } from "../config";
 import { specOperations } from "../test/openapi";
-import { operationSpecs } from "./handlers";
-import { testFixtures } from "./server";
+import { createHandlers, operationSpecs } from "./handlers";
+import { server, testFixtures } from "./server";
 
 const specOps = specOperations();
 const fx = testFixtures();
@@ -55,7 +55,7 @@ describe("mock API coverage", () => {
   });
 
   it("answers unknown ids with a Problem carrying the request id", async () => {
-    const res = await fetch(`${config.apiBaseUrl}/api/v1/incidents/does-not-exist`);
+    const res = await fetch(`${config.apiBaseUrl}/api/v1/incidents/999999`);
     expect(res.status).toBe(404);
     expect(res.headers.get("Content-Type")).toContain("application/problem+json");
     const body = (await res.json()) as { requestId: string; title: string };
@@ -130,6 +130,98 @@ describe("mock API coverage", () => {
     const first = (await (await fetch(`${config.apiBaseUrl}/api/v1/messages?state=failed&limit=1`)).json()) as { nextCursor: string };
     const res = await fetch(`${config.apiBaseUrl}/api/v1/messages?state=sent&limit=1&cursor=${encodeURIComponent(first.nextCursor)}`);
     expect(res.status).toBe(400);
+  });
+
+  it("answers malformed path parameters with 400, not 404", async () => {
+    for (const path of [
+      "/api/v1/incidents/does-not-exist",
+      "/api/v1/incidents/017",
+      "/api/v1/incidents/0",
+      "/api/v1/incidents/12345678901234567890",
+      "/api/v1/chains/abc",
+      "/api/v1/chains/0123",
+      "/api/v1/chains/18446744073709551616",
+      "/api/v1/messages/0x1234",
+    ]) {
+      const res = await fetch(`${config.apiBaseUrl}${path}`);
+      expect([path, res.status]).toEqual([path, 400]);
+    }
+    expect((await fetch(`${config.apiBaseUrl}/api/v1/chains/18446744073709551615`)).status).toBe(404);
+  });
+
+  it("rejects topics= present and empty with 400", async () => {
+    const res = await fetch(`${config.apiBaseUrl}/api/v1/stream?topics=`);
+    expect(res.status).toBe(400);
+  });
+
+  it("rejects times that are not UTC with a trailing Z", async () => {
+    const res = await fetch(`${config.apiBaseUrl}/api/v1/messages?sentAfter=${encodeURIComponent("2026-01-01T00:00:00+01:00")}`);
+    expect(res.status).toBe(400);
+  });
+
+  it("takes no other filter with sort=updatedAt_desc", async () => {
+    expect((await fetch(`${config.apiBaseUrl}/api/v1/messages?sort=updatedAt_desc&limit=5`)).status).toBe(200);
+    for (const extra of ["state=failed", "flag=delayed", `sourceSelector=${fx.chains[0]!.selector}`, "version=2.0"]) {
+      const res = await fetch(`${config.apiBaseUrl}/api/v1/messages?sort=updatedAt_desc&${extra}`);
+      expect([extra, res.status]).toEqual([extra, 400]);
+    }
+  });
+
+  it("answers probes with Cache-Control: no-store and ignores their parameters", async () => {
+    for (const path of ["/healthz?x=1", "/readyz?verbose=true"]) {
+      const res = await fetch(`${config.apiBaseUrl}${path}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+    }
+    expect((await fetch(`${config.apiBaseUrl}/metrics?x=1`)).status).toBe(200);
+  });
+
+  it("pages lanes sorted by source selector, then destination selector, as numbers", async () => {
+    const seen: { source: { selector: string }; dest: { selector: string } }[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      const qs: string = cursor === null ? "" : `&cursor=${encodeURIComponent(cursor)}`;
+      const body = (await (await fetch(`${config.apiBaseUrl}/api/v1/lanes?limit=3${qs}`)).json()) as {
+        items: typeof seen;
+        nextCursor: string | null;
+      };
+      seen.push(...body.items);
+      cursor = body.nextCursor;
+      pages += 1;
+    } while (cursor !== null && pages < 20);
+    expect(cursor).toBeNull();
+    expect(pages).toBeGreaterThan(1);
+    expect(seen).toHaveLength(fx.lanes.length);
+    const keys = seen.map((l) => [BigInt(l.source.selector), BigInt(l.dest.selector)] as const);
+    for (let i = 1; i < keys.length; i++) {
+      const [a, b] = [keys[i - 1]!, keys[i]!];
+      expect(a[0] < b[0] || (a[0] === b[0] && a[1] < b[1])).toBe(true);
+    }
+  });
+
+  it("resumes a page after the key of the last row, not at an array offset", async () => {
+    const db = testFixtures();
+    server.use(...createHandlers(db, { baseUrl: config.apiBaseUrl }));
+    const first = (await (await fetch(`${config.apiBaseUrl}/api/v1/messages?limit=3`)).json()) as {
+      items: { messageId: string; orderingTime: string }[];
+      nextCursor: string;
+    };
+    // A message newer than every row, added between the two requests, would shift an offset; a key does not move.
+    const newest = db.messages[0]!;
+    const copy = { ...newest, summary: { ...newest.summary, messageId: `0x${"ff".repeat(32)}`, orderingTime: "2099-01-01T00:00:00Z" } };
+    db.messages.unshift(copy);
+    {
+      const second = (await (await fetch(`${config.apiBaseUrl}/api/v1/messages?limit=3&cursor=${encodeURIComponent(first.nextCursor)}`)).json()) as {
+        items: { messageId: string }[];
+      };
+      const all = db.messages
+        .filter((m) => m.summary.state !== "orphaned" && m !== copy)
+        .map((m) => m.summary)
+        .sort((x, y) => y.orderingTime.localeCompare(x.orderingTime) || y.messageId.localeCompare(x.messageId));
+      expect(first.items.map((m) => m.messageId)).toEqual(all.slice(0, 3).map((m) => m.messageId));
+      expect(second.items.map((m) => m.messageId)).toEqual(all.slice(3, 6).map((m) => m.messageId));
+    }
   });
 
   it("filters messages by repeated state parameters", async () => {

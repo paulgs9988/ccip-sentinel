@@ -79,6 +79,11 @@ export interface LiveUpdatesOptions {
   pollIntervalMs?: number;
   /** Consecutive failed connections before falling back to polling. */
   failuresBeforePolling?: number;
+  /**
+   * While the stream is open: how often the queries that show flags, or counts that depend on them, are read again.
+   * Flags change as time passes and no hint announces it (ARCHITECTURE.md 28.2).
+   */
+  flagRefreshMs?: number;
   onStateChange?: (state: StreamState) => void;
 }
 
@@ -93,12 +98,19 @@ export function defaultEventSourceFactory(): EventSourceFactory | null {
   return (url) => new globalThis.EventSource(url) as unknown as EventSourceLike;
 }
 
+/**
+ * Queries whose answer depends on flags computed when the request is served: message lists and details, the overview
+ * totals and the lane figures. No hint announces that a message became late, so these are read again on a timer.
+ */
+export const FLAG_DEPENDENT_KEYS: readonly QueryKey[] = [["messages"], ["stats", "overview"], ["lanes"]];
+
 export class LiveUpdates {
   private readonly opts: Required<Omit<LiveUpdatesOptions, "onStateChange" | "createEventSource">> &
     Pick<LiveUpdatesOptions, "onStateChange" | "createEventSource">;
   private source: EventSourceLike | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private flagTimer: ReturnType<typeof setInterval> | null = null;
   private failures = 0;
   private hadFailure = false;
   private stopped = true;
@@ -111,6 +123,7 @@ export class LiveUpdates {
       maxDelayMs: 30_000,
       pollIntervalMs: 15_000,
       failuresBeforePolling: 3,
+      flagRefreshMs: 30_000,
       ...options,
     };
   }
@@ -137,6 +150,7 @@ export class LiveUpdates {
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.stopPolling();
+    this.stopFlagRefresh();
   }
 
   private setState(next: StreamState): void {
@@ -162,6 +176,7 @@ export class LiveUpdates {
       this.failures = 0;
       this.stopPolling();
       this.setState("open");
+      this.startFlagRefresh();
       // Hints may have been missed while disconnected: refresh what is on screen.
       if (wasPolling || this.hadFailure) void this.opts.queryClient.invalidateQueries();
       this.hadFailure = false;
@@ -217,12 +232,25 @@ export class LiveUpdates {
     }, this.opts.pollIntervalMs);
   }
 
+  private startFlagRefresh(): void {
+    if (this.flagTimer) return;
+    this.flagTimer = setInterval(() => {
+      for (const queryKey of FLAG_DEPENDENT_KEYS) void this.opts.queryClient.invalidateQueries({ queryKey });
+    }, this.opts.flagRefreshMs);
+  }
+
+  private stopFlagRefresh(): void {
+    if (this.flagTimer) clearInterval(this.flagTimer);
+    this.flagTimer = null;
+  }
+
   private stopPolling(): void {
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.pollTimer = null;
   }
 
   private closeSource(): void {
+    this.stopFlagRefresh();
     if (this.source) {
       this.source.onopen = null;
       this.source.onerror = null;

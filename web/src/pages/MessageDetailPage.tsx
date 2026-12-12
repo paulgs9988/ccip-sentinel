@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 import { Link, useParams } from "react-router";
 import { useMessage } from "../api/queries";
-import type { EventRow, MessageDetail, TimelineEntry, TimelineKind } from "../api/types";
+import { assessmentText } from "./shared";
+import type { EventRow, Latency, MessageDetail, TimelineEntry, TimelineKind } from "../api/types";
 import { useDocumentTitle } from "../app/hooks";
 import { ProvenanceBadge, Tag } from "../ui/Badge";
 import { Panel } from "../ui/Card";
@@ -19,7 +20,7 @@ const KIND_LABEL: Record<TimelineKind, string> = {
   send: "Sent on source chain",
   source_finality: "Source finality reached",
   commit: "Committed on destination chain",
-  verification: "Verified off-chain",
+  verification: "Off-chain verification (not observable)",
   execution: "Execution on destination chain",
 };
 
@@ -57,12 +58,27 @@ export function readinessText(r: NonNullable<TimelineEntry["sourceReady"]>): str
     : "Not witnessed: already ready when the service looked, so the time is an upper bound";
 }
 
+/** A latency with its provenance; an inferred one names its rule (ARCHITECTURE.md 28.3). */
+function LatencyValue({ latency }: { latency: Latency }) {
+  return (
+    <span className="cluster" data-latency-provenance={latency.provenance}>
+      <span>
+        {latency.lowerBound ? "at least " : ""}
+        {formatDuration(latency.seconds)}
+      </span>
+      <ProvenanceBadge provenance={latency.provenance} rule={latency.rule ?? undefined} />
+      {latency.rule ? <code className="code">{latency.rule}</code> : null}
+    </span>
+  );
+}
+
 function timelineItems(m: MessageDetail): TimelineItem[] {
   return m.timeline.map((t, i) => ({
     id: `${t.kind}-${i}`,
     title: KIND_LABEL[t.kind],
-    tone: t.canonical ? toneOf(t.status) : "warn",
-    statusLabel: t.canonical ? humanize(t.status) : `${humanize(t.status)}, reorged out`,
+    // canonical is null for the entries that are not event rows (ARCHITECTURE.md 23.4); only false means reorged out.
+    tone: t.canonical === false ? "warn" : t.status === "not_observable" ? "neutral" : toneOf(t.status),
+    statusLabel: t.canonical === false ? `${humanize(t.status)}, reorged out` : humanize(t.status),
     meta: (
       <>
         {t.provenance ? <ProvenanceBadge provenance={t.provenance} rule={t.sourceReady?.rule} /> : <Tag>Not observable</Tag>}
@@ -111,7 +127,7 @@ function Expectations({ m }: { m: MessageDetail }) {
       <h3 className="subhead">Lateness</h3>
       <KeyValueList
         items={[
-          { label: "Assessment", value: e.reason === "assessed" ? "Assessed" : `Not assessed: ${humanize(e.reason)}` },
+          { label: "Assessment", value: assessmentText(e.reason) },
           { label: "Clock started", value: base },
           { label: "Execution due", value: when(e.executionDue) },
           { label: "Stalled at", value: when(e.stalledAt) },
@@ -229,17 +245,17 @@ export function MessageDetailPage() {
               },
               {
                 label: "Source finality",
-                value: m.latency.sourceFinality
-                  ? formatDuration(m.latency.sourceFinality.seconds)
-                  : m.sourceReady?.ready && !m.sourceReady.witnessed
-                    ? "Not measured: readiness not witnessed"
-                    : "–",
+                value: m.latency.sourceFinality ? (
+                  <LatencyValue latency={m.latency.sourceFinality} />
+                ) : m.sourceReady?.ready && !m.sourceReady.witnessed ? (
+                  "Not measured: readiness not witnessed"
+                ) : (
+                  "–"
+                ),
               },
               {
                 label: "Ready to executed",
-                value: m.latency.executionAfterReady
-                  ? `${m.latency.executionAfterReady.lowerBound ? "at least " : ""}${formatDuration(m.latency.executionAfterReady.seconds)}`
-                  : "–",
+                value: m.latency.executionAfterReady ? <LatencyValue latency={m.latency.executionAfterReady} /> : "–",
               },
               ...(m.sendDetails
                 ? [

@@ -3,12 +3,14 @@ import { LATENCY_STAGES, type Lane, type LatencyStage } from "../api/types";
 import { useChainIndex, useSearchState } from "../app/hooks";
 import { PageHeader } from "../app/Page";
 import { Panel } from "../ui/Card";
+import { ProvenanceBadge } from "../ui/Badge";
 import { ChainRefLabel } from "../ui/Entity";
 import { binsFromCumulative, Histogram } from "../ui/charts";
 import { FilterBar, SelectField } from "../ui/Field";
 import { formatDuration, formatInt } from "../ui/format";
 import { Empty, ErrorState, Loading } from "../ui/States";
 import { EmptyRows, EntityTable, type Column } from "../ui/Table";
+import { laneHealth, LaneStatusCell } from "./LaneStatus";
 
 const WINDOWS = [
   { value: "3600", label: "Last hour" },
@@ -43,6 +45,7 @@ export function LatencyPage() {
   const chainOptions = list.map((c) => ({ value: c.selector, label: c.displayName }));
 
   const laneColumns: Column<Lane>[] = [
+    { id: "status", header: "Contracts", sortValue: (l) => ["cursed", "disabled", "unknown", "not_read", "open"].indexOf(laneHealth(l)), cell: (l) => <LaneStatusCell lane={l} /> },
     { id: "messages", header: "Messages (24h)", align: "end", sortValue: (l) => l.counts.messages, cell: (l) => <span className="num">{formatInt(l.counts.messages)}</span> },
     {
       id: "delayed",
@@ -104,6 +107,16 @@ export function LatencyPage() {
             <dd className="num">{formatInt(s.count)}</dd>
           </div>
         </dl>
+        <p className="cluster small" data-stats-provenance={s.provenance}>
+          <ProvenanceBadge provenance={s.provenance} rule={s.rule ?? undefined} />
+          {s.rule ? (
+            <span>
+              The moment of readiness comes from rule <code className="code">{s.rule}</code>; every sample is a difference of two block times.
+            </span>
+          ) : (
+            <span>Every sample is a difference of two block times of observed events.</span>
+          )}
+        </p>
         {s.unwitnessedExcluded > 0 ? (
           <p className="muted small" data-unwitnessed-excluded={s.unwitnessedExcluded}>
             {formatInt(s.unwitnessedExcluded)} messages are left out because the service did not witness them become ready, so their ready time is only an

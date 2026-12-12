@@ -34,6 +34,8 @@ interface Ctx {
 
 interface OperationSpec<K extends OperationId> {
   path: PathFor<K>;
+  /** A probe or scrape endpoint: the conventions of /api/v1 do not apply and parameters are ignored (ARCHITECTURE.md 28.1). */
+  probe?: boolean;
   /** Query parameters the operation accepts; any other is 400 (ARCHITECTURE.md 28.1). */
   query?: readonly string[];
   contentType?: string;
@@ -53,18 +55,26 @@ function bad(detail: string): never {
   throw new BadRequest(detail);
 }
 
-const SELECTOR = /^[0-9]{1,20}$/;
+const SELECTOR = /^[1-9][0-9]{0,19}$/;
+const DECIMAL_ID = /^[1-9][0-9]{0,18}$/;
+const MAX_U64 = 18_446_744_073_709_551_615n;
 const HASH32 = /^0x[0-9a-f]{64}$/;
 const HEXBYTES = /^0x([0-9a-f]{2})*$/;
 const ADDRESS = /^0x[0-9a-f]{40}$/;
 const SEARCH = /^0x([0-9a-f]{40}|[0-9a-f]{64})$/;
-const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+/** RFC 3339 in UTC with a trailing Z (ARCHITECTURE.md 28.1). */
+const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
 const PAGE = ["limit", "cursor"] as const;
+
+/** A chain selector: positive decimal, no leading zero, within an unsigned 64-bit integer. */
+export function isSelector(v: string): boolean {
+  return SELECTOR.test(v) && BigInt(v) <= MAX_U64;
+}
 
 function selectorParam(url: URL, name: string): string | undefined {
   const v = url.searchParams.get(name);
   if (v === null) return undefined;
-  if (!SELECTOR.test(v)) bad(`${name} must be a decimal chain selector.`);
+  if (!isSelector(v)) bad(`${name} must be a decimal chain selector.`);
   return v;
 }
 
@@ -100,42 +110,79 @@ function filterDigest(url: URL): string {
     .join("&");
 }
 
-/** The cursor names the position after the last row examined, and the filters it was issued for. */
-function encodeCursor(url: URL, offset: number): string {
-  return btoa(JSON.stringify({ o: offset, f: filterDigest(url) })).replace(/=+$/, "");
+/** A sort key: components compared in order, as strings; numbers are zero-padded so that order is numeric. */
+type SortKey = string[];
+
+/** Pads a decimal string so that string order is numeric order. */
+export function padDecimal(v: string): string {
+  return v.padStart(20, "0");
 }
 
-function decodeCursor(url: URL): number {
+function compareKeys(a: SortKey, b: SortKey): number {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] ?? "";
+    const y = b[i] ?? "";
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+/** The cursor names the sort key of the last row examined, and the filters it was issued for (ARCHITECTURE.md 28.1). */
+function encodeCursor(url: URL, key: SortKey): string {
+  return btoa(JSON.stringify({ k: key, f: filterDigest(url) })).replace(/=+$/, "");
+}
+
+function decodeCursor(url: URL, size: number): SortKey | null {
   const raw = url.searchParams.get("cursor");
-  if (raw === null) return 0;
-  let parsed: { o?: unknown; f?: unknown };
+  if (raw === null) return null;
+  let parsed: { k?: unknown; f?: unknown };
   try {
-    parsed = JSON.parse(atob(raw)) as { o?: unknown; f?: unknown };
+    parsed = JSON.parse(atob(raw)) as { k?: unknown; f?: unknown };
   } catch {
     return bad("cursor is not valid.");
   }
-  if (typeof parsed.o !== "number" || !Number.isInteger(parsed.o) || parsed.o < 0) bad("cursor is not valid.");
+  const k = parsed.k;
+  if (!Array.isArray(k) || k.length !== size || !k.every((x) => typeof x === "string")) bad("cursor is not valid.");
   if (parsed.f !== filterDigest(url)) bad("cursor was issued for other filters.");
-  return parsed.o as number;
+  return k as SortKey;
+}
+
+interface PageOptions<T> {
+  /** The sort key of a row: the list is ordered by it, ascending, or descending when `desc`. */
+  key: (item: T) => SortKey;
+  desc?: boolean;
+  /** A filter applied after reading (a flag, ARCHITECTURE.md 28.2). */
+  matches?: (item: T) => boolean;
+  /** Rows examined per request at most when `matches` is given. */
+  scanLimit?: number;
 }
 
 /**
- * One page. `matches` is the filter applied after reading (a flag, ARCHITECTURE.md 28.2): at most `scanLimit` rows are
- * examined per request, and the cursor names the last one examined, so a page can be short or empty and still have a
- * nextCursor.
+ * One page. The rows are sorted by their key and the page resumes after the key the cursor names, by comparison, so a
+ * row inserted or removed between requests neither repeats nor shifts the rest. With a filter applied after reading,
+ * at most `scanLimit` rows are examined, and the cursor names the last one examined: a page can be short or empty and
+ * still have a nextCursor.
  */
-function paginate<T>(url: URL, items: T[], matches?: (item: T) => boolean, scanLimit = Infinity): { items: T[]; nextCursor: string | null } {
+function paginate<T>(url: URL, rows: readonly T[], options: PageOptions<T>): { items: T[]; nextCursor: string | null } {
   const limit = numberParam(url, "limit", 1, 200, 50);
-  let pos = decodeCursor(url);
+  const sign = options.desc ? -1 : 1;
+  const keyed = rows.map((item) => ({ item, key: options.key(item) }));
+  keyed.sort((a, b) => sign * compareKeys(a.key, b.key));
+  const after = decodeCursor(url, keyed[0]?.key.length ?? 0);
+  let pos = after === null ? 0 : keyed.findIndex((r) => sign * compareKeys(r.key, after) > 0);
+  if (pos < 0) pos = keyed.length;
   const page: T[] = [];
   let examined = 0;
-  while (pos < items.length && page.length < limit && examined < scanLimit) {
-    const item = itemAt(items, pos);
+  let last: SortKey | null = null;
+  const scanLimit = options.matches ? (options.scanLimit ?? Infinity) : Infinity;
+  while (pos < keyed.length && page.length < limit && examined < scanLimit) {
+    const row = itemAt(keyed, pos);
     pos += 1;
     examined += 1;
-    if (!matches || matches(item)) page.push(item);
+    last = row.key;
+    if (!options.matches || options.matches(row.item)) page.push(row.item);
   }
-  return { items: page, nextCursor: pos < items.length ? encodeCursor(url, pos) : null };
+  return { items: page, nextCursor: pos < keyed.length && last !== null ? encodeCursor(url, last) : null };
 }
 
 /** Rows a flag filter examines per request in the mock (api.FlagScanLimit is 10,000 in the service). */
@@ -180,7 +227,8 @@ function stageSample(m: MockMessage, stage: Stage): { seconds: number; at: numbe
 
 function createStream(db: Fixtures, request: Request, url: URL, intervalMs: number): ReadableStream<Uint8Array> {
   const raw = url.searchParams.get("topics");
-  const topics = raw ? raw.split(",") : [...STREAM_TOPICS];
+  if (raw === "") bad("topics must not be empty: leave it out to receive every topic.");
+  const topics = raw !== null ? raw.split(",") : [...STREAM_TOPICS];
   for (const t of topics) {
     if (!(STREAM_TOPICS as string[]).includes(t)) bad(`topics must be a comma-separated list of ${STREAM_TOPICS.join(", ")}.`);
   }
@@ -226,7 +274,7 @@ function hintPayload<K extends HintName>(db: Fixtures, name: K, tick: number): S
     case "chain.updated": {
       if (chain.head) {
         chain.head = { ...chain.head, number: chain.head.number + 1, timestamp: at, observedAt: at };
-        chain.ingest = { ...chain.ingest, nextBlock: chain.ingest.nextBlock + 1 };
+        if (chain.ingest) chain.ingest = { ...chain.ingest, nextBlock: chain.ingest.nextBlock + 1 };
       }
       chain.updatedAt = at;
       return hint({ chainSelector: chain.selector });
@@ -283,6 +331,7 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
     getChain: {
       path: "/api/v1/chains/{chainSelector}",
       resolve: ({ db, params }) => {
+        if (!params.chainSelector || !isSelector(params.chainSelector)) bad("chainSelector must be a decimal chain selector.");
         const c = db.chains.find((x) => x.selector === params.chainSelector);
         return c ? { body: c } : notFound("chain");
       },
@@ -308,7 +357,8 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
       query: ["chainSelector", ...PAGE],
       resolve: ({ db, url }) => {
         const sel = selectorParam(url, "chainSelector");
-        return { body: paginate(url, db.reorgs.filter((r) => !sel || r.chainSelector === sel)) };
+        const rows = db.reorgs.filter((r) => !sel || r.chainSelector === sel);
+        return { body: paginate(url, rows, { key: (r) => [r.detectedAt, padDecimal(r.id)], desc: true }) };
       },
     },
     listReconciliations: {
@@ -316,7 +366,8 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
       query: ["chainSelector", ...PAGE],
       resolve: ({ db, url }) => {
         const sel = selectorParam(url, "chainSelector");
-        return { body: paginate(url, db.reconciliations.filter((r) => !sel || r.chainSelector === sel)) };
+        const rows = db.reconciliations.filter((r) => !sel || r.chainSelector === sel);
+        return { body: paginate(url, rows, { key: (r) => [r.checkedAt, padDecimal(r.id)], desc: true }) };
       },
     },
     listIncidents: {
@@ -334,19 +385,21 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
             (!kind || i.kind === kind) &&
             (!sel || i.chainSelector === sel),
         );
-        return { body: paginate(url, items) };
+        return { body: paginate(url, items, { key: (i) => [i.openedAt, padDecimal(i.id)], desc: true }) };
       },
     },
     getIncident: {
       path: "/api/v1/incidents/{incidentId}",
       resolve: ({ db, params }) => {
+        if (!params.incidentId || !DECIMAL_ID.test(params.incidentId)) bad("incidentId must be a positive decimal id without a leading zero.");
         const i = db.incidents.find((x) => x.id === params.incidentId);
         return i ? { body: i } : notFound("incident");
       },
     },
-    getLiveness: { path: "/healthz", resolve: () => ({ body: { status: "ok" } }) },
+    getLiveness: { path: "/healthz", probe: true, resolve: () => ({ body: { status: "ok" } }) },
     getReadiness: {
       path: "/readyz",
+      probe: true,
       resolve: ({ db }) => ({
         body: {
           status: "ready",
@@ -359,15 +412,18 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
     },
     getMetrics: {
       path: "/metrics",
+      probe: true,
       contentType: "text/plain; version=0.0.4",
       resolve: () => ({ body: "# HELP ccip_sentinel_up Whether the service is up.\n# TYPE ccip_sentinel_up gauge\nccip_sentinel_up 1\n" }),
     },
     listLanes: {
       path: "/api/v1/lanes",
-      query: ["windowSeconds"],
+      query: ["windowSeconds", ...PAGE],
       resolve: ({ db, url }) => {
         const windowSeconds = numberParam(url, "windowSeconds", 1, 2_592_000, 86_400);
-        return { body: { items: db.lanes.map((lane) => ({ ...lane, counts: laneCounts(lane, db.messages, db.views, db.now, windowSeconds) })) } };
+        // Sorted by source selector, then destination selector, as unsigned integers (ARCHITECTURE.md 28.1).
+        const page = paginate(url, db.lanes, { key: (l) => [padDecimal(l.source.selector), padDecimal(l.dest.selector)] });
+        return { body: { ...page, items: page.items.map((lane) => ({ ...lane, counts: laneCounts(lane, db.messages, db.views, db.now, windowSeconds) })) } };
       },
     },
     listMessages: {
@@ -387,16 +443,21 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
         if (txHash !== null && !HASH32.test(txHash)) bad("txHash must be a 32-byte lowercase hex hash.");
         const after = url.searchParams.get("sentAfter");
         const before = url.searchParams.get("sentBefore");
-        if ((after !== null && !RFC3339.test(after)) || (before !== null && !RFC3339.test(before))) bad("sentAfter and sentBefore must be RFC 3339 timestamps.");
+        if ((after !== null && !RFC3339_UTC.test(after)) || (before !== null && !RFC3339_UTC.test(before))) bad("sentAfter and sentBefore must be RFC 3339 times in UTC with a trailing Z.");
         const afterMs = after === null ? undefined : Date.parse(after);
         const beforeMs = before === null ? undefined : Date.parse(before);
         const q = url.searchParams.get("q");
         if (q !== null && !SEARCH.test(q)) bad("q must be a 32-byte hash or a 20-byte address in lowercase 0x-prefixed hex.");
         const sort = enumParam(url, "sort", MESSAGE_SORTS) ?? "sentAt_desc";
+        if (sort === "updatedAt_desc") {
+          // It exists to follow changes and takes no other filter (ARCHITECTURE.md 28.2).
+          const others = [...url.searchParams.keys()].filter((k) => k !== "sort" && k !== "limit" && k !== "cursor");
+          if (others.length > 0) bad(`sort=updatedAt_desc takes no other filter: ${[...new Set(others)].join(", ")}.`);
+        }
         // A 20-byte receiver also matches the same address left-padded to 32 bytes (ARCHITECTURE.md 28.2).
         const receiverForms = receiver === null ? [] : receiver.length === 42 ? [receiver, `0x${"00".repeat(12)}${receiver.slice(2)}`] : [receiver];
         const txHashes = (m: MockMessage) => m.detail.events.map((e) => e.txHash);
-        let items = db.messages
+        const items = db.messages
           .filter((x) => {
             const m = x.summary;
             const at = x.times.orderingTime;
@@ -415,16 +476,13 @@ export function operationSpecs(options: MockHandlerOptions = {}): OperationSpecs
             );
           })
           .map((x) => x.summary);
-        items = [...items].sort((a, b) =>
-          sort === "sentAt_asc"
-            ? a.orderingTime.localeCompare(b.orderingTime) || a.messageId.localeCompare(b.messageId)
-            : sort === "updatedAt_desc"
-              ? b.updatedAt.localeCompare(a.updatedAt) || b.messageId.localeCompare(a.messageId)
-              : b.orderingTime.localeCompare(a.orderingTime) || b.messageId.localeCompare(a.messageId),
-        );
+        const key = (m: (typeof items)[number]): SortKey => [sort === "updatedAt_desc" ? m.updatedAt : m.orderingTime, m.messageId];
+        const desc = sort !== "sentAt_asc";
         // A flag filter is applied after reading, over at most a scan limit of rows per request (ARCHITECTURE.md 28.2).
-        if (flags.length === 0) return { body: paginate(url, items) };
-        return { body: paginate(url, items, (m) => flags.every((f) => m.flags.includes(f)), MOCK_FLAG_SCAN_LIMIT) };
+        if (flags.length === 0) return { body: paginate(url, items, { key, desc }) };
+        return {
+          body: paginate(url, items, { key, desc, matches: (m) => flags.every((f) => m.flags.includes(f)), scanLimit: MOCK_FLAG_SCAN_LIMIT }),
+        };
       },
     },
     getMessage: {
@@ -550,8 +608,10 @@ export function createHandlers(db: Fixtures, options: MockHandlerOptions & { bas
       let reply: Reply<OperationId>;
       try {
         const allowed = spec.query ?? [];
-        for (const name of url.searchParams.keys()) {
-          if (!allowed.includes(name)) bad(`unknown query parameter: ${name}`);
+        if (!spec.probe) {
+          for (const name of url.searchParams.keys()) {
+            if (!allowed.includes(name)) bad(`unknown query parameter: ${name}`);
+          }
         }
         reply = spec.resolve({ url, params: flat, request, db });
       } catch (err) {
@@ -559,7 +619,7 @@ export function createHandlers(db: Fixtures, options: MockHandlerOptions & { bas
         reply = { problem: { title: "Bad Request", status: 400, detail: err.message } };
       }
       const headers: Record<string, string> = { "X-Request-Id": requestId, "X-Operation-Id": operationId };
-      if (spec.path.startsWith("/api/v1/")) headers["Cache-Control"] = "no-store";
+      if (spec.path.startsWith("/api/v1/") || spec.path === "/healthz" || spec.path === "/readyz") headers["Cache-Control"] = "no-store";
       if ("problem" in reply) {
         const problem: Problem = { type: "about:blank", ...reply.problem, instance: url.pathname, requestId };
         return HttpResponse.json(problem, {

@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { useReconciliations, useReorgs } from "../api/queries";
 import { RECONCILIATION_OUTCOMES, type BlockRef, type ReconciliationOutcome, type ReconciliationRun, type Reorg, type SuccessBody } from "../api/types";
-import { useChainIndex, useCursorPages, useSearchState } from "../app/hooks";
+import { hasNextPage, useChainIndex, useCursorPages, useSearchState } from "../app/hooks";
 import { PageHeader } from "../app/Page";
 import { EntityIdentity } from "../ui/Entity";
 import { FilterBar, SelectField } from "../ui/Field";
@@ -211,7 +211,7 @@ export function ReorgsPage() {
                 pagination={{
                   page: reorgPages.page,
                   hasPrevious: reorgPages.hasPrevious,
-                  hasNext: Boolean(reorgs.data?.nextCursor),
+                  hasNext: hasNextPage(reorgs.data),
                   onPrevious: reorgPages.previous,
                   onNext: () => reorgPages.next(reorgs.data?.nextCursor),
                 }}
@@ -228,7 +228,7 @@ export function ReorgsPage() {
                 pagination={{
                   page: reconPages.page,
                   hasPrevious: reconPages.hasPrevious,
-                  hasNext: Boolean(recons.data?.nextCursor),
+                  hasNext: hasNextPage(recons.data),
                   onPrevious: reconPages.previous,
                   onNext: () => reconPages.next(recons.data?.nextCursor),
                 }}

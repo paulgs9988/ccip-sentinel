@@ -1,4 +1,4 @@
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { backoffDelay, LiveUpdates, useLiveUpdates, type EventSourceLike, type StreamState } from "./stream";
@@ -109,6 +109,46 @@ describe("LiveUpdates", () => {
     live.stop();
   });
 
+  it("reads the message list again every 30 seconds while the stream is open, with no hint", async () => {
+    const { queryClient, live } = setup();
+    let fetches = 0;
+    const observer = new QueryObserver(queryClient, {
+      queryKey: ["messages", "list", {}],
+      queryFn: () => {
+        fetches += 1;
+        return { items: [], nextCursor: null };
+      },
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetches).toBe(1);
+    live.start();
+    latest().open();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(fetches).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetches).toBe(2);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fetches).toBe(3);
+    // Once the stream drops, the timer stops with it.
+    latest().fail();
+    live.stop();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(fetches).toBe(3);
+    unsubscribe();
+  });
+
+  it("refreshes only the queries that depend on flags on that timer", async () => {
+    const { live, invalidate } = setup();
+    live.start();
+    latest().open();
+    invalidate.mockClear();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(invalidate.mock.calls.map((c) => c[0]?.queryKey)).toEqual([["messages"], ["stats", "overview"], ["lanes"]]);
+    live.stop();
+  });
+
   it("ignores malformed hint payloads", () => {
     const { invalidate, live } = setup();
     live.start();
@@ -174,10 +214,11 @@ describe("LiveUpdates", () => {
 
     latest().open();
     expect(live.state).toBe("open");
-    // Catch-up refresh on recovery, then no more polling.
+    // Catch-up refresh on recovery, then no more polling: only the refresh of the queries that depend on flags.
     expect(invalidate).toHaveBeenCalledTimes(3);
     vi.advanceTimersByTime(60_000);
-    expect(invalidate).toHaveBeenCalledTimes(3);
+    expect(invalidate.mock.calls.filter((c) => c.length === 0)).toHaveLength(3);
+    expect(invalidate.mock.calls.slice(3).every((c) => c[0]?.queryKey !== undefined)).toBe(true);
     live.stop();
   });
 

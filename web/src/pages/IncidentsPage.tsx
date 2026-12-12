@@ -1,7 +1,7 @@
 import { Link } from "react-router";
 import { useIncidents } from "../api/queries";
 import { INCIDENT_KINDS, INCIDENT_STATUSES, SEVERITIES, type Incident, type IncidentKind, type IncidentStatus, type Severity } from "../api/types";
-import { useChainIndex, useCursorPages, useSearchState } from "../app/hooks";
+import { hasNextPage, useChainIndex, useCursorPages, useSearchState } from "../app/hooks";
 import { PageHeader } from "../app/Page";
 import { FilterBar, SelectField } from "../ui/Field";
 import { humanize, truncateMiddle } from "../ui/format";
@@ -114,7 +114,7 @@ export function IncidentsPage() {
         pagination={{
           page: pages.page,
           hasPrevious: pages.hasPrevious,
-          hasNext: Boolean(incidents.data?.nextCursor),
+          hasNext: hasNextPage(incidents.data),
           onPrevious: pages.previous,
           onNext: () => pages.next(incidents.data?.nextCursor),
         }}

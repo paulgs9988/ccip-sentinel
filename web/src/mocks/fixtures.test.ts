@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MESSAGE_STATES } from "../api/types";
-import { generateFixtures, messageDetail } from "./fixtures";
+import { assessMessage, generateFixtures, messageDetail, type AssessInput } from "./fixtures";
 
 describe("fixture generator", () => {
   it("is deterministic for a seed and clock", () => {
@@ -39,7 +39,8 @@ describe("fixture generator", () => {
     const fx = generateFixtures();
     for (const m of fx.messages) {
       const d = messageDetail(m);
-      const kinds = d.timeline.map((t) => t.kind);
+      // Entries of rows a reorganisation replaced come before the canonical ones of their kind.
+      const kinds = d.timeline.filter((t) => t.canonical !== false || m.summary.state === "orphaned").map((t) => t.kind);
       if (m.summary.send) expect(kinds.slice(0, 2)).toEqual(["send", "source_finality"]);
       else expect(kinds).not.toContain("send");
       expect(kinds.includes("verification")).toBe(m.summary.version === "2.0");
@@ -51,8 +52,11 @@ describe("fixture generator", () => {
       for (const t of d.timeline) {
         if (t.kind === "verification") expect([t.status, t.provenance]).toEqual(["not_observable", null]);
         else expect(t.provenance).toBe(t.kind === "source_finality" ? "inferred" : "observed");
+        // Source finality and verification are not event rows: neither canonical nor final applies (ARCHITECTURE.md 23.4).
+        if (t.kind === "source_finality" || t.kind === "verification") expect([t.canonical, t.final]).toEqual([null, null]);
+        else expect(typeof t.canonical).toBe("boolean");
       }
-      expect(d.events.every((e) => e.canonical === (m.summary.state !== "orphaned"))).toBe(true);
+      if (m.summary.state === "orphaned") expect(d.events.every((e) => !e.canonical)).toBe(true);
       expect(m.summary.stateProvenance).toBe(m.summary.state === "source_finalized" ? "inferred" : "observed");
     }
   });
@@ -65,5 +69,121 @@ describe("fixture generator", () => {
     expect(fx.messages.some((m) => m.summary.flags.includes("delayed"))).toBe(true);
     expect(fx.messages.some((m) => m.summary.assessment.reason === "send_not_observed")).toBe(true);
     expect(fx.messages.some((m) => m.summary.assessment.reason === "destination_not_indexed")).toBe(true);
+  });
+
+  it("gives every committed message a canonical commit that covers it", () => {
+    const fx = generateFixtures();
+    const committed = fx.messages.filter((m) => m.summary.state === "committed");
+    expect(committed.length).toBeGreaterThan(0);
+    for (const m of committed) {
+      const d = messageDetail(m);
+      expect(m.summary.commit).not.toBeNull();
+      const roots = d.timeline.filter((t) => t.kind === "commit" && t.canonical === true && t.commit);
+      expect(roots.length).toBeGreaterThan(0);
+      const seq = m.summary.sequenceNumber!;
+      expect(roots.some((t) => t.commit!.minSeqNr <= seq && seq <= t.commit!.maxSeqNr)).toBe(true);
+      expect(d.events.some((e) => e.eventName === "CommitReportAccepted" && e.canonical)).toBe(true);
+    }
+  });
+
+  it("flags reorged exactly when some event row of the message is not canonical", () => {
+    const fx = generateFixtures();
+    let reorgedButLive = 0;
+    for (const m of fx.messages) {
+      const d = messageDetail(m);
+      expect(m.summary.flags.includes("reorged")).toBe(d.events.some((e) => !e.canonical));
+      if (m.summary.flags.includes("reorged") && m.summary.state !== "orphaned") reorgedButLive += 1;
+    }
+    expect(reorgedButLive).toBeGreaterThan(0);
+  });
+});
+
+describe("the mock's lateness assessment (ARCHITECTURE.md 25.1)", () => {
+  const T0 = Date.UTC(2026, 0, 15, 12, 0, 0);
+  const s = (n: number) => n * 1000;
+  const iso = (ms: number) => new Date(ms).toISOString().replace(".000Z", "Z");
+  const liveView = {
+    indexed: true,
+    status: "live" as const,
+    seenUntil: iso(T0 + s(3_600)),
+    seenAt: iso(T0 + s(3_600)),
+    liveFrom: iso(T0 - s(86_400)),
+    coverageFrom: iso(T0 - s(86_400)),
+    catchingUp: false,
+    incomplete: false,
+  };
+  const base: AssessInput = {
+    state: "source_finalized",
+    version: "2.0",
+    sentAt: T0,
+    ready: true,
+    readyHeadTime: T0 + s(60),
+    readyObservedAt: T0 + s(62),
+    readyWitnessed: true,
+    view: liveView,
+    delayedAfterSeconds: 900,
+    stalledAfterSeconds: 7_200,
+    committedAt: null,
+    manualExecutionThresholdSeconds: null,
+    reorged: false,
+  };
+
+  // Each row satisfies the conditions of every reason after it, so only the order decides (core.AssessmentReasons).
+  it.each<[string, Partial<AssessInput>]>([
+    ["executed", { state: "executed", sentAt: null, ready: false, view: null }],
+    ["orphaned", { state: "orphaned", sentAt: null, ready: false, view: null }],
+    ["send_not_observed", { sentAt: null, ready: false, view: null }],
+    ["not_ready", { ready: false, readyHeadTime: null, readyObservedAt: null, view: null }],
+    ["destination_not_indexed", { view: null }],
+    ["destination_not_live", { view: { ...liveView, status: "degraded", incomplete: true, liveFrom: null, coverageFrom: null } }],
+    ["destination_not_live", { view: { ...liveView, seenAt: null, incomplete: true } }],
+    ["destination_incomplete", { view: { ...liveView, incomplete: true, liveFrom: null, coverageFrom: null } }],
+    ["before_coverage", { view: { ...liveView, liveFrom: iso(T0 + s(1)), coverageFrom: iso(T0 + s(1)) } }],
+    ["before_coverage", { view: { ...liveView, liveFrom: null, coverageFrom: null } }],
+    ["destination_catching_up", { view: { ...liveView, coverageFrom: iso(T0 + s(1)), catchingUp: true } }],
+    ["destination_catching_up", { view: { ...liveView, coverageFrom: null } }],
+    ["assessed", {}],
+  ])("gives %s first", (reason, change) => {
+    const out = assessMessage({ ...base, ...change });
+    expect(out.reason).toBe(reason);
+    expect(out.base !== null).toBe(reason === "assessed");
+  });
+
+  it.each<[string, number, number, boolean]>([
+    ["both clocks past the threshold", 900, 900, true],
+    ["only the chain clock past it", 900, 899, false],
+    ["only the service clock past it", 899, 900, false],
+    ["neither", 899, 899, false],
+  ])("flags delayed only when both clocks agree: %s", (_name, chainSeconds, serviceSeconds, delayed) => {
+    const readyHead = T0 + s(60);
+    const readyObserved = T0 + s(62);
+    const view = { ...liveView, seenUntil: iso(readyHead + s(chainSeconds)), seenAt: iso(readyObserved + s(serviceSeconds)) };
+    const out = assessMessage({ ...base, readyHeadTime: readyHead, readyObservedAt: readyObserved, view });
+    expect(out.flags.includes("delayed")).toBe(delayed);
+    expect(out.flags.includes("stalled")).toBe(false);
+  });
+
+  it("flags stalled on both clocks as well, and keeps the base an upper bound when not witnessed", () => {
+    const view = { ...liveView, seenUntil: iso(T0 + s(60 + 7_200)), seenAt: iso(T0 + s(62 + 7_200)) };
+    const out = assessMessage({ ...base, view, readyWitnessed: false });
+    expect(out.flags).toEqual(["delayed", "stalled"]);
+    expect(out.baseWitnessed).toBe(false);
+    expect(out.base).toBe(T0 + s(60));
+  });
+
+  it.each<[string, Partial<AssessInput>, boolean]>([
+    ["a failed 1.6 message", { state: "failed", version: "1.6" }, true],
+    ["a failed 2.0 message", { state: "failed", version: "2.0" }, true],
+    ["a committed 2.0 message", { state: "committed", version: "2.0", committedAt: T0, manualExecutionThresholdSeconds: 60 }, false],
+    ["a committed 1.6 message past the threshold", { state: "committed", version: "1.6", committedAt: T0 + s(3_600 - 61), manualExecutionThresholdSeconds: 60 }, true],
+    ["a committed 1.6 message exactly at the threshold", { state: "committed", version: "1.6", committedAt: T0 + s(3_600 - 60), manualExecutionThresholdSeconds: 60 }, false],
+    ["a committed 1.6 message with an unknown threshold", { state: "committed", version: "1.6", committedAt: T0, manualExecutionThresholdSeconds: null }, false],
+    ["a 1.6 message not yet committed", { state: "source_finalized", version: "1.6", committedAt: null, manualExecutionThresholdSeconds: 60 }, false],
+  ])("decides manual execution eligibility for %s", (_name, change, eligible) => {
+    expect(assessMessage({ ...base, ...change }).flags.includes("manual_execution_eligible")).toBe(eligible);
+  });
+
+  it("adds reorged from the stored mark, whatever the reason", () => {
+    expect(assessMessage({ ...base, state: "executed", reorged: true }).flags).toEqual(["reorged"]);
   });
 });
