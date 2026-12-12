@@ -36,6 +36,15 @@ linters:
           deny:
             - pkg: github.com/paulgs9988/ccip-sentinel/internal/testkit
               desc: test helpers must not enter production binaries
+        simulator-only:
+          files:
+            - "!**/*_test.go"
+            - "!**/internal/sim/**"
+            - "!**/cmd/simulator/**"
+            - "!**/test/**"
+          deny:
+            - pkg: github.com/paulgs9988/ccip-sentinel/internal/sim
+              desc: only the simulator command and tests may reach code that sends transactions
         forbidden-dependencies:
           deny:
             - pkg: github.com/ethereum/go-ethereum
