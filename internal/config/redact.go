@@ -1,7 +1,6 @@
 package config
 
 import (
-	"bytes"
 	"time"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
@@ -41,6 +40,7 @@ func (c *Config) Redacted() []byte {
 			"reconcileRunRetention": durationString(c.Maintenance.ReconcileRunRetention),
 			"orphanedLogRetention":  durationString(c.Maintenance.OrphanedLogRetention),
 			"retentionBatch":        c.Maintenance.RetentionBatch,
+			"retentionInterval":     durationString(c.Maintenance.RetentionInterval),
 		},
 		"registry": map[string]any{
 			"refreshInterval": durationString(c.Registry.RefreshInterval),
@@ -63,18 +63,53 @@ func (c *Config) Redacted() []byte {
 	}
 	top["chains"] = chains
 	top["alert"] = redactAlert(c.Alert)
-	result, err := yaml.Marshal(top)
+	var document yaml.Node
+	if err := document.Encode(top); err != nil {
+		return nil
+	}
+	states := make(map[string]string)
+	addSecretState(states, c.Database.URLEnv, c.Database.URL)
+	for i := range c.Chains {
+		for j := range c.Chains[i].Providers {
+			addSecretState(states, c.Chains[i].Providers[j].URLEnv, c.Chains[i].Providers[j].URL)
+		}
+	}
+	for i := range c.Alert.Channels {
+		addSecretState(states, c.Alert.Channels[i].URLEnv, c.Alert.Channels[i].URL)
+		addSecretState(states, c.Alert.Channels[i].SecretEnv, c.Alert.Channels[i].Secret)
+	}
+	annotateSecretReferences(&document, states)
+	result, err := yaml.Marshal(&document)
 	if err != nil {
 		return nil
 	}
-	lines := bytes.Split(result, []byte("\n"))
-	for i, line := range lines {
-		trimmed := bytes.TrimSpace(line)
-		if bytes.HasPrefix(trimmed, []byte("urlEnv:")) || bytes.HasPrefix(trimmed, []byte("secretEnv:")) {
-			lines[i] = append(bytes.Clone(line), []byte(" # <set>")...)
+	return result
+}
+
+func addSecretState(states map[string]string, name string, secret Secret) {
+	if name == "" {
+		return
+	}
+	_, ok := secret.Reveal()
+	if ok {
+		states[name] = "<set>"
+	} else {
+		states[name] = "<unset>"
+	}
+}
+
+func annotateSecretReferences(node *yaml.Node, states map[string]string) {
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key, value := node.Content[i], node.Content[i+1]
+			if key.Value == "urlEnv" || key.Value == "secretEnv" {
+				value.LineComment = states[value.Value]
+			}
 		}
 	}
-	return bytes.Join(lines, []byte("\n"))
+	for _, child := range node.Content {
+		annotateSecretReferences(child, states)
+	}
 }
 
 func redactDatabase(config DatabaseConfig) map[string]any {
@@ -89,7 +124,7 @@ func redactDatabase(config DatabaseConfig) map[string]any {
 }
 
 func redactRPC(config RPCConfig) map[string]any {
-	return map[string]any{
+	result := map[string]any{
 		"timeout": durationString(config.Timeout), "maxAttempts": config.MaxAttempts,
 		"baseBackoff": durationString(config.BaseBackoff), "maxBackoff": durationString(config.MaxBackoff),
 		"maxRetryAfter": durationString(config.MaxRetryAfter), "ratePerSecond": config.RatePerSecond,
@@ -97,12 +132,16 @@ func redactRPC(config RPCConfig) map[string]any {
 		"failureThreshold": config.FailureThreshold, "openFor": durationString(config.OpenFor),
 		"maxOpenFor": durationString(config.MaxOpenFor), "maxHeadLag": durationString(config.MaxHeadLag),
 		"probeInterval": durationString(config.ProbeInterval), "maxBatch": config.MaxBatch,
-		"maxRange": config.MaxRange, "methodFailureThreshold": config.MethodFailureThreshold,
-		"methodCooldown":    durationString(config.MethodCooldown),
-		"maxMethodCooldown": durationString(config.MaxMethodCooldown),
-		"historyFloorSlack": config.HistoryFloorSlack, "maxResponseBytes": config.MaxResponseBytes,
+		"methodFailureThreshold": config.MethodFailureThreshold,
+		"methodCooldown":         durationString(config.MethodCooldown),
+		"maxMethodCooldown":      durationString(config.MaxMethodCooldown),
+		"historyFloorSlack":      config.HistoryFloorSlack, "maxResponseBytes": config.MaxResponseBytes,
 		"statusWindow": durationString(config.StatusWindow),
 	}
+	if config.MaxRangeSet {
+		result["maxRange"] = config.MaxRange
+	}
+	return result
 }
 
 func redactChain(chain ChainConfig) map[string]any {
@@ -145,8 +184,11 @@ func redactChain(chain ChainConfig) map[string]any {
 			"name": provider.Name, "optional": provider.Optional, "hideHost": provider.HideHost,
 			"timeout": durationString(provider.Timeout), "ratePerSecond": provider.RatePerSecond,
 			"burst": provider.Burst, "maxConcurrency": provider.MaxConcurrency,
-			"maxBatch": provider.MaxBatch, "maxRange": provider.MaxRange,
+			"maxBatch":         provider.MaxBatch,
 			"maxResponseBytes": provider.MaxResponseBytes,
+		}
+		if provider.MaxRangeSet {
+			item["maxRange"] = provider.MaxRange
 		}
 		if provider.URLEnv != "" {
 			item["urlEnv"] = provider.URLEnv

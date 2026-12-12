@@ -2,8 +2,6 @@ package config
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,7 +48,7 @@ alert:
   delayedAfter: 15m
   stalledAfter: 2h
   lanes:
-    - { source: ethereum-mainnet, dest: arbitrum-mainnet, delayedAfter: 25m }
+    - { source: ethereum-mainnet, dest: "4949039107694359620", delayedAfter: 25m }
   rules:
     lane_disabled: { enabled: false }
   channels:
@@ -90,8 +88,8 @@ func TestParseExample(t *testing.T) {
 	if config.Chains[0].ChainID != 1 || config.Chains[0].Selector != 5009297550715157269 {
 		t.Fatalf("ethereum identity = %d/%s", config.Chains[0].ChainID, config.Chains[0].Selector)
 	}
-	if len(config.Chains[0].Providers) != 1 {
-		t.Fatalf("optional provider was not skipped: %d", len(config.Chains[0].Providers))
+	if len(config.Chains[0].Providers) != 2 || !config.Chains[0].Providers[1].Excluded {
+		t.Fatalf("optional provider was not retained as excluded: %#v", config.Chains[0].Providers)
 	}
 	if config.Chains[1].DataSource != core.DataSimulated || config.Chains[1].Finality.SafeTag != true {
 		t.Fatalf("local defaults = %#v", config.Chains[1])
@@ -252,7 +250,7 @@ func TestUniquenessRules(t *testing.T) {
 		{"selector", strings.Replace(exampleYAML, `selector: "3379446385462418246"`, `selector: "5009297550715157269"`, 1), "chains[1].selector"},
 		{"provider name", strings.Replace(exampleYAML, "- name: private", "- name: publicnode", 1), "chains[0].providers[1].name"},
 		{"channel name", strings.Replace(exampleYAML, "name: ops", "name: log", 1), "alert.channels[1].name"},
-		{"lane", strings.Replace(exampleYAML, "  rules:\n", "    - { source: ethereum-mainnet, dest: arbitrum-mainnet }\n  rules:\n", 1), "alert.lanes[1]"},
+		{"lane", strings.Replace(exampleYAML, "  rules:\n", "    - { source: ethereum-mainnet, dest: \"4949039107694359620\" }\n  rules:\n", 1), "alert.lanes[1]"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -338,28 +336,39 @@ func TestEnvironmentURLMayContainCredentialsAndQuery(t *testing.T) {
 func TestPresets(t *testing.T) {
 	t.Parallel()
 	expected := []struct {
-		name          string
-		id            uint64
-		selector      uint64
-		mode          core.FinalityMode
-		depth, offset uint64
+		name, display, researchName, blockInterval, router string
+		id, selector, depth, offset, liveLag               uint64
+		network                                            NetworkType
+		mode                                               core.FinalityMode
+		poll, headStall, expectedFinality                  time.Duration
 	}{
-		{"ethereum-mainnet", 1, 5009297550715157269, core.FinalityByTag, 0, 0},
-		{"arbitrum-mainnet", 42161, 4949039107694359620, core.FinalityByTag, 0, 0},
-		{"base-mainnet", 8453, 15971525489660198786, core.FinalityByTag, 0, 0},
-		{"optimism-mainnet", 10, 3734403246176062136, core.FinalityByTag, 0, 0},
-		{"polygon-mainnet", 137, 4051577828743386545, core.FinalityByDepth, 500, 0},
-		{"avalanche-mainnet", 43114, 6433500567565415381, core.FinalityByTag, 0, 2},
-		{"bsc-mainnet", 56, 11344663589394136015, core.FinalityByTag, 0, 2},
-		{"ethereum-sepolia", 11155111, 16015286601757825753, core.FinalityByTag, 0, 0},
-		{"arbitrum-sepolia", 421614, 3478487238524512106, core.FinalityByTag, 0, 0},
-		{"base-sepolia", 84532, 10344971235874465080, core.FinalityByTag, 0, 0},
-		{"optimism-sepolia", 11155420, 5224473277236331295, core.FinalityByTag, 0, 0},
-		{"avalanche-fuji", 43113, 14767482510784806043, core.FinalityByTag, 0, 2},
+		{"ethereum-mainnet", "Ethereum", "Ethereum (1)", "12 s", "0x80226fc0Ee2b096224EeAc085Bb9a8cba1146f7D", 1, 5009297550715157269, 0, 0, 5, NetworkMainnet, core.FinalityByTag, 6 * time.Second, 3 * time.Minute, 16 * time.Minute},
+		{"arbitrum-mainnet", "Arbitrum One", "Arbitrum One (42161)", "0.25 s", "0x141fa059441E0ca23ce184B6A78bafD2A517DdE8", 42161, 4949039107694359620, 0, 0, 240, NetworkMainnet, core.FinalityByTag, 2 * time.Second, 0, 19 * time.Minute},
+		{"base-mainnet", "Base", "Base (8453)", "0.2 s", "0x881e3A65B4d4a04dD529061dd0071cf975F58bCD", 8453, 15971525489660198786, 0, 0, 300, NetworkMainnet, core.FinalityByTag, 2 * time.Second, 2 * time.Minute, 18 * time.Minute},
+		{"optimism-mainnet", "OP Mainnet", "OP Mainnet (10)", "2 s", "0x3206695CaE29952f4b0c22a169725a865bc8Ce0f", 10, 3734403246176062136, 0, 0, 30, NetworkMainnet, core.FinalityByTag, 2 * time.Second, 2 * time.Minute, 20 * time.Minute},
+		{"polygon-mainnet", "Polygon PoS", "Polygon PoS (137)", "1.5 s", "0x849c5ED5a80F5B408Dd4969b78c2C8fdf0565Bfe", 137, 4051577828743386545, 500, 0, 40, NetworkMainnet, core.FinalityByDepth, 3 * time.Second, 2 * time.Minute, 17 * time.Minute},
+		{"avalanche-mainnet", "Avalanche C-Chain", "Avalanche C (43114)", "1 s", "0xF4c7E640EdA248ef95972845a62bdC74237805dB", 43114, 6433500567565415381, 0, 2, 60, NetworkMainnet, core.FinalityByTag, 2 * time.Second, 2 * time.Minute, 10 * time.Second},
+		{"bsc-mainnet", "BNB Smart Chain", "BNB Smart Chain (56)", "0.45 s", "0x34B03Cb9086d7D758AC55af71584F81A598759FE", 56, 11344663589394136015, 0, 2, 130, NetworkMainnet, core.FinalityByTag, 2 * time.Second, 2 * time.Minute, 10 * time.Second},
+		{"ethereum-sepolia", "Ethereum Sepolia", "Sepolia (11155111)", "12 s", "0x0BF3dE8c5D3e8A2B34D2BEeB17ABfCeBaf363A59", 11155111, 16015286601757825753, 0, 0, 5, NetworkTestnet, core.FinalityByTag, 6 * time.Second, 3 * time.Minute, 18 * time.Minute},
+		{"arbitrum-sepolia", "Arbitrum Sepolia", "Arbitrum Sepolia (421614)", "0.3 s", "0x2a9C5afB0d0e4BAb2BCdaE109EC4b0c4Be15a165", 421614, 3478487238524512106, 0, 0, 240, NetworkTestnet, core.FinalityByTag, 2 * time.Second, 0, 17 * time.Minute},
+		{"base-sepolia", "Base Sepolia", "Base Sepolia (84532)", "0.2 s", "0xD3b06cEbF099CE7DA4AcCf578aaebFDBd6e88a93", 84532, 10344971235874465080, 0, 0, 300, NetworkTestnet, core.FinalityByTag, 2 * time.Second, 2 * time.Minute, 24 * time.Minute},
+		{"optimism-sepolia", "OP Sepolia", "OP Sepolia (11155420)", "2 s", "0x114A20A10b43D4115e5aeef7345a1A71d2a60C57", 11155420, 5224473277236331295, 0, 0, 30, NetworkTestnet, core.FinalityByTag, 2 * time.Second, 2 * time.Minute, 26 * time.Minute},
+		{"avalanche-fuji", "Avalanche Fuji", "Avalanche Fuji (43113)", "1 s", "0xF694E193200268f9a4868e4Aa017A0118C9a8177", 43113, 14767482510784806043, 0, 2, 60, NetworkTestnet, core.FinalityByTag, 2 * time.Second, 2 * time.Minute, 10 * time.Second},
 	}
 	research, err := os.ReadFile("../../docs/research/official-docs.md")
 	if err != nil {
 		t.Fatal(err)
+	}
+	architecture, err := os.ReadFile("../../docs/spec/ARCHITECTURE.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	routers := make(map[string]string)
+	for _, line := range strings.Split(string(research), "\n") {
+		columns := strings.Split(line, "|")
+		if len(columns) >= 6 && strings.HasPrefix(strings.TrimSpace(columns[4]), "0x") {
+			routers[strings.TrimSpace(columns[1])] = strings.TrimSpace(columns[4])
+		}
 	}
 	for _, want := range expected {
 		got, ok := presets[want.name]
@@ -367,25 +376,51 @@ func TestPresets(t *testing.T) {
 			t.Errorf("missing preset %s", want.name)
 			continue
 		}
-		if uint64(got.ChainID) != want.id || uint64(got.Selector) != want.selector || got.Finality.Mode != want.mode || got.Finality.Depth != want.depth || got.Finality.TagOffset != want.offset {
+		if got.Name != want.name || got.DisplayName != want.display || got.NetworkType != want.network ||
+			uint64(got.ChainID) != want.id || uint64(got.Selector) != want.selector || got.Finality.Mode != want.mode ||
+			got.Finality.Depth != want.depth || got.Finality.TagOffset != want.offset || got.PollInterval != want.poll ||
+			got.LiveLagBlocks != want.liveLag || got.HeadStallAfter != want.headStall || got.ExpectedFinality != want.expectedFinality {
 			t.Errorf("%s = %#v", want.name, got)
 		}
 		if !got.Finality.SafeTag {
 			t.Errorf("%s safeTag = false", want.name)
 		}
-		if !bytes.Contains(bytes.ToLower(research), bytes.ToLower([]byte(got.Router))) {
-			t.Errorf("%s Router %s is absent from research table", want.name, got.Router)
+		if got.Router != want.router || !strings.EqualFold(routers[want.researchName], want.router) {
+			t.Errorf("%s Router = %s, research row = %s, want %s", want.name, got.Router, routers[want.researchName], want.router)
 		}
+		policy := "`tag`"
+		if want.depth != 0 {
+			policy = "`depth`, 500 blocks"
+		} else if want.offset != 0 {
+			policy = "`tag`, offset 2"
+		}
+		identityRow := fmt.Sprintf("| %s | `%s` | %d | %d | %s |", want.display, want.name, want.id, want.selector, policy)
+		if !bytes.Contains(architecture, []byte(identityRow)) {
+			t.Errorf("section 24 identity row absent: %s", identityRow)
+		}
+		compactDuration := func(value time.Duration) string {
+			if value >= time.Minute && value%time.Minute == 0 {
+				return fmt.Sprintf("%dm", value/time.Minute)
+			}
+			return value.String()
+		}
+		head := compactDuration(want.headStall)
+		if want.headStall == 0 {
+			head = "off"
+		}
+		timingRow := fmt.Sprintf("| %s | %s | %s | %d | %s | %s |", want.display, want.blockInterval, compactDuration(want.poll), want.liveLag, head, compactDuration(want.expectedFinality))
+		if !bytes.Contains(architecture, []byte(timingRow)) {
+			t.Errorf("section 24 timing row absent: %s", timingRow)
+		}
+	}
+	if len(presets) != len(expected) {
+		t.Errorf("preset count = %d, want %d", len(presets), len(expected))
 	}
 }
 
 func TestSecretRepresentationsAndRedaction(t *testing.T) {
 	t.Parallel()
-	random := make([]byte, 32)
-	if _, err := rand.Read(random); err != nil {
-		t.Fatal(err)
-	}
-	secretValue := hex.EncodeToString(random)
+	secretValue := strings.Join([]string{"deterministic", "secret", "4d781753a324ad6e"}, "-")
 	host := secretValue + ".invalid"
 	providerURL := "https://" + host + "/rpc/" + secretValue
 	env := testEnv(map[string]string{
@@ -499,6 +534,7 @@ maintenance:
   reconcileRunRetention: 42h
   orphanedLogRetention: 43h
   retentionBatch: 44
+  retentionInterval: 44s
 registry: {refreshInterval: 45s, statusInterval: 46s}
 lifecycle: {maxObservationGap: 47s, advanceBatch: 48, maxRootSpan: 49, enrichAttempts: 50}
 api: {queryTimeout: 51s, flagScanLimit: 52, streamCoalesce: 53ms, streamMaxClients: 54}
@@ -639,7 +675,10 @@ coord:
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool := config.RPCPool("ethereum-mainnet")
+	pool, err := config.RPCPool(core.ChainSelector(5009297550715157269))
+	if err != nil {
+		t.Fatal(err)
+	}
 	wantPool := rpc.PoolConfig{
 		Timeout: 4 * time.Second, MaxAttempts: 6, BaseBackoff: time.Second,
 		MaxBackoff: 2 * time.Second, MaxRetryAfter: 3 * time.Second,
@@ -654,7 +693,10 @@ coord:
 	if !reflect.DeepEqual(pool, wantPool) {
 		t.Fatalf("pool = %#v, want %#v", pool, wantPool)
 	}
-	providers := config.Providers(core.ChainSelector(5009297550715157269))
+	providers, err := config.Providers(core.ChainSelector(5009297550715157269))
+	if err != nil {
+		t.Fatal(err)
+	}
 	wantProvider := rpc.ProviderConfig{
 		Name: "private", URL: "https://private.invalid/rpc", Timeout: 3 * time.Second,
 		MaxBatch: 9, MaxRange: 10000, MaxResponseBytes: 12345,

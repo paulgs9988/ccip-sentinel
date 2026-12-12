@@ -1,14 +1,14 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"reflect"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -57,19 +57,29 @@ type errorList struct {
 	problems []Problem
 	next     int
 	loc      sourceLocations
+	seen     map[[2]string]bool
+	invalid  map[string]bool
 }
 
 func (e *errorList) add(path string, line int, message string) {
-	for _, existing := range e.problems {
-		if existing.Path == path && existing.Message == message {
-			return
-		}
+	key := [2]string{path, message}
+	if e.seen[key] {
+		return
 	}
+	e.seen[key] = true
 	e.problems = append(e.problems, Problem{Path: path, Message: message, line: line, order: e.next})
 	e.next++
 }
 
+func (e *errorList) invalidAt(path string, line int, message string) {
+	e.add(path, line, message)
+	e.invalid[path] = true
+}
+
 func (e *errorList) at(path, message string) {
+	if e.invalid[path] {
+		return
+	}
 	line := e.loc[path]
 	if line == 0 {
 		parent := path
@@ -120,23 +130,31 @@ func Load(path string, env Env) (*Config, error) {
 // Parse strictly decodes, defaults, resolves environment references and
 // validates one configuration document.
 func Parse(data []byte, env Env) (*Config, error) {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	var document yaml.Node
-	if err := yaml.Unmarshal(data, &document); err != nil {
+	if err := decoder.Decode(&document); err != nil {
 		return nil, fmt.Errorf("parse configuration YAML: %w", err)
 	}
 	if len(document.Content) == 0 {
 		return nil, &ValidationError{Problems: []Problem{{Path: "", Message: "empty document"}}}
 	}
-	locations := sourceLocations{"": document.Content[0].Line}
-	errs := errorList{loc: locations}
-	checkShape(document.Content[0], reflect.TypeFor[rawConfig](), "", locations, &errs)
-	if err := errs.err(); err != nil {
-		return nil, err
+	var extra yaml.Node
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return nil, fmt.Errorf("parse second YAML document: %w", err)
+		}
+		return nil, &ValidationError{Problems: []Problem{{Path: "", Message: "file must contain exactly one YAML document"}}}
 	}
+	locations := sourceLocations{"": document.Content[0].Line}
+	errs := errorList{
+		loc: locations, seen: make(map[[2]string]bool), invalid: make(map[string]bool),
+	}
+	rejectYAMLFeatures(document.Content[0], "", &errs)
+	checkShape(document.Content[0], reflect.TypeFor[rawConfig](), "", locations, &errs)
 
 	var raw rawConfig
 	if err := document.Content[0].Decode(&raw); err != nil {
-		return nil, decodeError(err, locations)
+		errs.add("", document.Content[0].Line, "could not decode sanitized configuration: "+err.Error())
 	}
 	if env == nil {
 		env = func(string) (string, bool) { return "", false }
@@ -148,27 +166,6 @@ func Parse(data []byte, env Env) (*Config, error) {
 		return nil, err
 	}
 	return result, nil
-}
-
-var linePattern = regexp.MustCompile(`line ([0-9]+):\s*(.*)`)
-
-func decodeError(err error, locations sourceLocations) error {
-	matches := linePattern.FindAllStringSubmatch(err.Error(), -1)
-	if len(matches) == 0 {
-		return fmt.Errorf("decode configuration: %w", err)
-	}
-	list := errorList{loc: locations}
-	for _, match := range matches {
-		line, _ := strconv.Atoi(match[1])
-		path := ""
-		for candidate, candidateLine := range locations {
-			if candidateLine == line && len(candidate) > len(path) {
-				path = candidate
-			}
-		}
-		list.add(path, line, match[2])
-	}
-	return list.err()
 }
 
 func defaults() *Config {
@@ -204,6 +201,7 @@ func defaults() *Config {
 		Maintenance: MaintenanceConfig{
 			OutboxRetention: 7 * 24 * time.Hour, ReconcileRunRetention: 7 * 24 * time.Hour,
 			OrphanedLogRetention: 30 * 24 * time.Hour, RetentionBatch: 5000,
+			RetentionInterval: 10 * time.Minute,
 		},
 		Registry: RegistryConfig{RefreshInterval: 5 * time.Minute, StatusInterval: time.Minute},
 		Lifecycle: LifecycleConfig{
@@ -283,7 +281,10 @@ func convertRPC(raw *rawRPC, out *RPCConfig) {
 	out.MaxHeadLag = durationOr(raw.MaxHeadLag, out.MaxHeadLag)
 	out.ProbeInterval = durationOr(raw.ProbeInterval, out.ProbeInterval)
 	setInt(raw.MaxBatch, &out.MaxBatch)
-	setUint(raw.MaxRange, &out.MaxRange)
+	if raw.MaxRange != nil {
+		out.MaxRange = *raw.MaxRange
+		out.MaxRangeSet = true
+	}
 	setInt(raw.MethodFailureThreshold, &out.MethodFailureThreshold)
 	out.MethodCooldown = durationOr(raw.MethodCooldown, out.MethodCooldown)
 	out.MaxMethodCooldown = durationOr(raw.MaxMethodCooldown, out.MaxMethodCooldown)
@@ -320,6 +321,7 @@ func convertMaintenance(raw *rawMaintenance, out *MaintenanceConfig) {
 	out.ReconcileRunRetention = durationOr(raw.ReconcileRunRetention, out.ReconcileRunRetention)
 	out.OrphanedLogRetention = durationOr(raw.OrphanedLogRetention, out.OrphanedLogRetention)
 	setInt(raw.RetentionBatch, &out.RetentionBatch)
+	out.RetentionInterval = durationOr(raw.RetentionInterval, out.RetentionInterval)
 }
 
 func convertRegistry(raw *rawRegistry, out *RegistryConfig) {
@@ -380,6 +382,9 @@ func validateLiteralURL(value string, httpOnly bool) error {
 	}
 	if parsed.RawQuery != "" || parsed.ForceQuery {
 		return errors.New("literal URL must not contain a query string")
+	}
+	if parsed.Fragment != "" || parsed.RawFragment != "" {
+		return errors.New("literal URL must not contain a fragment")
 	}
 	return nil
 }

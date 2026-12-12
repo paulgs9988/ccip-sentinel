@@ -120,6 +120,7 @@ type rawMaintenance struct {
 	ReconcileRunRetention *duration `yaml:"reconcileRunRetention"`
 	OrphanedLogRetention  *duration `yaml:"orphanedLogRetention"`
 	RetentionBatch        *int      `yaml:"retentionBatch"`
+	RetentionInterval     *duration `yaml:"retentionInterval"`
 }
 
 type rawRegistry struct {
@@ -262,30 +263,69 @@ type rawChannel struct {
 
 type sourceLocations map[string]int
 
-func checkShape(node *yaml.Node, typ reflect.Type, path string, locations sourceLocations, errs *errorList) {
+func rejectYAMLFeatures(node *yaml.Node, path string, errs *errorList) {
+	if node.Anchor != "" {
+		errs.invalidAt(path, node.Line, "anchors are not allowed")
+	}
 	if node.Kind == yaml.AliasNode {
-		checkShape(node.Alias, typ, path, locations, errs)
+		errs.invalidAt(path, node.Line, "aliases are not allowed")
 		return
 	}
+	switch node.Kind { //nolint:exhaustive // Alias nodes return above; zero is an invalid node with nothing to walk.
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key, value := node.Content[i], node.Content[i+1]
+			child := path
+			if key.Kind == yaml.ScalarNode && key.Value == "<<" {
+				child = joinPath(path, key.Value)
+				errs.invalidAt(child, key.Line, "merge keys are not allowed")
+			} else if key.Kind == yaml.ScalarNode && key.Tag == "!!str" {
+				child = joinPath(path, key.Value)
+			}
+			rejectYAMLFeatures(key, child, errs)
+			rejectYAMLFeatures(value, child, errs)
+		}
+	case yaml.SequenceNode, yaml.DocumentNode:
+		for i, child := range node.Content {
+			childPath := path
+			if node.Kind == yaml.SequenceNode {
+				childPath = path + "[" + strconv.Itoa(i) + "]"
+			}
+			rejectYAMLFeatures(child, childPath, errs)
+		}
+	case yaml.ScalarNode:
+	default:
+	}
+}
+
+func checkShape(node *yaml.Node, typ reflect.Type, path string, locations sourceLocations, errs *errorList) {
+	if node.Kind == yaml.AliasNode {
+		setZeroNode(node, typ)
+		return
+	}
+	originalType := typ
 	for typ.Kind() == reflect.Pointer {
 		typ = typ.Elem()
 	}
 	if typ == reflect.TypeFor[rawStart]() {
-		checkStartShape(node, path, locations, errs)
+		checkStartShape(node, originalType, path, locations, errs)
 		return
 	}
 	if typ == reflect.TypeFor[duration]() {
 		if node.Kind != yaml.ScalarNode || node.Tag != "!!str" {
-			errs.add(path, node.Line, "duration must be a string")
+			errs.invalidAt(path, node.Line, "duration must be a string")
+			setZeroNode(node, originalType)
 		} else if _, err := time.ParseDuration(node.Value); err != nil {
-			errs.add(path, node.Line, fmt.Sprintf("invalid duration %q", node.Value))
+			errs.invalidAt(path, node.Line, fmt.Sprintf("invalid duration %q", node.Value))
+			setZeroNode(node, originalType)
 		}
 		return
 	}
-	switch typ.Kind() { //nolint:exhaustive // Scalars intentionally fall through to yaml.Node.Decode.
+	switch typ.Kind() { //nolint:exhaustive // Only structs, collections, and scalar file fields are possible.
 	case reflect.Struct:
 		if node.Kind != yaml.MappingNode {
-			errs.add(path, node.Line, "must be a mapping")
+			errs.invalidAt(path, node.Line, "must be a mapping")
+			setZeroNode(node, originalType)
 			return
 		}
 		fields := make(map[string]reflect.Type, typ.NumField())
@@ -294,24 +334,36 @@ func checkShape(node *yaml.Node, typ reflect.Type, path string, locations source
 			fields[strings.Split(field.Tag.Get("yaml"), ",")[0]] = field.Type
 		}
 		seen := make(map[string]bool)
+		content := make([]*yaml.Node, 0, len(node.Content))
 		for i := 0; i < len(node.Content); i += 2 {
 			key, value := node.Content[i], node.Content[i+1]
+			if key.Kind == yaml.ScalarNode && key.Value == "<<" {
+				continue
+			}
+			if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+				errs.invalidAt(path, key.Line, "mapping keys must be strings")
+				continue
+			}
 			child := joinPath(path, key.Value)
-			locations[child] = key.Line
 			fieldType, ok := fields[key.Value]
 			if seen[key.Value] {
 				errs.add(child, key.Line, "duplicate key")
+				continue
 			}
 			seen[key.Value] = true
+			locations[child] = key.Line
+			content = append(content, key, value)
 			if !ok {
 				errs.add(child, key.Line, "unknown key")
 				continue
 			}
 			checkShape(value, fieldType, child, locations, errs)
 		}
+		node.Content = content
 	case reflect.Slice:
 		if node.Kind != yaml.SequenceNode {
-			errs.add(path, node.Line, "must be a sequence")
+			errs.invalidAt(path, node.Line, "must be a sequence")
+			setZeroNode(node, originalType)
 			return
 		}
 		for i, childNode := range node.Content {
@@ -321,69 +373,140 @@ func checkShape(node *yaml.Node, typ reflect.Type, path string, locations source
 		}
 	case reflect.Map:
 		if node.Kind != yaml.MappingNode {
-			errs.add(path, node.Line, "must be a mapping")
+			errs.invalidAt(path, node.Line, "must be a mapping")
+			setZeroNode(node, originalType)
 			return
 		}
 		seen := make(map[string]bool)
+		content := make([]*yaml.Node, 0, len(node.Content))
 		for i := 0; i < len(node.Content); i += 2 {
 			key, value := node.Content[i], node.Content[i+1]
+			if key.Kind == yaml.ScalarNode && key.Value == "<<" {
+				continue
+			}
+			if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+				errs.invalidAt(path, key.Line, "mapping keys must be strings")
+				continue
+			}
 			child := joinPath(path, key.Value)
-			locations[child] = key.Line
 			if seen[key.Value] {
 				errs.add(child, key.Line, "duplicate key")
+				continue
 			}
 			seen[key.Value] = true
+			locations[child] = key.Line
+			content = append(content, key, value)
 			checkShape(value, typ.Elem(), child, locations, errs)
 		}
+		node.Content = content
 	default:
-		checkScalarType(node, typ, path, errs)
+		checkScalarType(node, originalType, path, errs)
 	}
 }
 
 func checkScalarType(node *yaml.Node, typ reflect.Type, path string, errs *errorList) {
+	originalType := typ
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
 	if node.Kind != yaml.ScalarNode {
+		errs.invalidAt(path, node.Line, "must be a scalar")
+		setZeroNode(node, originalType)
 		return
 	}
-	valid := false
-	switch typ.Kind() { //nolint:exhaustive // Only file-format scalar kinds reach this helper.
+	validTag := false
+	switch typ.Kind() { //nolint:exhaustive // Only supported scalar file-field types reach this helper.
 	case reflect.String:
-		valid = node.Tag == "!!str"
+		validTag = node.Tag == "!!str"
 	case reflect.Bool:
-		valid = node.Tag == "!!bool"
+		validTag = node.Tag == "!!bool"
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		valid = node.Tag == "!!int"
+		validTag = node.Tag == "!!int"
 	case reflect.Float32, reflect.Float64:
-		valid = node.Tag == "!!int" || node.Tag == "!!float"
+		validTag = node.Tag == "!!int" || node.Tag == "!!float"
+	default:
+		validTag = false
 	}
-	if !valid {
-		errs.add(path, node.Line, "has the wrong YAML type")
+	if validTag {
+		value := reflect.New(typ).Interface()
+		validTag = node.Decode(value) == nil
+	}
+	if !validTag {
+		errs.invalidAt(path, node.Line, "has the wrong YAML type or numeric range")
+		setZeroNode(node, originalType)
 	}
 }
 
-func checkStartShape(node *yaml.Node, path string, locations sourceLocations, errs *errorList) {
+func checkStartShape(node *yaml.Node, typ reflect.Type, path string, locations sourceLocations, errs *errorList) {
 	if node.Kind == yaml.ScalarNode {
 		if node.Tag != "!!str" || node.Value != "finalized" {
-			errs.add(path, node.Line, "must be finalized, {block: N}, or {headMinus: N}")
+			errs.invalidAt(path, node.Line, "must be finalized, {block: N}, or {headMinus: N}")
+			setZeroNode(node, typ)
 		}
 		return
 	}
 	if node.Kind != yaml.MappingNode {
-		errs.add(path, node.Line, "must be finalized, {block: N}, or {headMinus: N}")
+		errs.invalidAt(path, node.Line, "must be finalized, {block: N}, or {headMinus: N}")
+		setZeroNode(node, typ)
 		return
 	}
 	seen := map[string]bool{}
+	content := make([]*yaml.Node, 0, len(node.Content))
 	for i := 0; i < len(node.Content); i += 2 {
-		key := node.Content[i]
+		key, value := node.Content[i], node.Content[i+1]
+		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+			errs.invalidAt(path, key.Line, "mapping keys must be strings")
+			continue
+		}
 		child := joinPath(path, key.Value)
-		locations[child] = key.Line
 		if seen[key.Value] {
 			errs.add(child, key.Line, "duplicate key")
+			continue
 		}
 		seen[key.Value] = true
+		locations[child] = key.Line
 		if key.Value != "block" && key.Value != "headMinus" {
 			errs.add(child, key.Line, "unknown key")
+			continue
 		}
+		content = append(content, key, value)
+		checkScalarType(value, reflect.TypeFor[uint64](), child, errs)
+	}
+	node.Content = content
+}
+
+func setZeroNode(node *yaml.Node, typ reflect.Type) {
+	line, column := node.Line, node.Column
+	if typ.Kind() == reflect.Pointer {
+		*node = yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null", Line: line, Column: column}
+		return
+	}
+	*node = yaml.Node{Line: line, Column: column}
+	if typ == reflect.TypeFor[rawStart]() {
+		node.Kind, node.Tag, node.Value = yaml.ScalarNode, "!!str", "finalized"
+		return
+	}
+	if typ == reflect.TypeFor[duration]() {
+		node.Kind, node.Tag, node.Value = yaml.ScalarNode, "!!str", "0s"
+		return
+	}
+	switch typ.Kind() { //nolint:exhaustive // Pointers return above; only raw configuration field kinds reach this helper.
+	case reflect.Struct, reflect.Map:
+		node.Kind, node.Tag = yaml.MappingNode, "!!map"
+	case reflect.Slice:
+		node.Kind, node.Tag = yaml.SequenceNode, "!!seq"
+	case reflect.String:
+		node.Kind, node.Tag, node.Value = yaml.ScalarNode, "!!str", ""
+	case reflect.Bool:
+		node.Kind, node.Tag, node.Value = yaml.ScalarNode, "!!bool", "false"
+	case reflect.Float32, reflect.Float64:
+		node.Kind, node.Tag, node.Value = yaml.ScalarNode, "!!float", "0"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		node.Kind, node.Tag, node.Value = yaml.ScalarNode, "!!int", "0"
+	default:
+		node.Kind, node.Tag, node.Value = yaml.ScalarNode, "!!null", "null"
 	}
 }
 

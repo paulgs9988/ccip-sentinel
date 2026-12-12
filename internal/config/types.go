@@ -1,4 +1,8 @@
 // Package config loads and validates the service configuration file.
+//
+// Every role uses the same non-empty chain list. The indexer follows those
+// chains, while the API uses their names, finality-policy sources, and
+// expected-finality settings in its responses.
 package config
 
 import (
@@ -82,6 +86,7 @@ type RPCConfig struct {
 	ProbeInterval          time.Duration
 	MaxBatch               int
 	MaxRange               uint64
+	MaxRangeSet            bool
 	MethodFailureThreshold int
 	MethodCooldown         time.Duration
 	MaxMethodCooldown      time.Duration
@@ -120,6 +125,7 @@ type MaintenanceConfig struct {
 	ReconcileRunRetention time.Duration
 	OrphanedLogRetention  time.Duration
 	RetentionBatch        int
+	RetentionInterval     time.Duration
 }
 
 type RegistryConfig struct {
@@ -198,7 +204,9 @@ type ProviderConfig struct {
 	MaxConcurrency   int
 	MaxBatch         int
 	MaxRange         uint64
+	MaxRangeSet      bool
 	MaxResponseBytes int64
+	Excluded         bool
 }
 
 type ChainConfig struct {
@@ -223,12 +231,14 @@ type ChainConfig struct {
 }
 
 type LaneConfig struct {
-	Source       core.ChainSelector
-	Dest         core.ChainSelector
-	SourceRef    string
-	DestRef      string
-	DelayedAfter time.Duration
-	StalledAfter time.Duration
+	Source         core.ChainSelector
+	Dest           core.ChainSelector
+	SourceRef      string
+	DestRef        string
+	DelayedAfter   time.Duration
+	StalledAfter   time.Duration
+	sourceResolved bool
+	destResolved   bool
 }
 
 type RuleConfig struct{ Enabled bool }

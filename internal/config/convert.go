@@ -110,11 +110,9 @@ func convertChain(raw *rawChain, index int, rpcDefaults RPCConfig, env Env, errs
 				providerNames[*raw.Providers[i].Name] = i
 			}
 		}
-		provider, include := convertProvider(&raw.Providers[i], rpcDefaults,
+		provider := convertProvider(&raw.Providers[i], rpcDefaults,
 			fmt.Sprintf("%s.providers[%d]", path, i), env, errs)
-		if include {
-			chain.Providers = append(chain.Providers, provider)
-		}
+		chain.Providers = append(chain.Providers, provider)
 	}
 
 	if chain.DisplayName == "" {
@@ -234,11 +232,12 @@ func convertExtra(raw *rawExtraContract, path string, errs *errorList) ExtraCont
 	return out
 }
 
-func convertProvider(raw *rawProvider, defaults RPCConfig, path string, env Env, errs *errorList) (ProviderConfig, bool) {
+func convertProvider(raw *rawProvider, defaults RPCConfig, path string, env Env, errs *errorList) ProviderConfig {
 	out := ProviderConfig{
 		Timeout: defaults.Timeout, RatePerSecond: defaults.RatePerSecond, Burst: defaults.Burst,
 		MaxConcurrency: defaults.MaxConcurrency, MaxBatch: defaults.MaxBatch,
-		MaxRange: defaults.MaxRange, MaxResponseBytes: defaults.MaxResponseBytes,
+		MaxRange: defaults.MaxRange, MaxRangeSet: defaults.MaxRangeSet,
+		MaxResponseBytes: defaults.MaxResponseBytes,
 	}
 	if raw.Name == nil {
 		errs.at(path+".name", "is required")
@@ -264,26 +263,34 @@ func convertProvider(raw *rawProvider, defaults RPCConfig, path string, env Env,
 		out.URLEnv = *raw.URLEnv
 		value, ok := env(*raw.URLEnv)
 		if !ok && out.Optional {
-			return ProviderConfig{}, false
+			out.Excluded = true
 		}
 		out.URL = secret(value, ok)
-		if !ok {
+		if !ok && !out.Optional {
 			errs.at(path+".urlEnv", "environment variable is not set")
 		} else if err := validateSecretURL(value); err != nil {
-			errs.at(path+".urlEnv", err.Error())
+			if ok {
+				errs.at(path+".urlEnv", err.Error())
+			}
 		}
 	}
 	if out.Optional && raw.URLEnv == nil {
 		errs.at(path+".optional", "is allowed only with urlEnv")
+	}
+	if out.HideHost && raw.URLEnv == nil {
+		errs.at(path+".hideHost", "is allowed only with urlEnv")
 	}
 	out.Timeout = durationOr(raw.Timeout, out.Timeout)
 	setFloat(raw.RatePerSecond, &out.RatePerSecond)
 	setInt(raw.Burst, &out.Burst)
 	setInt(raw.MaxConcurrency, &out.MaxConcurrency)
 	setInt(raw.MaxBatch, &out.MaxBatch)
-	setUint(raw.MaxRange, &out.MaxRange)
+	if raw.MaxRange != nil {
+		out.MaxRange = *raw.MaxRange
+		out.MaxRangeSet = true
+	}
 	setInt64(raw.MaxResponseBytes, &out.MaxResponseBytes)
-	return out, true
+	return out
 }
 
 func validateSecretURL(value string) error {
@@ -326,13 +333,13 @@ func convertAlert(raw *rawAlert, out *AlertConfig, chains []ChainConfig, env Env
 			errs.at(path+".source", "is required")
 		} else {
 			lane.SourceRef = *raw.Lanes[i].Source
-			lane.Source = resolveSelector(*raw.Lanes[i].Source, chains, path+".source", errs)
+			lane.Source, lane.sourceResolved = resolveSelector(*raw.Lanes[i].Source, chains, path+".source", errs)
 		}
 		if raw.Lanes[i].Dest == nil {
 			errs.at(path+".dest", "is required")
 		} else {
 			lane.DestRef = *raw.Lanes[i].Dest
-			lane.Dest = resolveSelector(*raw.Lanes[i].Dest, chains, path+".dest", errs)
+			lane.Dest, lane.destResolved = resolveSelector(*raw.Lanes[i].Dest, chains, path+".dest", errs)
 		}
 		lane.DelayedAfter = durationOr(raw.Lanes[i].DelayedAfter, lane.DelayedAfter)
 		lane.StalledAfter = durationOr(raw.Lanes[i].StalledAfter, lane.StalledAfter)
@@ -343,21 +350,18 @@ func convertAlert(raw *rawAlert, out *AlertConfig, chains []ChainConfig, env Env
 	}
 }
 
-func resolveSelector(value string, chains []ChainConfig, path string, errs *errorList) core.ChainSelector {
+func resolveSelector(value string, chains []ChainConfig, path string, errs *errorList) (core.ChainSelector, bool) {
 	for _, chain := range chains {
 		if chain.Name == value {
-			return chain.Selector
+			return chain.Selector, true
 		}
-	}
-	if presetValue, ok := presets[value]; ok {
-		return presetValue.Selector
 	}
 	selector, err := parseSelector(value)
 	if err != nil {
 		errs.at(path, "must name a configured chain or be an unsigned decimal selector")
-		return 0
+		return 0, false
 	}
-	return selector
+	return selector, true
 }
 
 func convertChannel(raw *rawChannel, index int, env Env, errs *errorList) ChannelConfig {
