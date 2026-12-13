@@ -109,10 +109,30 @@ jobs:
         uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
           version: v1.5.1
+      - name: Set up Node from web/.nvmrc
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Integration suite of the built binary
+        env:
+          SENTINEL_TEST_DATABASE_URL: postgres://sentinel:sentinel@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/sentinel?sslmode=disable
+        run: make integration
       - name: End-to-end tests against local development chains
         env:
           SENTINEL_TEST_DATABASE_URL: postgres://sentinel:sentinel@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/sentinel?sslmode=disable
         run: make e2e
+      # The service, the simulator and two local chains for a minute. The run
+      # fails unless at least one message was tracked to its execution.
+      - name: Local demo, timed
+        env:
+          DATABASE_URL: postgres://sentinel:sentinel@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/sentinel?sslmode=disable
+          DEMO_SECONDS: "60"
+        run: make demo
+      - name: Show the demo's logs after a failure
+        if: failure()
+        run: tail -n 80 .cache/demo/*.log || true
 
   security:
     runs-on: ubuntu-latest
