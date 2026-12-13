@@ -329,6 +329,8 @@ func TestPoolMetricsAfterScriptedSequence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pool.activateGauges()
+	defer pool.deactivateGauges()
 	if _, err := pool.HeaderByTag(context.Background(), core.TagLatest); err != nil {
 		t.Fatal(err)
 	}
@@ -365,6 +367,8 @@ func TestPoolSecretsNeverLeakFromStatusErrorsOrMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pool.activateGauges()
+	defer pool.deactivateGauges()
 	_, callErr := pool.HeaderByNumber(context.Background(), 1)
 	statuses := pool.ProviderStatuses()
 	families, gatherErr := registry.Gather()

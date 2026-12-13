@@ -895,6 +895,8 @@ func TestProviderHealthyRefreshesWhenPauseAndCooldownEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pool.activateGauges()
+	defer pool.deactivateGauges()
 	p := pool.providers[0]
 	p.observe("eth_call", 0, nil)
 	labels := map[string]string{"chain": "chain", "provider": "provider"}

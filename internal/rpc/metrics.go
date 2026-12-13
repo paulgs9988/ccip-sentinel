@@ -87,3 +87,58 @@ func registerMetric[T prometheus.Collector](registerer prometheus.Registerer, co
 	var zero T
 	return zero, err
 }
+
+func (p *Pool) setCircuitGauge(provider string, state float64) {
+	p.gaugeMu.RLock()
+	defer p.gaugeMu.RUnlock()
+	if p.gaugesOn {
+		p.metrics.circuitState.WithLabelValues(p.chainName, provider).Set(state)
+	}
+}
+
+func (p *Pool) setHeadGauge(provider string, head uint64) {
+	p.gaugeMu.RLock()
+	defer p.gaugeMu.RUnlock()
+	if p.gaugesOn {
+		p.metrics.head.WithLabelValues(p.chainName, provider).Set(float64(head))
+	}
+}
+
+func (p *Pool) setHealthyGauge(provider string, healthy float64) {
+	p.gaugeMu.RLock()
+	defer p.gaugeMu.RUnlock()
+	if p.gaugesOn {
+		p.metrics.healthy.WithLabelValues(p.chainName, provider).Set(healthy)
+	}
+}
+
+func (p *Pool) setMethodUnavailableGauge(provider, method string, unavailable float64) {
+	p.gaugeMu.RLock()
+	defer p.gaugeMu.RUnlock()
+	if p.gaugesOn {
+		p.metrics.methodUnavailable.WithLabelValues(p.chainName, provider, method).Set(unavailable)
+	}
+}
+
+func (p *Pool) activateGauges() {
+	p.gaugeMu.Lock()
+	p.gaugesOn = true
+	p.gaugeMu.Unlock()
+	for _, provider := range p.providers {
+		provider.publishGauges(p.clock.Now())
+	}
+}
+
+func (p *Pool) deactivateGauges() {
+	p.gaugeMu.Lock()
+	defer p.gaugeMu.Unlock()
+	p.gaugesOn = false
+	for _, provider := range p.providers {
+		p.metrics.circuitState.DeleteLabelValues(p.chainName, provider.name)
+		p.metrics.head.DeleteLabelValues(p.chainName, provider.name)
+		p.metrics.healthy.DeleteLabelValues(p.chainName, provider.name)
+		p.metrics.methodUnavailable.DeletePartialMatch(prometheus.Labels{
+			"chain": p.chainName, "provider": provider.name,
+		})
+	}
+}

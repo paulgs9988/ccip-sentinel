@@ -14,7 +14,11 @@ func (p *Pool) Run(ctx context.Context) error {
 	if !p.running.CompareAndSwap(false, true) {
 		return errors.New("rpc pool is already running")
 	}
-	defer p.running.Store(false)
+	p.activateGauges()
+	defer func() {
+		p.deactivateGauges()
+		p.running.Store(false)
+	}()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err

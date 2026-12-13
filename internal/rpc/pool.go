@@ -30,6 +30,8 @@ type Pool struct {
 	stickyMu sync.Mutex
 	sticky   *provider
 	running  atomic.Bool
+	gaugeMu  sync.RWMutex
+	gaugesOn bool
 }
 
 var (
@@ -114,8 +116,6 @@ func NewPool(
 		}
 		p.endpoint = endpoint
 		pool.providers = append(pool.providers, p)
-		metrics.circuitState.WithLabelValues(chainName, p.name).Set(0)
-		metrics.healthy.WithLabelValues(chainName, p.name).Set(0)
 	}
 	return pool, nil
 }

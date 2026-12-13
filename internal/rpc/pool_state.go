@@ -245,7 +245,7 @@ func (p *provider) openCircuitLocked(now time.Time) {
 	d := doubled(p.pool.config.OpenFor, p.circuitTrips-1, p.pool.config.MaxOpenFor)
 	p.openUntil = now.Add(d)
 	p.circuit = core.CircuitOpen
-	p.pool.metrics.circuitState.WithLabelValues(p.pool.chainName, p.name).Set(2)
+	p.pool.setCircuitGauge(p.name, 2)
 	p.pool.metrics.circuitTransitions.WithLabelValues(p.pool.chainName, p.name, string(core.CircuitOpen)).Inc()
 }
 
@@ -256,7 +256,7 @@ func (p *provider) transitionHalfOpen(now time.Time) bool {
 		return false
 	}
 	p.circuit = core.CircuitHalfOpen
-	p.pool.metrics.circuitState.WithLabelValues(p.pool.chainName, p.name).Set(1)
+	p.pool.setCircuitGauge(p.name, 1)
 	p.pool.metrics.circuitTransitions.WithLabelValues(p.pool.chainName, p.name, string(core.CircuitHalfOpen)).Inc()
 	return true
 }
@@ -273,7 +273,7 @@ func (p *provider) finishHalfOpen(success bool) {
 		p.openUntil = time.Time{}
 		p.closedAt = now
 		p.consecutiveFailures = 0
-		p.pool.metrics.circuitState.WithLabelValues(p.pool.chainName, p.name).Set(0)
+		p.pool.setCircuitGauge(p.name, 0)
 		p.pool.metrics.circuitTransitions.WithLabelValues(p.pool.chainName, p.name, string(core.CircuitClosed)).Inc()
 		p.updateHealthMetricLocked(now)
 		return
@@ -289,7 +289,7 @@ func (p *provider) makeMethodUnavailableLocked(method string, now time.Time) {
 	p.lastErrorKind = core.KindUnsupported
 	p.lastErrorMessage = "method unavailable: " + method
 	p.lastErrorAt = now
-	p.pool.metrics.methodUnavailable.WithLabelValues(p.pool.chainName, p.name, method).Set(1)
+	p.pool.setMethodUnavailableGauge(p.name, method, 1)
 }
 
 func (p *provider) makeMethodUnavailable(method string) {
@@ -322,7 +322,7 @@ func (p *provider) recordHead(header core.Header) {
 	p.head, p.headKnown, p.lastHeadAt = header, true, now
 	p.updateHealthMetricLocked(now)
 	p.mu.Unlock()
-	p.pool.metrics.head.WithLabelValues(p.pool.chainName, p.name).Set(float64(header.Number))
+	p.pool.setHeadGauge(p.name, header.Number)
 }
 
 func (p *provider) recordTagSuccess(tag core.BlockTag) {
@@ -451,7 +451,7 @@ func (p *provider) methodUnavailableLocked(method string, now time.Time) bool {
 		return true
 	}
 	h.unavailableUntil = time.Time{}
-	p.pool.metrics.methodUnavailable.WithLabelValues(p.pool.chainName, p.name, method).Set(0)
+	p.pool.setMethodUnavailableGauge(p.name, method, 0)
 	return false
 }
 
@@ -541,7 +541,7 @@ func (p *provider) status(now time.Time, bestHead uint64) core.ProviderStatus {
 	if status.State == core.ProviderHealthy {
 		healthy = 1
 	}
-	p.pool.metrics.healthy.WithLabelValues(p.pool.chainName, p.name).Set(healthy)
+	p.pool.setHealthyGauge(p.name, healthy)
 	return status
 }
 
@@ -573,7 +573,36 @@ func (p *provider) updateHealthMetricLocked(now time.Time) {
 	if p.stateLocked(now) == core.ProviderHealthy {
 		healthy = 1
 	}
-	p.pool.metrics.healthy.WithLabelValues(p.pool.chainName, p.name).Set(healthy)
+	p.pool.setHealthyGauge(p.name, healthy)
+}
+
+func (p *provider) publishGauges(now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pool.setCircuitGauge(p.name, float64(circuitMetricValue(p.circuit)))
+	if p.headKnown {
+		p.pool.setHeadGauge(p.name, p.head.Number)
+	}
+	for method := range p.methods {
+		unavailable := 0.0
+		if p.methodUnavailableLocked(method, now) {
+			unavailable = 1
+		}
+		p.pool.setMethodUnavailableGauge(p.name, method, unavailable)
+	}
+	p.updateHealthMetricLocked(now)
+}
+
+func circuitMetricValue(state core.CircuitState) int {
+	switch state {
+	case core.CircuitClosed:
+		return 0
+	case core.CircuitHalfOpen:
+		return 1
+	case core.CircuitOpen:
+		return 2
+	}
+	return 0
 }
 
 func percentile(values []time.Duration, fraction float64) time.Duration {
