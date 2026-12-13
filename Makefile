@@ -39,6 +39,7 @@ FORGE ?= forge
 
 .PHONY: help build fmt fmt-check vet lint test verify web-install web-verify verify-all security migrate test-db-up test-db-down docker-build up down clean
 .PHONY: integration e2e contracts-build contracts-test contracts-fmt-check bench bench-report generate generate-check live-check sim-artifacts sim-artifacts-check
+.PHONY: demo
 
 help: ## List available targets.
 	@awk 'BEGIN {FS = ":.*## "; printf "Usage: make <target>\n\nTargets:\n"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -96,6 +97,13 @@ sim-artifacts-check: contracts-build ## Fail when the embedded creation code dif
 
 e2e: build sim-artifacts-check ## Run the end-to-end scenarios against two local development chains, serially.
 	SENTINEL_BIN=$(CURDIR)/bin/sentinel $(GO) test -count=1 -p 1 -tags e2e -timeout $(SUITE_TIMEOUT) ./test/e2e/...
+
+# The demo creates and drops its own database on the server of DATABASE_URL,
+# and stops everything it started when it is interrupted.
+demo: build ## Run the service on two local chains with simulated traffic and serve the dashboard.
+	$(GO) build -trimpath -o bin/simulator ./cmd/simulator
+	cd web && { test -d node_modules || $(NPM) ci --no-audit --no-fund; } && $(NPM) run build
+	GO='$(GO)' DEMO_POSTGRES_URL='$(DATABASE_URL)' tools/demo/local.sh
 
 bench: build ## Run the benchmark on an idle machine; writes raw results to bench/results/.
 	$(GO) run ./bench/cmd/bench -binary $(CURDIR)/bin/sentinel -out bench/results
