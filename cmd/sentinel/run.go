@@ -8,12 +8,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/alert"
@@ -29,6 +31,8 @@ import (
 
 const runUsage = `Usage: sentinel run --config FILE [--roles indexer,alerts,api] [--accept-chain-change]
 `
+
+const httpShutdownDeadline = 5 * time.Second
 
 type roleSet map[string]bool
 
@@ -53,7 +57,7 @@ func (a application) runService(ctx context.Context, args []string) error {
 	}
 	roles, err := parseRoles(*roleNames)
 	if err != nil {
-		return err
+		return commandUsage(err, runUsage)
 	}
 	configured, err := config.Load(*path, a.env)
 	if err != nil {
@@ -78,6 +82,17 @@ func (a application) runService(ctx context.Context, args []string) error {
 	if err := metrics.Register(newPoolCollector(pool)); err != nil {
 		return fmt.Errorf("register database pool metrics: %w", err)
 	}
+	window, err := chain.NewStore(pool, metrics)
+	if err != nil {
+		return err
+	}
+	restarts := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "sentinel_role_restarts_total",
+		Help: "Role runs restarted after a component error.",
+	}, []string{"name"})
+	if err := metrics.Register(restarts); err != nil {
+		return fmt.Errorf("register role restart metric: %w", err)
+	}
 
 	var shared *coordination
 	if roles["indexer"] || roles["alerts"] {
@@ -89,10 +104,7 @@ func (a application) runService(ctx context.Context, args []string) error {
 
 	var indexer *indexerRole
 	if roles["indexer"] {
-		if err := syncConfiguredChains(ctx, pool, configured, *acceptChainChange, a.clock.Now()); err != nil {
-			return err
-		}
-		indexer, err = a.newIndexer(configured, pool, shared, metrics, logger)
+		indexer, err = a.newIndexer(configured, pool, window, shared, metrics, logger, restarts)
 		if err != nil {
 			return err
 		}
@@ -100,7 +112,7 @@ func (a application) runService(ctx context.Context, args []string) error {
 
 	var alerts *alertsRole
 	if roles["alerts"] {
-		alerts, err = a.newAlerts(configured, pool, shared, metrics, logger)
+		alerts, err = a.newAlerts(configured, pool, shared, metrics, logger, restarts)
 		if err != nil {
 			return err
 		}
@@ -129,10 +141,19 @@ func (a application) runService(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", configured.HTTP.Listen, err)
 	}
+	defer func() { _ = listener.Close() }()
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: configured.API.QueryTimeout,
 		IdleTimeout:       2 * configured.API.QueryTimeout,
+	}
+	if apiServer != nil {
+		server.RegisterOnShutdown(apiServer.Close)
+	}
+	if indexer != nil {
+		if err := syncConfiguredChains(ctx, pool, configured, *acceptChainChange, a.clock.Now()); err != nil {
+			return err
+		}
 	}
 	components := []namedComponent{{name: "HTTP listener", run: func(context.Context) error {
 		err := server.Serve(listener)
@@ -230,6 +251,7 @@ func (a application) newAlerts(
 	shared *coordination,
 	metrics *sharedRegistry,
 	logger *slog.Logger,
+	restarts *prometheus.CounterVec,
 ) (*alertsRole, error) {
 	evaluator, err := alert.NewEvaluator(
 		pool, shared.runner, shared.leases, shared.incidents, a.clock,
@@ -249,7 +271,13 @@ func (a application) newAlerts(
 	if err != nil {
 		return nil, err
 	}
-	return &alertsRole{evaluator: evaluator, delivery: deliverer}, nil
+	return &alertsRole{
+		supervisor: roleSupervisor{
+			clock: a.clock, delay: configured.Coordination.StandbyInterval,
+			logger: logger, restarts: restarts,
+		},
+		evaluator: evaluator.Run, delivery: deliverer.Run,
+	}, nil
 }
 
 func processHandler(
@@ -271,18 +299,66 @@ func processHandler(
 		mux.Handle("/api/v1/", apiHandler)
 	}
 	if configured.HTTP.StaticDir != "" && apiServer != nil {
-		info, err := os.Stat(configured.HTTP.StaticDir)
+		static, err := staticHandler(configured.HTTP.StaticDir)
 		if err != nil {
-			return nil, fmt.Errorf("open static directory: %w", err)
+			return nil, err
 		}
-		if !info.IsDir() {
-			return nil, errors.New("configured static path is not a directory")
-		}
-		mux.Handle("/", http.FileServer(http.Dir(configured.HTTP.StaticDir)))
+		mux.Handle("/", static)
 	} else {
 		mux.Handle("/", http.NotFoundHandler())
 	}
 	return mux, nil
+}
+
+func staticHandler(root string) (http.Handler, error) {
+	info, err := os.Stat(root)
+	if err != nil {
+		return nil, fmt.Errorf("open static directory: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, errors.New("configured static path is not a directory")
+	}
+	root, err = filepath.Abs(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve static directory: %w", err)
+	}
+	index := filepath.Join(root, "index.html")
+	indexInfo, err := os.Stat(index)
+	if err != nil {
+		return nil, fmt.Errorf("open static index: %w", err)
+	}
+	if !indexInfo.Mode().IsRegular() {
+		return nil, errors.New("configured static index is not a regular file")
+	}
+	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		relative := strings.TrimPrefix(request.URL.Path, "/")
+		if relative == "" {
+			relative = "index.html"
+		}
+		if !filepath.IsLocal(relative) {
+			http.NotFound(response, request)
+			return
+		}
+		for _, part := range strings.Split(relative, "/") {
+			if strings.HasPrefix(part, ".") {
+				http.NotFound(response, request)
+				return
+			}
+		}
+		name := filepath.Join(root, filepath.FromSlash(relative))
+		fileInfo, statErr := os.Stat(name) //nolint:gosec // filepath.IsLocal confines the URL path to the configured root.
+		if statErr != nil || !fileInfo.Mode().IsRegular() {
+			name = index
+			fileInfo = indexInfo
+		}
+		file, openErr := os.Open(name) //nolint:gosec // The path is rooted in the configured static directory.
+		if openErr != nil {
+			http.NotFound(response, request)
+			return
+		}
+		defer func() { _ = file.Close() }()
+		http.ServeContent(response, request, fileInfo.Name(), fileInfo.ModTime(), file)
+	}), nil
 }
 
 func withCORS(next http.Handler, origins []string) http.Handler {
@@ -334,7 +410,12 @@ func runComponents(parent context.Context, server *http.Server, components []nam
 		}
 	}
 	cancel()
-	shutdownErr := server.Shutdown(context.Background())
+	shutdownContext, shutdownCancel := context.WithTimeout(context.Background(), httpShutdownDeadline)
+	shutdownErr := server.Shutdown(shutdownContext)
+	shutdownCancel()
+	if shutdownErr != nil {
+		_ = server.Close()
+	}
 	for ; received < len(components); received++ {
 		result := <-results
 		if runErr == nil && result.err != nil && !errors.Is(result.err, context.Canceled) {

@@ -33,6 +33,9 @@ const (
 )
 
 func (a application) runVersion(args []string) error {
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
+		return &helpRequest{usage: versionUsage}
+	}
 	if len(args) != 0 {
 		return commandUsage(errors.New("version takes no arguments"), versionUsage)
 	}
@@ -42,6 +45,9 @@ func (a application) runVersion(args []string) error {
 }
 
 func (a application) runMigrate(ctx context.Context, args []string) error {
+	if len(args) == 1 && isHelpFlag(args[0]) {
+		return &helpRequest{usage: migrateUsage}
+	}
 	if len(args) == 0 {
 		return commandUsage(errors.New("a migrate command is required"), migrateUsage)
 	}
@@ -99,6 +105,9 @@ func (a application) runMigrate(ctx context.Context, args []string) error {
 }
 
 func (a application) runConfig(args []string) error {
+	if len(args) == 1 && isHelpFlag(args[0]) {
+		return &helpRequest{usage: configUsage}
+	}
 	if len(args) == 0 || args[0] != "check" {
 		if len(args) == 0 {
 			return commandUsage(errors.New("a config command is required"), configUsage)
@@ -117,11 +126,14 @@ func (a application) runConfig(args []string) error {
 	if err != nil {
 		return err
 	}
-	_, err = a.stdout.Write(configured.Redacted())
+	_, err = a.stdout.Write(configured.Effective())
 	return err
 }
 
-func (a application) runChain(ctx context.Context, args []string) error {
+func (a application) runChain(_ context.Context, args []string) error {
+	if len(args) == 1 && isHelpFlag(args[0]) {
+		return &helpRequest{usage: chainUsage}
+	}
 	if len(args) == 0 {
 		return commandUsage(errors.New("a chain command is required"), chainUsage)
 	}
@@ -132,7 +144,7 @@ func (a application) runChain(ctx context.Context, args []string) error {
 	flags := newFlagSet("chain " + action)
 	path := flags.String("config", "", "configuration file")
 	chainName := flags.String("chain", "", "configured chain name")
-	rewindTo := flags.Uint64("rewind-to", 0, "last block known to be final")
+	flags.Uint64("rewind-to", 0, "last block known to be final")
 	if err := parseFlags(flags, args[1:], chainUsage); err != nil {
 		return err
 	}
@@ -152,12 +164,13 @@ func (a application) runChain(ctx context.Context, args []string) error {
 	if action == "inspect" {
 		return errors.New("chain inspect requires an exported ingest inspection operation")
 	}
-	_ = ctx
-	_ = rewindTo
 	return errors.New("chain resume requires an exported ingest resume operation")
 }
 
 func (a application) runDecode(ctx context.Context, args []string) error {
+	if len(args) == 1 && isHelpFlag(args[0]) {
+		return &helpRequest{usage: decodeUsage}
+	}
 	if len(args) == 0 || args[0] != "retry" {
 		if len(args) == 0 {
 			return commandUsage(errors.New("a decode command is required"), decodeUsage)
@@ -215,6 +228,9 @@ func newFlagSet(name string) *flag.FlagSet {
 
 func parseFlags(flags *flag.FlagSet, args []string, usage string) error {
 	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return &helpRequest{usage: usage}
+		}
 		return commandUsage(err, usage)
 	}
 	if flags.NArg() != 0 {
@@ -228,6 +244,8 @@ func flagWasSet(flags *flag.FlagSet, name string) bool {
 	flags.Visit(func(value *flag.Flag) { found = found || value.Name == name })
 	return found
 }
+
+func isHelpFlag(value string) bool { return value == "-h" || value == "--help" }
 
 type ioDiscard struct{}
 

@@ -29,6 +29,10 @@ type usageError struct {
 	usage string
 }
 
+type helpRequest struct{ usage string }
+
+func (e *helpRequest) Error() string { return "help requested" }
+
 func (e *usageError) Error() string { return e.err.Error() }
 func (e *usageError) Unwrap() error { return e.err }
 
@@ -89,22 +93,33 @@ func (a application) execute(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return commandUsage(errors.New("a command is required"), globalUsage)
 	}
+	if args[0] == "-h" || args[0] == "--help" {
+		_, err := fmt.Fprint(a.stdout, globalUsage)
+		return err
+	}
+	var err error
 	switch args[0] {
 	case "version":
-		return a.runVersion(args[1:])
+		err = a.runVersion(args[1:])
 	case "migrate":
-		return a.runMigrate(ctx, args[1:])
+		err = a.runMigrate(ctx, args[1:])
 	case "config":
-		return a.runConfig(args[1:])
+		err = a.runConfig(args[1:])
 	case "run":
-		return a.runService(ctx, args[1:])
+		err = a.runService(ctx, args[1:])
 	case "chain":
-		return a.runChain(ctx, args[1:])
+		err = a.runChain(ctx, args[1:])
 	case "decode":
-		return a.runDecode(ctx, args[1:])
+		err = a.runDecode(ctx, args[1:])
 	default:
 		return commandUsage(fmt.Errorf("unknown command %q", args[0]), globalUsage)
 	}
+	var help *helpRequest
+	if errors.As(err, &help) {
+		_, writeErr := fmt.Fprint(a.stdout, help.usage)
+		return writeErr
+	}
+	return err
 }
 
 func commandUsage(err error, usage string) error {

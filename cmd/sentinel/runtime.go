@@ -7,13 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log/slog"
 	"math"
 	"math/rand/v2"
-	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -73,25 +70,6 @@ func requireEmbeddedSchema(ctx context.Context, pool *pgxpool.Pool) (int, error)
 			actual, strings.Join(missing, ", "), expected)
 	}
 	return expected, nil
-}
-
-func embeddedSchemaVersion() int {
-	paths, err := fs.Glob(db.Migrations, "migrations/*.sql")
-	if err != nil {
-		return 0
-	}
-	maximum := 0
-	for _, path := range paths {
-		prefix, _, ok := strings.Cut(filepath.Base(path), "_")
-		if !ok {
-			continue
-		}
-		version, err := strconv.Atoi(prefix)
-		if err == nil {
-			maximum = max(maximum, version)
-		}
-	}
-	return maximum
 }
 
 func configuredLogger(configured config.LogConfig, output io.Writer) (*slog.Logger, error) {

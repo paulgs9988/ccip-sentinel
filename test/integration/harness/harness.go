@@ -1,7 +1,9 @@
 //go:build integration
 
 // Package harness starts the sentinel binary against isolated PostgreSQL and
-// scripted JSON-RPC chains for black-box integration tests.
+// scripted JSON-RPC chains for black-box integration tests. Child contexts
+// expire before the test deadline; only an abrupt termination of the entire
+// test process can bypass that cleanup.
 package harness
 
 import (
@@ -12,11 +14,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -27,21 +30,37 @@ import (
 	"github.com/paulgs9988/ccip-sentinel/internal/ccip"
 	"github.com/paulgs9988/ccip-sentinel/internal/ccip/synth"
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
-	"github.com/paulgs9988/ccip-sentinel/internal/testkit"           //nolint:depguard // The integration harness is a test-only binary driver.
-	"github.com/paulgs9988/ccip-sentinel/internal/testkit/rpcserver" //nolint:depguard // The integration harness serves scripted test RPC.
+	"github.com/paulgs9988/ccip-sentinel/internal/testkit"
+	"github.com/paulgs9988/ccip-sentinel/internal/testkit/rpcserver"
 )
 
 const pollInterval = 10 * time.Millisecond
 
 type safeBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
+	mu      sync.Mutex
+	b       bytes.Buffer
+	changed chan struct{}
 }
 
 func (b *safeBuffer) Write(body []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.b.Write(body)
+	if b.changed == nil {
+		b.changed = make(chan struct{})
+	}
+	written, err := b.b.Write(body)
+	close(b.changed)
+	b.changed = make(chan struct{})
+	return written, err
+}
+
+func (b *safeBuffer) snapshot() (string, <-chan struct{}) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.changed == nil {
+		b.changed = make(chan struct{})
+	}
+	return b.b.String(), b.changed
 }
 
 func (b *safeBuffer) String() string {
@@ -73,11 +92,15 @@ type Harness struct {
 	ConfigPath  string
 	HTTPAddress string
 
-	clock core.Clock
-	logs  safeBuffer
-	mu    sync.Mutex
-	cmd   *exec.Cmd
-	done  chan error
+	clock  core.Clock
+	logs   safeBuffer
+	mu     sync.Mutex
+	cmd    *exec.Cmd
+	done   chan error
+	cancel context.CancelFunc
+
+	alertRequests chan []byte
+	receiver      *httptest.Server
 }
 
 // Peer is an additional process sharing a Harness database and scripted chains.
@@ -87,10 +110,11 @@ type Peer struct {
 	ConfigPath  string
 	HTTPAddress string
 
-	clock core.Clock
-	logs  safeBuffer
-	cmd   *exec.Cmd
-	done  chan error
+	clock  core.Clock
+	logs   safeBuffer
+	cmd    *exec.Cmd
+	done   chan error
+	cancel context.CancelFunc
 }
 
 // New constructs a two-chain deployment but does not start the binary.
@@ -99,14 +123,24 @@ func New(t testing.TB) *Harness {
 	pool, databaseURL := testkit.NewDBURL(t)
 	source := newScriptedChain(t, "source", 71001, 710001, address(1), address(2), true)
 	destination := newScriptedChain(t, "destination", 71002, 710002, address(3), address(4), false)
-	address := reserveAddress(t)
+	alertRequests := make(chan []byte, 64)
+	receiver := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(io.LimitReader(request.Body, 1<<20))
+		_ = request.Body.Close()
+		select {
+		case alertRequests <- body:
+		default:
+		}
+		response.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(receiver.Close)
 	directory := t.TempDir()
 	configPath := filepath.Join(directory, "sentinel.yaml")
 	h := &Harness{
 		t: t, DB: pool, DatabaseURL: databaseURL, Source: source, Destination: destination,
-		ConfigPath: configPath, HTTPAddress: address, clock: core.SystemClock{},
+		ConfigPath: configPath, clock: core.SystemClock{}, alertRequests: alertRequests, receiver: receiver,
 	}
-	h.writeConfig(h.ConfigPath, h.HTTPAddress)
+	h.writeConfig(h.ConfigPath, "127.0.0.1:0")
 	t.Cleanup(func() {
 		h.mu.Lock()
 		command := h.cmd
@@ -123,17 +157,20 @@ func (h *Harness) StartPeer(roles string, extraArgs ...string) *Peer {
 	h.t.Helper()
 	peer := &Peer{
 		t: h.t, ConfigPath: filepath.Join(h.t.TempDir(), "sentinel.yaml"),
-		HTTPAddress: reserveAddress(h.t), clock: core.SystemClock{},
+		clock: core.SystemClock{},
 	}
-	h.writeConfig(peer.ConfigPath, peer.HTTPAddress)
+	h.writeConfig(peer.ConfigPath, "127.0.0.1:0")
 	binaryPath := os.Getenv("SENTINEL_BIN")
 	if binaryPath == "" {
 		h.t.Fatal("SENTINEL_BIN is required")
 	}
 	arguments := []string{"run", "--config", peer.ConfigPath, "--roles", roles}
 	arguments = append(arguments, extraArgs...)
-	peer.cmd = exec.CommandContext(context.Background(), binaryPath, arguments...) // #nosec G204 G702 -- the test runner supplies SENTINEL_BIN.
-	peer.cmd.Env = append(os.Environ(), "SENTINEL_DATABASE_URL="+h.DatabaseURL)
+	childCtx, cancel := childContext(h.t)
+	peer.cancel = cancel
+	peer.cmd = exec.CommandContext(childCtx, binaryPath, arguments...) // #nosec G204 G702 -- the test runner supplies SENTINEL_BIN.
+	peer.cmd.Env = append(os.Environ(), "SENTINEL_DATABASE_URL="+h.DatabaseURL,
+		"SENTINEL_ALERT_URL="+h.receiver.URL, "SENTINEL_ALERT_SECRET=integration-secret")
 	peer.cmd.Stdout = &peer.logs
 	peer.cmd.Stderr = &peer.logs
 	if err := peer.cmd.Start(); err != nil {
@@ -141,9 +178,19 @@ func (h *Harness) StartPeer(roles string, extraArgs ...string) *Peer {
 	}
 	peer.done = make(chan error, 1)
 	go func() { peer.done <- peer.cmd.Wait() }()
+	addressCtx, addressCancel := context.WithTimeout(childCtx, 10*time.Second)
+	defer addressCancel()
+	address, err := waitStartedAddress(addressCtx, &peer.logs, 0, peer.done)
+	if err != nil {
+		h.t.Fatalf("wait for peer listener: %v\nlogs:\n%s", err, peer.Logs())
+	}
+	peer.HTTPAddress = address
 	h.t.Cleanup(func() {
 		if peer.cmd != nil && peer.cmd.Process != nil {
 			_ = peer.cmd.Process.Kill()
+		}
+		if peer.cancel != nil {
+			peer.cancel()
 		}
 	})
 	return peer
@@ -166,6 +213,17 @@ func newScriptedChain(
 	return ScriptedChain{
 		Name: name, ID: id, Selector: selector, Router: router, Ramp: ramp,
 		Chain: chain, Upstream: upstream, RPC: server,
+	}
+}
+
+// FailEveryRequest makes the chain's RPC endpoint return a persistent service error.
+func (c ScriptedChain) FailEveryRequest() {
+	fault := rpcserver.HTTPStatus(http.StatusServiceUnavailable, "", "scripted provider failure")
+	for _, method := range []string{
+		rpcserver.BatchMethod, "eth_chainId", "eth_getBlockByNumber", "eth_getLogs",
+		"eth_getTransactionByHash", "eth_call",
+	} {
+		c.RPC.FaultUntilCleared(method, fault)
 	}
 }
 
@@ -217,16 +275,26 @@ func (h *Harness) Start(roles string, extraArgs ...string) {
 	}
 	arguments := []string{"run", "--config", h.ConfigPath, "--roles", roles}
 	arguments = append(arguments, extraArgs...)
-	command := exec.CommandContext(context.Background(), binaryPath, arguments...) // #nosec G204 G702 -- the test runner supplies SENTINEL_BIN.
-	command.Env = append(os.Environ(), "SENTINEL_DATABASE_URL="+h.DatabaseURL)
+	offset := len(h.logs.String())
+	childCtx, childCancel := childContext(h.t)
+	command := exec.CommandContext(childCtx, binaryPath, arguments...) // #nosec G204 G702 -- the test runner supplies SENTINEL_BIN.
+	command.Env = append(os.Environ(), "SENTINEL_DATABASE_URL="+h.DatabaseURL,
+		"SENTINEL_ALERT_URL="+h.receiver.URL, "SENTINEL_ALERT_SECRET=integration-secret")
 	command.Stdout = &h.logs
 	command.Stderr = &h.logs
 	if err := command.Start(); err != nil {
 		h.t.Fatalf("start sentinel: %v", err)
 	}
 	done := make(chan error, 1)
-	h.cmd, h.done = command, done
+	h.cmd, h.done, h.cancel = command, done, childCancel
 	go func() { done <- command.Wait() }()
+	addressCtx, addressCancel := context.WithTimeout(childCtx, 10*time.Second)
+	defer addressCancel()
+	address, err := waitStartedAddress(addressCtx, &h.logs, offset, done)
+	if err != nil {
+		h.t.Fatalf("wait for sentinel listener: %v\nlogs:\n%s", err, h.Logs())
+	}
+	h.HTTPAddress = address
 }
 
 // WaitReady polls /readyz until it returns 200 or ctx ends.
@@ -329,7 +397,10 @@ func (h *Harness) clearProcess(command *exec.Cmd) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.cmd == command {
-		h.cmd, h.done = nil, nil
+		if h.cancel != nil {
+			h.cancel()
+		}
+		h.cmd, h.done, h.cancel = nil, nil, nil
 	}
 }
 
@@ -359,10 +430,50 @@ func (p *Peer) Stop(ctx context.Context, signal os.Signal) error {
 	}
 	select {
 	case err := <-p.done:
-		p.cmd, p.done = nil, nil
+		if p.cancel != nil {
+			p.cancel()
+		}
+		p.cmd, p.done, p.cancel = nil, nil, nil
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// Signal sends a signal without waiting for the process to exit.
+func (h *Harness) Signal(signal os.Signal) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cmd == nil || h.cmd.Process == nil {
+		return errors.New("sentinel process is not running")
+	}
+	return h.cmd.Process.Signal(signal)
+}
+
+// Wait waits for the current process to exit.
+func (h *Harness) Wait(ctx context.Context) error {
+	h.mu.Lock()
+	command, done := h.cmd, h.done
+	h.mu.Unlock()
+	if command == nil || done == nil {
+		return errors.New("sentinel process is not running")
+	}
+	select {
+	case err := <-done:
+		h.clearProcess(command)
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// WaitAlert waits for one webhook request from an alert delivery worker.
+func (h *Harness) WaitAlert(ctx context.Context) ([]byte, error) {
+	select {
+	case body := <-h.alertRequests:
+		return body, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
@@ -440,6 +551,8 @@ rpc:
   maxConcurrency: 16
   probeInterval: 20ms
   statusWindow: 1s
+ingest:
+  reconcileInterval: 20ms
 coord:
   leaseTTL: 1s
   standbyInterval: 20ms
@@ -462,6 +575,12 @@ alert:
   failedLookback: 3m
   commitExecutionBudget: 1m
   commitLookback: 3m
+  channels:
+    - name: integration
+      type: webhook
+      urlEnv: SENTINEL_ALERT_URL
+      secretEnv: SENTINEL_ALERT_SECRET
+      dataSources: [simulated]
 api:
   queryTimeout: 1s
   streamCoalesce: 20ms
@@ -508,17 +627,42 @@ chains:
 	}
 }
 
-func reserveAddress(t testing.TB) string {
-	t.Helper()
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve HTTP address: %v", err)
+func childContext(t testing.TB) (context.Context, context.CancelFunc) {
+	if deadline, ok := any(t).(interface{ Deadline() (time.Time, bool) }); ok {
+		if at, exists := deadline.Deadline(); exists {
+			return context.WithDeadline(context.Background(), at.Add(-2*time.Second))
+		}
 	}
-	address := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatalf("release HTTP address: %v", err)
+	return context.WithTimeout(context.Background(), 2*time.Minute)
+}
+
+func waitStartedAddress(
+	ctx context.Context,
+	logs *safeBuffer,
+	offset int,
+	done <-chan error,
+) (string, error) {
+	for {
+		contents, changed := logs.snapshot()
+		if offset < len(contents) {
+			for _, line := range strings.Split(contents[offset:], "\n") {
+				var entry struct {
+					Message string `json:"msg"`
+					Listen  string `json:"listen"`
+				}
+				if json.Unmarshal([]byte(line), &entry) == nil && entry.Message == "sentinel started" && entry.Listen != "" {
+					return entry.Listen, nil
+				}
+			}
+		}
+		select {
+		case <-changed:
+		case err := <-done:
+			return "", fmt.Errorf("process exited before reporting its listener: %w", err)
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
 	}
-	return address
 }
 
 func address(value byte) core.Address {

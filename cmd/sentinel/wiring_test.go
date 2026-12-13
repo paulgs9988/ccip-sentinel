@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -23,8 +24,7 @@ func TestEveryConfigurationKeyHasAWiringDestination(t *testing.T) {
 		}
 	}
 	wantGaps := map[string]string{
-		"api.commitRootLimit":       "internal/api.Config has no CommitRootLimit field",
-		"lifecycle.enrichRetryBase": "internal/config has no file field for lifecycle.Config.EnrichRetryBase",
+		"ingest.backfillWorkers": "internal/ingest accepts the count but does not yet run back-fill workers",
 	}
 	if gaps := config.UnsupportedParameters(); !reflect.DeepEqual(gaps, wantGaps) {
 		t.Fatalf("unsupported section 17 parameters = %#v, want %#v", gaps, wantGaps)
@@ -59,14 +59,19 @@ func TestEffectiveValuesReachOwningPackageConfigurations(t *testing.T) {
 		t.Fatalf("chain mapping = %#v", observation)
 	}
 	ingestion := configured.Ingestion(chainConfig)
-	if ingestion.Start != ingest.HeadMinusStart(16) || ingestion.InitialSpan != 20 || ingestion.MaxSpan != 30 ||
-		ingestion.MaxLogsPerBatch != 40 || ingestion.BackfillWorkers != 2 || ingestion.ReconcileInterval != 46*time.Second ||
+	if ingestion.ChainName != "local-a" || ingestion.DataSource != core.DataSimulated ||
+		ingestion.Start != ingest.HeadMinusStart(16) || ingestion.PollInterval != 10*time.Second ||
+		ingestion.InitialSpan != 20 || ingestion.MaxSpan != 30 ||
+		ingestion.MaxLogsPerBatch != 40 || ingestion.SpanMemory != 41*time.Second || ingestion.PoisonAttempts != 4 ||
+		ingestion.BackfillWorkers != 42 || ingestion.BackfillSegment != 43 ||
+		ingestion.StaleObservations != 24 || ingestion.ReconcileInterval != 46*time.Second ||
+		ingestion.HaltedRetryInterval != 44*time.Second || ingestion.DegradedAfter != 45*time.Second ||
 		ingestion.LiveLagBlocks != 12 || ingestion.HeadStallAfter != 13*time.Second || ingestion.MaxHeadLag != 8*time.Second ||
 		ingestion.LogRetryLimit != 54 {
 		t.Fatalf("ingest mapping dropped a value: %#v", ingestion)
 	}
 	coordination := configured.Coord()
-	if coordination.LeaseTTL != 47*time.Second || coordination.DeliveryTimeout != 20*time.Second ||
+	if coordination.LeaseTTL != 47*time.Second || coordination.DeliveryTimeout != 21*time.Second ||
 		coordination.OutboxMaxAttempts != 9 {
 		t.Fatalf("coord mapping dropped a value: %#v", coordination)
 	}
@@ -77,7 +82,8 @@ func TestEffectiveValuesReachOwningPackageConfigurations(t *testing.T) {
 	}
 	lifecycleConfig := configured.LifecycleProjector()
 	if lifecycleConfig.MaxObservationGap != 58*time.Second || lifecycleConfig.AdvanceBatch != 59 ||
-		lifecycleConfig.MaxRootSpan != 60 || lifecycleConfig.EnrichAttempts != 6 {
+		lifecycleConfig.MaxRootSpan != 60 || lifecycleConfig.EnrichAttempts != 6 ||
+		lifecycleConfig.EnrichRetryBase != 7*time.Second {
 		t.Fatalf("lifecycle mapping dropped a value: %#v", lifecycleConfig)
 	}
 	evaluator := configured.AlertEvaluator()
@@ -87,24 +93,139 @@ func TestEffectiveValuesReachOwningPackageConfigurations(t *testing.T) {
 		t.Fatalf("alert mapping dropped a value: %#v", evaluator)
 	}
 	deliveryConfig, channels := configured.Delivery()
-	if deliveryConfig.OutboxVisibility != 50*time.Second || deliveryConfig.DeliveryTimeout != 20*time.Second ||
+	if deliveryConfig.OutboxVisibility != 50*time.Second || deliveryConfig.DeliveryTimeout != 21*time.Second ||
 		len(channels) != 1 || channels[0].Name != "webhook" || channels[0].Filter.MinSeverity != core.SeverityWarning {
 		t.Fatalf("delivery mapping dropped a value: config=%#v channels=%#v", deliveryConfig, channels)
 	}
 	apiConfig := configured.HTTPAPI()
 	thresholds := apiConfig.LaneThresholds["1111-222"]
 	if apiConfig.QueryTimeout != 66*time.Second || apiConfig.FlagScanLimit != 67 ||
+		apiConfig.CommitRootLimit != 68 ||
 		apiConfig.DelayedLookback != 4*time.Minute || thresholds.DelayedAfter != 150*time.Second ||
 		apiConfig.DataMode != "simulated" || len(apiConfig.AlertChannels) != 1 {
 		t.Fatalf("API mapping dropped a value: %#v", apiConfig)
 	}
+	if evaluator.DelayedLookback != apiConfig.DelayedLookback ||
+		evaluator.DelayedAfter != apiConfig.DefaultThresholds.DelayedAfter ||
+		evaluator.StalledAfter != apiConfig.DefaultThresholds.StalledAfter ||
+		len(evaluator.Lanes) != 1 || evaluator.Lanes[0].DelayedAfter != thresholds.DelayedAfter ||
+		evaluator.Lanes[0].StalledAfter != thresholds.StalledAfter {
+		t.Fatalf("alert evaluator and API thresholds differ: evaluator=%#v api=%#v", evaluator, apiConfig)
+	}
+	for _, rule := range apiConfig.AlertRules {
+		if enabled, ok := evaluator.Rules[rule.Kind]; !ok || enabled != rule.Enabled {
+			t.Fatalf("API alert rule %q enablement = %v, evaluator = %v/%v", rule.Kind, rule.Enabled, enabled, ok)
+		}
+	}
 	if job := configured.MaintenanceJob(); job.RetentionBatch != 54 || job.RetentionInterval != 55*time.Second {
 		t.Fatalf("maintenance mapping dropped a value: %#v", job)
+	}
+	if configured.Maintenance.OutboxRetention != 51*time.Hour ||
+		configured.Maintenance.ReconcileRunRetention != 52*time.Hour ||
+		configured.Maintenance.OrphanedLogRetention != 53*time.Hour {
+		t.Fatalf("maintenance retention mapping dropped a value: %#v", configured.Maintenance)
 	}
 	stored := configured.ConfiguredChains()
 	if len(stored) != 1 || stored[0].ChainID != 111 || stored[0].Finality.Depth != 2 || stored[0].DisplayName != "Local A" {
 		t.Fatalf("chain registry mapping dropped a value: %#v", stored)
 	}
+
+	assertMappedFields(t, "rpc", rpcConfig, map[string]string{
+		"rpc.RequireFinalizedTag": "the fixture uses depth finality",
+	})
+	assertMappedFields(t, "providers", providers, map[string]string{
+		"providers[0].HideHost": "literal provider URLs cannot request host redaction",
+		"providers[0].Headers":  "the binary supplies no provider headers",
+		"providers[0].Gate":     "rpc.NewPool creates the concurrency gate",
+		"providers[0].Observer": "rpc.NewPool supplies the provider observer",
+	})
+	assertMappedFields(t, "observation", configured.ChainObservation(chainConfig), nil)
+	assertMappedFields(t, "ingestion", ingestion, map[string]string{
+		"ingestion.Start.Block": "head-minus start uses HeadMinus instead",
+		"ingestion.Rand":        "ingest.NewEngine creates its scheduling random source",
+	})
+	assertMappedFields(t, "coordination", coordination, map[string]string{
+		"coordination.Rand": "the binary injects the process random source",
+	})
+	assertMappedFields(t, "registry", registryConfig, nil)
+	assertMappedFields(t, "lifecycle", lifecycleConfig, nil)
+	assertMappedFields(t, "evaluator", evaluator, nil)
+	assertMappedFields(t, "delivery", deliveryConfig, map[string]string{ //nolint:gosec // Field names describe configuration, not credentials.
+		"delivery.ConsumerToken":    "delivery.New creates the per-process consumer token",
+		"delivery.PollInterval":     "delivery.New applies the package default",
+		"delivery.BaseBackoff":      "delivery.New applies the package default",
+		"delivery.MaxBackoff":       "delivery.New applies the package default",
+		"delivery.MaxResponseBytes": "delivery.New applies the package default",
+	})
+	assertMappedFields(t, "channels", channels, nil)
+	assertMappedFields(t, "api", apiConfig, map[string]string{
+		"api.StreamRetryAfter": "internal/api applies its documented default",
+		"api.Meta":             "the binary injects build and process metadata",
+		"api.AlertRules":       "rule enablement is asserted against the evaluator above",
+	})
+	assertMappedFields(t, "maintenance", configured.MaintenanceJob(), nil)
+	assertMappedFields(t, "stored", stored, map[string]string{
+		"stored[0].Finality.TagOffset": "depth finality does not use a tag offset",
+	})
+}
+
+func assertMappedFields(t *testing.T, name string, value any, allowed map[string]string) {
+	t.Helper()
+	var walk func(reflect.Value, string)
+	walk = func(current reflect.Value, path string) {
+		if reason, ok := allowed[path]; ok {
+			if reason == "" {
+				t.Fatalf("allowed zero field %s needs a reason", path)
+			}
+			return
+		}
+		for current.Kind() == reflect.Interface || current.Kind() == reflect.Pointer {
+			if current.IsNil() {
+				t.Errorf("mapped field %s is nil", path)
+				return
+			}
+			current = current.Elem()
+		}
+		switch current.Kind() { //nolint:exhaustive // Remaining reflection kinds are scalar and share the zero-value check.
+		case reflect.Struct:
+			if current.IsZero() {
+				t.Errorf("mapped field %s is zero", path)
+				return
+			}
+			typeOf := current.Type()
+			for index := range current.NumField() {
+				field := typeOf.Field(index)
+				if field.PkgPath != "" {
+					continue
+				}
+				walk(current.Field(index), path+"."+field.Name)
+			}
+		case reflect.Slice, reflect.Array:
+			if current.Len() == 0 {
+				t.Errorf("mapped field %s is empty", path)
+				return
+			}
+			if current.Type().Elem().Kind() == reflect.Uint8 {
+				return
+			}
+			for index := range current.Len() {
+				walk(current.Index(index), fmt.Sprintf("%s[%d]", path, index))
+			}
+		case reflect.Map:
+			if current.Len() == 0 {
+				t.Errorf("mapped field %s is empty", path)
+			}
+		case reflect.Func:
+			if current.IsNil() {
+				t.Errorf("mapped field %s is nil", path)
+			}
+		default:
+			if current.IsZero() {
+				t.Errorf("mapped field %s is zero", path)
+			}
+		}
+	}
+	walk(reflect.ValueOf(value), name)
 }
 
 func wiringDestination(key string) string {
@@ -133,7 +254,7 @@ func wiringDestination(key string) string {
 		return "internal/maintenance and table owners"
 	case "registry", "registry.refreshInterval", "registry.statusInterval":
 		return "internal/registry"
-	case "lifecycle", "lifecycle.advanceBatch", "lifecycle.enrichAttempts",
+	case "lifecycle", "lifecycle.advanceBatch", "lifecycle.enrichAttempts", "lifecycle.enrichRetryBase",
 		"lifecycle.maxObservationGap", "lifecycle.maxRootSpan":
 		return "internal/lifecycle"
 	case "alert", "alert.channels", "alert.channels[].dataSources", "alert.channels[].kinds",
@@ -145,7 +266,7 @@ func wiringDestination(key string) string {
 		"alert.lanes[].stalledAfter", "alert.rules", "alert.rules.*.enabled", "alert.scanLimit",
 		"alert.stalledAfter":
 		return "internal/alert, internal/alert/delivery and internal/api"
-	case "api", "api.flagScanLimit", "api.queryTimeout", "api.streamCoalesce", "api.streamMaxClients":
+	case "api", "api.commitRootLimit", "api.flagScanLimit", "api.queryTimeout", "api.streamCoalesce", "api.streamMaxClients":
 		return "internal/api"
 	case "chains", "chains[].chainId", "chains[].dataSource", "chains[].displayName",
 		"chains[].expectedFinality", "chains[].extraContracts", "chains[].extraContracts[].address",

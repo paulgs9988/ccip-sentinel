@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -25,6 +27,20 @@ func TestUnknownCommandsAndFlagsAreUsageErrors(t *testing.T) {
 		var usage *usageError
 		if !errors.As(err, &usage) || usage.usage == "" {
 			t.Fatalf("execute(%q) error = %v, want usage error", args, err)
+		}
+	}
+}
+
+func TestHelpPrintsUsageAndSucceeds(t *testing.T) {
+	t.Parallel()
+	for _, args := range [][]string{{"-h"}, {"--help"}, {"run", "-h"}, {"config", "--help"}, {"version", "-h"}} {
+		var output bytes.Buffer
+		app := application{stdout: &output, stderr: &bytes.Buffer{}, clock: core.SystemClock{}, env: closedEnv}
+		if err := app.execute(context.Background(), args); err != nil {
+			t.Fatalf("execute(%q) error = %v", args, err)
+		}
+		if !strings.Contains(output.String(), "Usage: sentinel") {
+			t.Fatalf("execute(%q) output = %q, want usage", args, output.String())
 		}
 	}
 }
@@ -73,15 +89,19 @@ func TestConfigCheckReportsEveryProblem(t *testing.T) {
 func TestRunRefusesUnknownRoleBeforeOpeningDatabase(t *testing.T) {
 	t.Parallel()
 	app := application{stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, clock: core.SystemClock{}, env: testEnv}
-	err := app.runService(context.Background(), []string{"--config", "does-not-exist", "--roles", "writer"})
-	if err == nil || !strings.Contains(err.Error(), `unknown role "writer"`) {
-		t.Fatalf("run error = %v", err)
+	for _, roles := range []string{"writer", ""} {
+		err := app.runService(context.Background(), []string{"--config", "does-not-exist", "--roles", roles})
+		var usage *usageError
+		if !errors.As(err, &usage) || !strings.Contains(usage.usage, "sentinel run") {
+			t.Fatalf("run roles %q error = %v, want usage error", roles, err)
+		}
 	}
 }
 
 func TestRunRefusesWrongSchemaVersion(t *testing.T) {
 	pool, databaseURL := testkit.NewDBURL(t)
-	if _, err := pool.Exec(context.Background(), `DELETE FROM schema_migrations WHERE version = $1`, embeddedSchemaVersion()); err != nil {
+	if _, err := pool.Exec(context.Background(), `DELETE FROM schema_migrations
+WHERE version = (SELECT max(version) FROM schema_migrations)`); err != nil {
 		t.Fatal(err)
 	}
 	pool.Close()
@@ -93,7 +113,9 @@ func TestRunRefusesWrongSchemaVersion(t *testing.T) {
 			"TEST_WEBHOOK_KEY": "key",
 		}),
 	}
-	err := app.runService(context.Background(), []string{"--config", path, "--roles", "api"})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := app.runService(ctx, []string{"--config", path, "--roles", "api"})
 	if err == nil || !strings.Contains(err.Error(), "this binary expects version") {
 		t.Fatalf("run error = %v, want schema refusal", err)
 	}
@@ -114,17 +136,18 @@ func TestRunRefusesAndAcceptsStoredFinalityChange(t *testing.T) {
 	}
 	pool.Close()
 
-	changedPath := writeConfig(t, validConfig("bad address", "depth: 3"))
+	changedPath := writeConfig(t, validConfig("127.0.0.1:0", "depth: 3"))
 	app := application{stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, clock: core.SystemClock{}, env: env}
 	err = app.runService(context.Background(), []string{"--config", changedPath, "--roles", "indexer"})
 	if err == nil || !strings.Contains(err.Error(), "finality depth stored=2 configured=3") {
 		t.Fatalf("run without consent error = %v", err)
 	}
+	refusedPath := writeConfig(t, validConfig("bad address", "depth: 3"))
 	err = app.runService(context.Background(), []string{
-		"--config", changedPath, "--roles", "indexer", "--accept-chain-change",
+		"--config", refusedPath, "--roles", "indexer", "--accept-chain-change",
 	})
 	if err == nil || !strings.Contains(err.Error(), "listen on bad address") {
-		t.Fatalf("run with consent error = %v, want later listener refusal", err)
+		t.Fatalf("run with consent error = %v, want listener refusal", err)
 	}
 
 	check, err := config.Parse([]byte(validConfig("127.0.0.1:0", "depth: 3")), env)
@@ -140,8 +163,8 @@ func TestRunRefusesAndAcceptsStoredFinalityChange(t *testing.T) {
 	if err := checkPool.QueryRow(context.Background(), `SELECT finality_depth FROM chains WHERE chain_id = 111`).Scan(&depth); err != nil {
 		t.Fatal(err)
 	}
-	if depth != 3 {
-		t.Fatalf("stored finality depth = %d, want 3", depth)
+	if depth != 2 {
+		t.Fatalf("stored finality depth = %d, want unchanged depth 2", depth)
 	}
 }
 
@@ -149,27 +172,152 @@ func TestRunComponentsJoinsEveryGoroutine(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	var running atomic.Int64
-	exited := make(chan struct{}, 2)
-	component := func(ctx context.Context) error {
+	entered := make(chan struct{}, 2)
+	cancelledComponentExited := make(chan struct{})
+	release := make(chan struct{})
+	blocking := func(ctx context.Context) error {
 		running.Add(1)
-		defer func() {
-			running.Add(-1)
-			exited <- struct{}{}
-		}()
-		<-ctx.Done()
+		defer running.Add(-1)
+		entered <- struct{}{}
+		<-release
 		return ctx.Err()
 	}
-	cancel()
-	if err := runComponents(ctx, &http.Server{ReadHeaderTimeout: time.Second}, []namedComponent{
-		{name: "one", run: component}, {name: "two", run: component},
-	}); err != nil {
-		t.Fatal(err)
+	cancellable := func(ctx context.Context) error {
+		running.Add(1)
+		defer running.Add(-1)
+		entered <- struct{}{}
+		<-ctx.Done()
+		close(cancelledComponentExited)
+		return ctx.Err()
 	}
+	done := make(chan error, 1)
+	go func() {
+		done <- runComponents(ctx, &http.Server{ReadHeaderTimeout: time.Second}, []namedComponent{
+			{name: "cancellable", run: cancellable}, {name: "blocking", run: blocking},
+		})
+	}()
 	for range 2 {
-		<-exited
+		receiveWithin(t, entered, "component start")
+	}
+	cancel()
+	receiveWithin(t, cancelledComponentExited, "cancellable component exit")
+	probe, probeCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer probeCancel()
+	select {
+	case err := <-done:
+		t.Fatalf("runComponents returned before every component exited: %v", err)
+	case <-probe.Done():
+	}
+	close(release)
+	if err := receiveWithin(t, done, "joined components"); err != nil {
+		t.Fatal(err)
 	}
 	if count := running.Load(); count != 0 {
 		t.Fatalf("%d component goroutines still running after run returned", count)
+	}
+}
+
+func TestStaticHandlerServesSPAWithoutListingsOrHiddenFiles(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("dashboard"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "app.js"), []byte("asset"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".secret"), []byte("hidden"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "assets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	static, err := staticHandler(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(response http.ResponseWriter, _ *http.Request) { _, _ = response.Write([]byte("healthy")) })
+	mux.HandleFunc("/readyz", func(response http.ResponseWriter, _ *http.Request) { _, _ = response.Write([]byte("ready")) })
+	mux.HandleFunc("/metrics", func(response http.ResponseWriter, _ *http.Request) { _, _ = response.Write([]byte("metric")) })
+	mux.Handle("/api/", http.NotFoundHandler())
+	mux.Handle("/", static)
+	tests := []struct {
+		path   string
+		status int
+		body   string
+	}{
+		{path: "/app.js", status: http.StatusOK, body: "asset"},
+		{path: "/", status: http.StatusOK, body: "dashboard"},
+		{path: "/dashboard/messages/1", status: http.StatusOK, body: "dashboard"},
+		{path: "/assets/", status: http.StatusOK, body: "dashboard"},
+		{path: "/.secret", status: http.StatusNotFound, body: "404 page not found\n"},
+		{path: "/healthz", status: http.StatusOK, body: "healthy"},
+		{path: "/readyz", status: http.StatusOK, body: "ready"},
+		{path: "/metrics", status: http.StatusOK, body: "metric"},
+		{path: "/api/app.js", status: http.StatusNotFound, body: "404 page not found\n"},
+	}
+	for _, test := range tests {
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, test.path, nil)
+		response := httptest.NewRecorder()
+		mux.ServeHTTP(response, request)
+		if response.Code != test.status || response.Body.String() != test.body {
+			t.Errorf("GET %s = %d %q, want %d %q", test.path, response.Code, response.Body.String(), test.status, test.body)
+		}
+	}
+}
+
+func TestSecondSignalForcesExitWhileAServiceComponentIsStuck(t *testing.T) {
+	t.Parallel()
+	clock := testkit.NewClock(time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC))
+	ctx, cancel := context.WithCancel(context.Background())
+	signals := make(chan os.Signal, 2)
+	serviceDone := make(chan struct{})
+	release := make(chan struct{})
+	componentStarted := make(chan struct{})
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- runComponents(ctx, &http.Server{ReadHeaderTimeout: time.Second}, []namedComponent{{
+			name: "stuck role",
+			run: func(context.Context) error {
+				close(componentStarted)
+				<-release
+				return nil
+			},
+		}})
+		close(serviceDone)
+	}()
+	<-componentStarted
+	exitCode := make(chan int, 1)
+	go superviseSignals(signals, serviceDone, cancel, clock, &bytes.Buffer{}, func(code int) { exitCode <- code })
+	signals <- syscall.SIGTERM
+	<-ctx.Done()
+	select {
+	case <-serviceDone:
+		t.Fatal("service returned while its component was still stuck")
+	default:
+	}
+	signals <- syscall.SIGINT
+	if code := receiveWithin(t, exitCode, "forced exit"); code != 1 {
+		t.Fatalf("forced exit code = %d, want 1", code)
+	}
+	close(release)
+	if err := receiveWithin(t, runDone, "service completion"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func receiveWithin[T any](t *testing.T, channel <-chan T, description string) T {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	select {
+	case value := <-channel:
+		return value
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for %s", description)
+		var zero T
+		return zero
 	}
 }
 
@@ -235,9 +383,9 @@ ingest:
   maxSpan: 30
   maxLogsPerBatch: 40
   spanMemory: 41s
-  backfillWorkers: 2
+  backfillWorkers: 42
   backfillSegment: 43
-  staleObservations: 3
+  staleObservations: 24
   poisonAttempts: 4
   haltedRetryInterval: 44s
   degradedAfter: 45s
@@ -247,7 +395,7 @@ coord:
   standbyInterval: 48s
   txStatementTimeout: 4s
   outboxVisibility: 50s
-  deliveryTimeout: 20s
+  deliveryTimeout: 21s
   outboxMaxAttempts: 9
 maintenance:
   outboxRetention: 51h
@@ -261,6 +409,7 @@ lifecycle:
   advanceBatch: 59
   maxRootSpan: 60
   enrichAttempts: 6
+  enrichRetryBase: 7s
 alert:
   evaluateInterval: 61s
   delayedAfter: 2m
@@ -287,6 +436,7 @@ alert:
 api:
   queryTimeout: 66s
   flagScanLimit: 67
+  commitRootLimit: 68
   streamCoalesce: 68ms
   streamMaxClients: 69
 chains:

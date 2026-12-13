@@ -8,12 +8,12 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 
-	"github.com/paulgs9988/ccip-sentinel/internal/alert"
-	"github.com/paulgs9988/ccip-sentinel/internal/alert/delivery"
 	"github.com/paulgs9988/ccip-sentinel/internal/chain"
 	"github.com/paulgs9988/ccip-sentinel/internal/config"
 	"github.com/paulgs9988/ccip-sentinel/internal/coord"
@@ -27,13 +27,23 @@ import (
 
 var errFilterChanged = errors.New("registry filter changed")
 
+const (
+	providerIdleConnTimeout = 90 * time.Second
+	maximumRoleRestartDelay = time.Minute
+)
+
+type roleSupervisor struct {
+	clock    core.Clock
+	delay    time.Duration
+	logger   *slog.Logger
+	restarts *prometheus.CounterVec
+}
+
 type indexerRole struct {
-	clock     core.Clock
-	delay     config.CoordConfig
-	logger    *slog.Logger
-	chains    []*chainWorker
-	retention *maintenance.Job
-	closeIdle func()
+	supervisor roleSupervisor
+	chains     []*chainWorker
+	retention  func(context.Context) error
+	closeIdle  func()
 }
 
 type chainWorker struct {
@@ -48,11 +58,13 @@ type chainWorker struct {
 	projector *lifecycle.Projector
 	leases    core.LeaseManager
 	logger    *slog.Logger
+	runOnce   func(context.Context, core.Lease) error
 }
 
 type alertsRole struct {
-	evaluator *alert.Evaluator
-	delivery  *delivery.Service
+	supervisor roleSupervisor
+	evaluator  func(context.Context) error
+	delivery   func(context.Context) error
 }
 
 type projectorSink struct {
@@ -79,14 +91,12 @@ func (s projectorSink) RetryLogs(ctx context.Context, tx pgx.Tx, retry core.LogR
 func (a application) newIndexer(
 	configured *config.Config,
 	pool *pgxpool.Pool,
+	window *chain.Store,
 	shared *coordination,
 	metrics *sharedRegistry,
 	logger *slog.Logger,
+	restarts *prometheus.CounterVec,
 ) (*indexerRole, error) {
-	window, err := chain.NewStore(pool, metrics)
-	if err != nil {
-		return nil, err
-	}
 	projector, err := lifecycle.New(
 		configured.LifecycleProjector(), configured.LifecycleChains(), pool,
 		shared.incidents, a.clock, metrics,
@@ -95,19 +105,13 @@ func (a application) newIndexer(
 		return nil, err
 	}
 	sink := projectorSink{projector: projector, logger: logger}
-	transport := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           (&net.Dialer{}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          max(32, len(configured.Chains)*8),
-		MaxIdleConnsPerHost:   8,
-		ResponseHeaderTimeout: configured.RPC.Timeout,
-		TLSHandshakeTimeout:   configured.RPC.Timeout,
-		IdleConnTimeout:       configured.RPC.StatusWindow,
-	}
+	transport := newProviderTransport(len(configured.Chains))
 	httpClient := &http.Client{Transport: transport}
 	result := &indexerRole{
-		clock: a.clock, delay: configured.Coordination, logger: logger,
+		supervisor: roleSupervisor{
+			clock: a.clock, delay: configured.Coordination.StandbyInterval,
+			logger: logger, restarts: restarts,
+		},
 		closeIdle: transport.CloseIdleConnections,
 	}
 	for _, configuredChain := range configured.Chains {
@@ -166,17 +170,35 @@ func (a application) newIndexer(
 			leases: shared.leases, logger: logger,
 		})
 	}
-	result.retention, err = maintenance.New(
+	retention, err := maintenance.New(
 		pool, shared.runner, shared.leases, a.clock, configured.MaintenanceJob(),
-		[]maintenance.Task{
-			{Table: "message_events", Retention: configured.Maintenance.OrphanedLogRetention, Prune: projector.PruneOrphaned},
-			{Table: "outbox", Retention: configured.Maintenance.OutboxRetention, Prune: coord.PruneOutbox},
-		}, metrics,
+		retentionTasks(configured, projector.PruneOrphaned), metrics,
 	)
 	if err != nil {
 		return nil, err
 	}
+	result.retention = retention.Run
 	return result, nil
+}
+
+func retentionTasks(configured *config.Config, pruneOrphaned core.PruneFunc) []maintenance.Task {
+	return []maintenance.Task{
+		{Table: "message_events", Retention: configured.Maintenance.OrphanedLogRetention, Prune: pruneOrphaned},
+		{Table: "raw_logs", Retention: configured.Maintenance.OrphanedLogRetention, Prune: ingest.PruneOrphanedLogs},
+		{Table: "reconciliation_runs", Retention: configured.Maintenance.ReconcileRunRetention, Prune: ingest.PruneReconciliationRuns},
+		{Table: "outbox", Retention: configured.Maintenance.OutboxRetention, Prune: coord.PruneOutbox},
+	}
+}
+
+func newProviderTransport(chainCount int) *http.Transport {
+	return &http.Transport{
+		Proxy:               nil,
+		DialContext:         (&net.Dialer{}).DialContext,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        max(32, chainCount*8),
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     providerIdleConnTimeout,
+	}
 }
 
 func (r *indexerRole) Run(ctx context.Context) error {
@@ -186,28 +208,42 @@ func (r *indexerRole) Run(ctx context.Context) error {
 	for _, worker := range r.chains {
 		go func() {
 			defer group.Done()
-			r.supervise(ctx, "chain "+worker.name, worker.Run)
+			r.supervisor.run(ctx, "ingest/"+worker.chainID.String(), worker.Run)
 		}()
 	}
 	go func() {
 		defer group.Done()
-		r.supervise(ctx, "retention", r.retention.Run)
+		r.supervisor.run(ctx, "maintenance/retention", r.retention)
 	}()
 	group.Wait()
 	return ctx.Err()
 }
 
-func (r *indexerRole) supervise(ctx context.Context, name string, run func(context.Context) error) {
+func (s roleSupervisor) run(ctx context.Context, name string, run func(context.Context) error) {
+	attempt := 0
 	for {
 		err := run(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		r.logger.Error("indexer component stopped", "component", name, "error", err)
-		if err := r.clock.Sleep(ctx, r.delay.StandbyInterval); err != nil {
+		s.restarts.WithLabelValues(name).Inc()
+		s.logger.Error("role stopped; restarting", "name", name, "kind", core.KindOf(err).String(), "error", err)
+		if err := s.clock.Sleep(ctx, roleRestartDelay(s.delay, attempt)); err != nil {
 			return
 		}
+		attempt++
 	}
+}
+
+func roleRestartDelay(initial time.Duration, attempt int) time.Duration {
+	delay := initial
+	for range min(attempt, 30) {
+		if delay >= maximumRoleRestartDelay/2 {
+			return maximumRoleRestartDelay
+		}
+		delay *= 2
+	}
+	return min(delay, maximumRoleRestartDelay)
 }
 
 func (w *chainWorker) Run(ctx context.Context) error {
@@ -215,10 +251,26 @@ func (w *chainWorker) Run(ctx context.Context) error {
 }
 
 func (w *chainWorker) runHeld(ctx context.Context, lease core.Lease) error {
+	for {
+		err := w.runHeldOnce(ctx, lease)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, errFilterChanged) || errors.Is(err, ingest.ErrStaleFilter) {
+			continue
+		}
+		return err
+	}
+}
+
+func (w *chainWorker) runHeldOnce(ctx context.Context, lease core.Lease) error {
+	if w.runOnce != nil {
+		return w.runOnce(ctx, lease)
+	}
 	drain(w.registry.FilterChanges())
 	filter, err := w.registry.Filter(ctx)
 	if err != nil {
-		return w.restart(ctx, "load registry filter", err)
+		return fmt.Errorf("load registry filter: %w", err)
 	}
 	components := []namedComponent{
 		{name: "provider probes", run: w.pool.Run},
@@ -243,26 +295,7 @@ func (w *chainWorker) runHeld(ctx context.Context, lease core.Lease) error {
 			return w.engine.Run(runCtx, lease, filter)
 		}})
 	}
-	err = runJoined(ctx, components)
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return w.restart(ctx, "leased chain run", err)
-}
-
-func (w *chainWorker) restart(ctx context.Context, operation string, err error) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if errors.Is(err, core.ErrFenced) || errors.Is(err, core.ErrLeaseLost) {
-		return err
-	}
-	if !errors.Is(err, errFilterChanged) && !errors.Is(err, ingest.ErrStaleFilter) {
-		w.logger.Error("restart chain role", "chain", w.name, "operation", operation, "error", err)
-	}
-	// LeaseRunner treats ErrFenced as a joined restart: it releases this lease,
-	// waits its standby interval and acquires a new fencing token.
-	return core.ErrFenced
+	return runJoined(ctx, components)
 }
 
 func drain(channel <-chan struct{}) {
@@ -276,10 +309,20 @@ func drain(channel <-chan struct{}) {
 }
 
 func (r *alertsRole) Run(ctx context.Context) error {
-	return runJoined(ctx, []namedComponent{
-		{name: "alert evaluator", run: r.evaluator.Run},
-		{name: "alert delivery", run: r.delivery.Run},
-	})
+	var group sync.WaitGroup
+	group.Add(2)
+	// Panics are intentionally not recovered; docs/spec/ARCHITECTURE.md sections 4 and 11
+	// require a process defect to end the process.
+	go func() {
+		defer group.Done()
+		r.supervisor.run(ctx, "alerts/evaluator", r.evaluator)
+	}()
+	go func() {
+		defer group.Done()
+		r.supervisor.run(ctx, "alerts/delivery", r.delivery)
+	}()
+	group.Wait()
+	return ctx.Err()
 }
 
 func runJoined(parent context.Context, components []namedComponent) error {
@@ -291,6 +334,8 @@ func runJoined(parent context.Context, components []namedComponent) error {
 	}
 	results := make(chan result, len(components))
 	for _, component := range components {
+		// Panics are intentionally not recovered; docs/spec/ARCHITECTURE.md sections 4 and 11
+		// require a process defect to end the process.
 		go func() { results <- result{name: component.name, err: component.run(ctx)} }()
 	}
 	first := <-results
