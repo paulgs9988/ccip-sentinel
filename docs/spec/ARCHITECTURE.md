@@ -143,7 +143,9 @@ lease is started again by the binary after a pause that grows to a bound, and is
 (7.5) is not an error: the chain's run is joined and the next one starts under the same lease. The listener is the
 exception: a process that cannot be probed ends with status 1. A panic is a defect and is not recovered: the
 process exits with a non-zero status, its supervisor starts it again, and meanwhile its leases expire and are taken
-over from the stored state (section 11).
+over from the stored state (section 11). One case is handled differently. The handler of a single API request
+only reads, inside a transaction that is rolled back, so a panic there is logged, answered with status 500, and ends
+that request alone.
 
 Any number of processes may run at once. The API role is stateless. For the indexer role, a lease per chain decides
 which process ingests that chain (section 9); the others stand by and take over when the lease expires. The alert
@@ -943,7 +945,7 @@ interface; section 22 says how the message projector meets them.
 | Failure | What happens | Why it is safe |
 |---|---|---|
 | Process killed at any point | The open transaction rolls back. On restart the engine re-acquires the lease and re-reads from the cursor. | Cursor, logs and derived state commit together (7.3). |
-| A panic in the process | It is a defect and is not recovered: the process exits with a non-zero status. Its supervisor starts it again; until then its leases expire and another process takes over (section 4). | As for a killed process: nothing is held in memory that the store does not hold. |
+| A panic in the process | It is a defect and is not recovered: the process exits with a non-zero status. Its supervisor starts it again; until then its leases expire and another process takes over (section 4). A panic while serving one API request ends that request only. | As for a killed process: nothing is held in memory that the store does not hold. |
 | Same log delivered twice (replay, overlapping ranges, provider duplicates) | The insert conflicts on the log's identity; the sink sees it again. | Primary key `(chain_id, block_hash, log_index)`; idempotent sink. |
 | Events of one message arrive in any order across chains | Each is recorded when it arrives. | Derived state is a function of the set of canonical logs, not of arrival order (section 10). |
 | RPC timeout, connection error, 5xx | Retried with backoff and jitter, on another provider if there is one; repeated faults open the provider's circuit. | 5.2. |
