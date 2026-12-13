@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -298,44 +299,52 @@ func processHandler(
 		mux.Handle("/api/v1", apiHandler)
 		mux.Handle("/api/v1/", apiHandler)
 	}
+	mux.Handle("/api/", http.NotFoundHandler())
+	rootHandler := http.NotFoundHandler()
 	if configured.HTTP.StaticDir != "" && apiServer != nil {
 		static, err := staticHandler(configured.HTTP.StaticDir)
 		if err != nil {
 			return nil, err
 		}
-		mux.Handle("/", static)
-	} else {
-		mux.Handle("/", http.NotFoundHandler())
+		rootHandler = static
 	}
+	mux.Handle("/api", rootHandler)
+	mux.Handle("/", rootHandler)
 	return mux, nil
 }
 
 func staticHandler(root string) (http.Handler, error) {
-	info, err := os.Stat(root)
+	staticRoot, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, fmt.Errorf("open static directory: %w", err)
 	}
-	if !info.IsDir() {
-		return nil, errors.New("configured static path is not a directory")
-	}
-	root, err = filepath.Abs(root)
+	index, err := staticRoot.Open("index.html")
 	if err != nil {
-		return nil, fmt.Errorf("resolve static directory: %w", err)
+		_ = staticRoot.Close()
+		return nil, fmt.Errorf("open static index within configured directory: %w", err)
 	}
-	index := filepath.Join(root, "index.html")
-	indexInfo, err := os.Stat(index)
+	indexInfo, err := index.Stat()
+	_ = index.Close()
 	if err != nil {
-		return nil, fmt.Errorf("open static index: %w", err)
+		_ = staticRoot.Close()
+		return nil, fmt.Errorf("inspect static index: %w", err)
 	}
 	if !indexInfo.Mode().IsRegular() {
+		_ = staticRoot.Close()
 		return nil, errors.New("configured static index is not a regular file")
 	}
 	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet && request.Method != http.MethodHead {
+			response.Header().Set("Allow", "GET, HEAD")
+			http.Error(response, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		relative := strings.TrimPrefix(request.URL.Path, "/")
+		relative = strings.TrimSuffix(relative, "/")
 		if relative == "" {
 			relative = "index.html"
 		}
-		if !filepath.IsLocal(relative) {
+		if !fs.ValidPath(relative) {
 			http.NotFound(response, request)
 			return
 		}
@@ -345,20 +354,38 @@ func staticHandler(root string) (http.Handler, error) {
 				return
 			}
 		}
-		name := filepath.Join(root, filepath.FromSlash(relative))
-		fileInfo, statErr := os.Stat(name) //nolint:gosec // filepath.IsLocal confines the URL path to the configured root.
-		if statErr != nil || !fileInfo.Mode().IsRegular() {
-			name = index
-			fileInfo = indexInfo
+		file, fileInfo, missing := openStaticFile(staticRoot, relative)
+		if file == nil {
+			if !missing || path.Ext(path.Base(relative)) != "" {
+				http.NotFound(response, request)
+				return
+			}
+			file, fileInfo, _ = openStaticFile(staticRoot, "index.html")
 		}
-		file, openErr := os.Open(name) //nolint:gosec // The path is rooted in the configured static directory.
-		if openErr != nil {
+		if file == nil {
 			http.NotFound(response, request)
 			return
 		}
 		defer func() { _ = file.Close() }()
-		http.ServeContent(response, request, fileInfo.Name(), fileInfo.ModTime(), file)
+		http.ServeContent(response, request, path.Base(relative), fileInfo.ModTime(), file)
 	}), nil
+}
+
+func openStaticFile(root *os.Root, name string) (*os.File, os.FileInfo, bool) {
+	file, err := root.Open(name)
+	if err != nil {
+		return nil, nil, errors.Is(err, fs.ErrNotExist)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, false
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, nil, true
+	}
+	return file, info, false
 }
 
 func withCORS(next http.Handler, origins []string) http.Handler {

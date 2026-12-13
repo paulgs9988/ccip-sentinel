@@ -162,6 +162,41 @@ func TestIndexerRoleRestartsFailingChainWithoutStoppingOthers(t *testing.T) {
 	}
 }
 
+func TestIndexerRoleStartsAndJoinsRetentionJob(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	release := make(chan struct{})
+	role := indexerRole{
+		supervisor: roleSupervisor{},
+		retention: func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			close(cancelled)
+			<-release
+			return ctx.Err()
+		},
+		closeIdle: func() {},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- role.Run(ctx) }()
+	receiveWithin(t, started, "retention job start")
+	cancel()
+	receiveWithin(t, cancelled, "retention job cancellation")
+	probe, probeCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer probeCancel()
+	select {
+	case err := <-done:
+		t.Fatalf("indexer returned before the retention job exited: %v", err)
+	case <-probe.Done():
+	}
+	close(release)
+	if err := receiveWithin(t, done, "retention job join"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("indexer error = %v, want cancellation", err)
+	}
+}
+
 func TestFilterChangeKeepsLeaseAndDoesNotCountLeaseLoss(t *testing.T) {
 	t.Parallel()
 	clock := testkit.NewClock(time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC))

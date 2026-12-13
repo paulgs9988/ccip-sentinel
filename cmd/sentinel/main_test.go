@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/paulgs9988/ccip-sentinel/internal/api"
 	"github.com/paulgs9988/ccip-sentinel/internal/config"
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 	"github.com/paulgs9988/ccip-sentinel/internal/testkit"
@@ -236,12 +238,6 @@ func TestStaticHandlerServesSPAWithoutListingsOrHiddenFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(response http.ResponseWriter, _ *http.Request) { _, _ = response.Write([]byte("healthy")) })
-	mux.HandleFunc("/readyz", func(response http.ResponseWriter, _ *http.Request) { _, _ = response.Write([]byte("ready")) })
-	mux.HandleFunc("/metrics", func(response http.ResponseWriter, _ *http.Request) { _, _ = response.Write([]byte("metric")) })
-	mux.Handle("/api/", http.NotFoundHandler())
-	mux.Handle("/", static)
 	tests := []struct {
 		path   string
 		status int
@@ -249,22 +245,178 @@ func TestStaticHandlerServesSPAWithoutListingsOrHiddenFiles(t *testing.T) {
 	}{
 		{path: "/app.js", status: http.StatusOK, body: "asset"},
 		{path: "/", status: http.StatusOK, body: "dashboard"},
-		{path: "/dashboard/messages/1", status: http.StatusOK, body: "dashboard"},
+		{path: "/messages", status: http.StatusOK, body: "dashboard"},
+		{path: "/messages/0xabc", status: http.StatusOK, body: "dashboard"},
+		{path: "/lanes/1-2", status: http.StatusOK, body: "dashboard"},
+		{path: "/a.b/c", status: http.StatusOK, body: "dashboard"},
 		{path: "/assets/", status: http.StatusOK, body: "dashboard"},
+		{path: "/assets/missing.js", status: http.StatusNotFound, body: "404 page not found\n"},
+		{path: "/favicon.ico", status: http.StatusNotFound, body: "404 page not found\n"},
 		{path: "/.secret", status: http.StatusNotFound, body: "404 page not found\n"},
-		{path: "/healthz", status: http.StatusOK, body: "healthy"},
-		{path: "/readyz", status: http.StatusOK, body: "ready"},
-		{path: "/metrics", status: http.StatusOK, body: "metric"},
-		{path: "/api/app.js", status: http.StatusNotFound, body: "404 page not found\n"},
 	}
 	for _, test := range tests {
 		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, test.path, nil)
 		response := httptest.NewRecorder()
-		mux.ServeHTTP(response, request)
+		static.ServeHTTP(response, request)
 		if response.Code != test.status || response.Body.String() != test.body {
 			t.Errorf("GET %s = %d %q, want %d %q", test.path, response.Code, response.Body.String(), test.status, test.body)
 		}
 	}
+	assetRequest := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/app.js", nil)
+	assetResponse := httptest.NewRecorder()
+	static.ServeHTTP(assetResponse, assetRequest)
+	if contentType := assetResponse.Header().Get("Content-Type"); !strings.Contains(contentType, "javascript") {
+		t.Fatalf("app.js content type = %q, want JavaScript", contentType)
+	}
+	postResponse := serveTestRequest(t, static, http.MethodPost, "/app.js")
+	if postResponse.Code != http.StatusMethodNotAllowed || postResponse.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST /app.js = %d Allow %q, want 405 and GET, HEAD",
+			postResponse.Code, postResponse.Header().Get("Allow"))
+	}
+}
+
+func TestStaticHandlerConfinesSymbolicLinks(t *testing.T) {
+	t.Parallel()
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "outside.txt")
+	if err := os.WriteFile(outsideFile, []byte("outside secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsidePathFile := filepath.Join(outside, "secret")
+	if err := os.WriteFile(outsidePathFile, []byte("directory secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("inside file", func(t *testing.T) {
+		root := staticTestDirectory(t)
+		if err := os.WriteFile(filepath.Join(root, "inside.txt"), []byte("inside asset"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("inside.txt", filepath.Join(root, "link.txt")); err != nil {
+			t.Fatal(err)
+		}
+		static, err := staticHandler(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := serveTestRequest(t, static, http.MethodGet, "/link.txt")
+		if response.Code != http.StatusOK || response.Body.String() != "inside asset" {
+			t.Fatalf("linked asset = %d %q, want 200 inside asset", response.Code, response.Body.String())
+		}
+	})
+
+	t.Run("outside file", func(t *testing.T) {
+		root := staticTestDirectory(t)
+		if err := os.Symlink(outsideFile, filepath.Join(root, "link.txt")); err != nil {
+			t.Fatal(err)
+		}
+		static, err := staticHandler(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := serveTestRequest(t, static, http.MethodGet, "/link.txt")
+		if response.Code != http.StatusNotFound || strings.Contains(response.Body.String(), "outside secret") {
+			t.Fatalf("escaping file = %d %q, want 404 without outside content", response.Code, response.Body.String())
+		}
+	})
+
+	t.Run("outside directory", func(t *testing.T) {
+		root := staticTestDirectory(t)
+		if err := os.Symlink(outside, filepath.Join(root, "outside")); err != nil {
+			t.Fatal(err)
+		}
+		static, err := staticHandler(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := serveTestRequest(t, static, http.MethodGet, "/outside/secret")
+		if response.Code != http.StatusNotFound || strings.Contains(response.Body.String(), "directory secret") {
+			t.Fatalf("escaping directory = %d %q, want 404 without outside content", response.Code, response.Body.String())
+		}
+	})
+
+	t.Run("outside index", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.Symlink(outsideFile, filepath.Join(root, "index.html")); err != nil {
+			t.Fatal(err)
+		}
+		_, err := staticHandler(root)
+		if err == nil || !strings.Contains(err.Error(), "static index within configured directory") {
+			t.Fatalf("staticHandler error = %v, want confined-index error", err)
+		}
+	})
+}
+
+func TestProcessHandlerReservesEveryAPISlashPath(t *testing.T) {
+	for _, matchingFiles := range []bool{false, true} {
+		t.Run(fmt.Sprintf("matching files %t", matchingFiles), func(t *testing.T) {
+			root := staticTestDirectory(t)
+			if matchingFiles {
+				for name, contents := range map[string]string{
+					"api/private":     "private file",
+					"api/v2/messages": "v2 file",
+					"api/index.html":  "api page",
+				} {
+					fullName := filepath.Join(root, filepath.FromSlash(name))
+					if err := os.MkdirAll(filepath.Dir(fullName), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(fullName, []byte(contents), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			handler := newProcessStaticHandler(t, root)
+			for _, requestPath := range []string{"/api/private", "/api/v2/messages", "/api/"} {
+				response := serveTestRequest(t, handler, http.MethodGet, requestPath)
+				if response.Code != http.StatusNotFound || strings.Contains(response.Body.String(), "dashboard") {
+					t.Errorf("GET %s = %d %q, want 404 without dashboard", requestPath, response.Code, response.Body.String())
+				}
+			}
+			response := serveTestRequest(t, handler, http.MethodGet, "/api")
+			if response.Code != http.StatusOK || response.Body.String() != "dashboard" {
+				t.Fatalf("GET /api = %d %q, want dashboard route", response.Code, response.Body.String())
+			}
+		})
+	}
+}
+
+func staticTestDirectory(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("dashboard"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func serveTestRequest(t *testing.T, handler http.Handler, method, requestPath string) *httptest.ResponseRecorder {
+	t.Helper()
+	request := httptest.NewRequestWithContext(t.Context(), method, requestPath, nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	return response
+}
+
+func newProcessStaticHandler(t *testing.T, root string) http.Handler {
+	t.Helper()
+	pool, _ := testkit.NewDBURL(t)
+	t.Cleanup(pool.Close)
+	metrics := newSharedRegistry()
+	apiServer, err := api.New(pool, core.SystemClock{}, api.DefaultConfig(), metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(apiServer.Close)
+	configured := &config.Config{
+		HTTP: config.HTTPConfig{StaticDir: root},
+		API:  config.APIConfig{QueryTimeout: time.Second},
+	}
+	handler, err := processHandler(configured, pool, 1, metrics, apiServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return handler
 }
 
 func TestSecondSignalForcesExitWhileAServiceComponentIsStuck(t *testing.T) {

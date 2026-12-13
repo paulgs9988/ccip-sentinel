@@ -141,8 +141,9 @@ func TestTwoProcessesIngestEachChainOnce(t *testing.T) {
 	waitPeerReady(t, peer)
 	detail := waitForState(t, peer, messageID(history), "executed", "send", "verification", "execution")
 	assertTimelineCounts(t, detail, map[string]int{"send": 1, "verification": 1, "execution": 1})
+	waitForReconciliationRun(t, h)
 	assertLeaseHeldExactlyOnceAcrossProcesses(t, h, peer,
-		"ingest/71001", "ingest/71002", "alerts/evaluator")
+		"ingest/71001", "ingest/71002", "alerts/evaluator", "maintenance/retention")
 	stopPeer(t, peer)
 	stopHarness(t, h)
 }
@@ -511,6 +512,24 @@ func waitForChainLeases(t *testing.T, process processAPI, timeout time.Duration)
 	})
 	if err != nil {
 		t.Fatalf("wait for chain leases: %v\nlogs:\n%s", err, process.Logs())
+	}
+}
+
+func waitForReconciliationRun(t *testing.T, h *harness.Harness) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), bootDeadline)
+	defer cancel()
+	clock := core.SystemClock{}
+	for {
+		var count int
+		err := h.DB.QueryRow(ctx, `SELECT count(*) FROM reconciliation_runs`).Scan(&count)
+		if err == nil && count > 0 {
+			return
+		}
+		if sleepErr := clock.Sleep(ctx, 10*time.Millisecond); sleepErr != nil {
+			t.Fatalf("wait for finality reconciliation run: count=%d query=%v wait=%v\nlogs:\n%s",
+				count, err, sleepErr, h.Logs())
+		}
 	}
 }
 
