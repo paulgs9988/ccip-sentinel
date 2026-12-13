@@ -210,8 +210,9 @@ delivered may be delivered again. The metrics endpoint keeps serving the series 
 The raw log is stored; the projector writes a row to `decode_failures`, opens or refreshes incident `decode_failures`
 for the chain, counts it in `sentinel_ccip_decode_failures_total`, and carries on with the batch. A send whose source
 selector is not the configured chain's, and a commit root wider than `lifecycle.MaxRootSpan`, are quarantined in the
-same way. The log is decoded again when the decoder's version changes, and the incident resolves when none is left. The
-specification also gives an operator a command for this, `sentinel decode retry`; it is not in the binary yet. While an
+same way. The log is decoded again when the decoder's version changes, and the incident resolves when none is left. An
+operator can ask for another attempt with `sentinel decode retry --config FILE --chain NAME`, which marks the chain's
+quarantined logs and revokes the chain's ingestion lease, so that the next run decodes them first. While an
 execution-event log is quarantined, no message bound for that chain is judged late
 ([20.7](spec/ARCHITECTURE.md#207-logs-that-cannot-be-decoded), [ADR 0016](adr/0016-quarantine-for-undecodable-logs.md)).
 
@@ -220,8 +221,9 @@ execution-event log is quarantined, no message bound for that chain is judged la
 Two halts. A range that keeps failing (`range_failed`) halts after `PoisonAttempts` (5) counted failures, opens
 `chain_halted`, and is tried again every `HaltedRetryInterval` (5 minutes); the first success resumes it and resolves
 the incident. A finality violation stays halted until an operator resumes the chain. The specification gives that to
-`sentinel chain resume`, optionally with a rewind, with `sentinel chain inspect` supplying the evidence; both commands
-are in progress and not in the binary yet. The engine never skips a range to get past an error
+`sentinel chain resume`, optionally with a rewind, with `sentinel chain inspect` supplying the evidence. Both commands
+are in progress: the binary accepts them and answers that the operation is not available yet. The engine never skips a
+range to get past an error
 ([7.7](spec/ARCHITECTURE.md#77-status-halting-and-resuming)). While a chain is halted, messages bound for it are not
 judged (`destination_not_live`) and `head_stalled` is `unknown`.
 
@@ -242,15 +244,16 @@ A panic is a defect and is not recovered. The process exits non-zero, its superv
 leases expire and are taken over from the stored state. One case is handled differently: a panic while serving a
 single API request, which only reads, is logged, answered with status 500, and ends that request alone.
 
-The specification also requires that a role which ends with an error other than a lost lease is started again by the
-binary after a growing pause, and counted in `sentinel_role_restarts_total`
-([4](spec/ARCHITECTURE.md#4-process-model)). That supervision belongs to `sentinel run`, which is in progress.
+An error is not a panic. A chain's role, the alert evaluator or a delivery worker that ends with an error other than a
+lost lease is started again by the binary after a growing pause, and counted in `sentinel_role_restarts_total`
+([4](spec/ARCHITECTURE.md#4-process-model)). It does not stop another chain or another role.
 
 ## Part 3. How this is tested today
 
-The tests below exist in the tree and each was opened to confirm it exercises the behaviour. They run at package level:
-each package against PostgreSQL, a scripted chain, or local development chains. A black-box suite that injects these
-faults into the built binary is planned and is not in the tree yet.
+The tests below exist in the tree and each was opened to confirm it exercises the behaviour. Most run at package
+level: each package against PostgreSQL, a scripted chain, or local development chains. The last rows are from the
+integration suite (`test/integration`, `make integration`), which starts the built binary against a scripted chain and
+PostgreSQL. A wider suite that injects provider and database faults into the built binary is planned.
 
 | Scenario | Test (file and function) | What it shows |
 |---|---|---|
@@ -280,8 +283,16 @@ faults into the built binary is planned and is not in the tree yet.
 | Lost lease at evaluation | `internal/alert/evaluator_test.go` `TestEvaluatorLostFenceCommitsNothing` | A fenced evaluator commits nothing |
 | Panic in one API request | `internal/api/readonly_test.go` `TestPanicReturnsProblemAndReleasesTransaction` | Answered with a problem response; the transaction is released |
 | API reports reorganised and missing evidence | `internal/api/message_detail_test.go` `TestMessageDetailVersion16AndReorganisedRows`; `TestMessageDetailWithoutObservedSend`; `internal/api/messages_test.go` `TestMessageSummaryEveryAssessmentReason` | Detail with orphaned rows; every assessment reason |
+| A role ends with an error | `cmd/sentinel/roles_test.go` `TestRoleSupervisorCountsAndBacksOffBeforeRestart`; `TestIndexerRoleRestartsFailingChainWithoutStoppingOthers`; `TestAlertsRoleRestartsOneComponentWithoutStoppingTheOther` | Restarted after a pause and counted; the other chain and the other alert component keep running |
+| Process killed (built binary) | `test/integration/boot/boot_test.go` `TestKilledProcessContinuesWithoutDuplicate` | The next process takes the lease with a higher token and the message has one send and one execution |
+| Two processes, one chain (built binary) | `test/integration/boot/boot_test.go` `TestTwoProcessesIngestEachChainOnce` | Each lease is held once across both; the message's events are recorded once |
+| Clean stop (built binary) | `test/integration/boot/boot_test.go` `TestSIGTERMReleasesLeasesForImmediateTakeover`; `TestEventStreamClosesDuringCleanSIGTERM` | A second process holds the leases within a second; exit 0 with an event-stream client connected |
+| One chain's providers fail (built binary) | `test/integration/boot/boot_test.go` `TestFailingChainDoesNotStopOtherChain` | The other chain's message is still tracked and the process stays up |
+| Reorganised send (built binary) | `test/integration/boot/boot_test.go` `TestUnfinalizedSendReorganisationBecomesOrphaned` | The message becomes `orphaned` |
+| Late message to alert (built binary) | `test/integration/boot/boot_test.go` `TestEvaluatorAndDeliverySendAlert` | A `messages_delayed` alert reaches a webhook; the test moves the stored readiness time back to pass the threshold |
+| Schema changes under a running process (built binary) | `test/integration/boot/boot_test.go` `TestReadinessTurnsUnavailableWhenSchemaChanges` | Readiness turns unavailable |
 
 Scenarios with no automated test yet: a panic that ends the process; a real database outage or failover (the tests above
 inject errors, they do not stop PostgreSQL); a dead alert endpoint exercised through the running service; the operator
-commands `chain inspect`, `chain resume` and `decode retry`; two processes of the built binary competing for one chain;
-`finality_stalled` and `head_stalled` against a live chain.
+commands `chain inspect`, `chain resume` and `decode retry`; `finality_stalled` and `head_stalled` against a live
+chain.

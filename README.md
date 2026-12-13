@@ -14,9 +14,10 @@ keys.
 > only data that anyone can read from a public chain, and it has no access to CCIP's off-chain systems.
 
 > [!IMPORTANT]
-> **Status: in development.** The components of the pipeline are implemented and tested. The command that runs them
-> together as one service is in its final fixes and is not on `main` yet. The [status section](#status) says exactly
-> what is implemented, what is in progress and what is planned.
+> **Status: in development.** The service runs end to end on local development chains with simulated CCIP traffic:
+> [`make demo`](#run-it-locally) starts it together with the dashboard. It has not yet been run against a live
+> network, and back-fill of history is in progress. The [status section](#status) says exactly what is implemented,
+> what is in progress and what is planned.
 
 ## The problem
 
@@ -66,9 +67,9 @@ choose, keeps its own record, and adds alerting, metrics and an API on top of th
 
 ## How it works
 
-The diagram shows the service as it is specified. Every box is implemented and tested as a package today; the
-process that runs them together, `sentinel run`, is in progress (see [Status](#status)). The numbers on the arrows
-are the steps of one message's life, in the order CCIP produces them.
+The diagram shows the service as it runs. `sentinel run` starts the three roles in one process, or each in a process
+of its own (`--roles`). The numbers on the arrows are the steps of one message's life, in the order CCIP produces
+them.
 
 ```mermaid
 flowchart TB
@@ -198,6 +199,73 @@ verdict. The thresholds are an operator's choice, not a protocol guarantee: CCIP
 [docs/failure-scenarios.md](docs/failure-scenarios.md) describes each scenario, and also how the service itself
 behaves when a provider fails or lies, a chain reorganises, the database goes away, or the process is killed.
 
+## Run it locally
+
+One command runs the whole path on one machine: two local development chains, a simulator that sends CCIP messages
+between them through the harness contracts, the service, and the dashboard. Nothing in it reaches a public network.
+
+It needs Go 1.26 (the toolchain pinned in `go.mod` is fetched automatically), Node 22,
+[Foundry](https://getfoundry.sh) for the local chains, and a PostgreSQL 17 server on which it may create a database.
+`make test-db-up` starts one in Docker on `127.0.0.1:55432`; to use another server, set `DATABASE_URL`.
+
+```bash
+make test-db-up
+make demo
+```
+
+`make demo` builds the binary, the simulator and the dashboard, creates the database `sentinel_demo` (replacing one
+of that name from an earlier run), starts everything and prints where to look:
+
+| | |
+|---|---|
+| Dashboard | <http://127.0.0.1:8080/> |
+| API | <http://127.0.0.1:8080/api/v1/stats/overview> and the other operations of [`api/openapi.yaml`](api/openapi.yaml) |
+| Metrics | <http://127.0.0.1:8080/metrics> |
+| Logs | `.cache/demo/` |
+
+Ctrl-C stops everything it started and drops the database. `DEMO_SECONDS=60 make demo` stops by itself, and fails
+unless at least one message was tracked to its execution; CI runs it that way.
+
+So that detection can be watched within minutes, the demo's simulator leaves roughly one message in eleven
+unexecuted, and its configuration shortens the lateness thresholds to one minute for `delayed` and five for `stalled`
+(the defaults are 15 minutes and 2 hours). One run on a laptop, timed from the moment the service was ready:
+
+| After | Observed through the API |
+|---|---|
+| 15 s | both chains `live`, 14 messages `executed` |
+| 1 min | 59 executed |
+| 2 min 30 s | 147 executed; the first 6 messages flagged `delayed` |
+| 3 min | 2 open `messages_delayed` incidents, one per lane; one alert for each on the `log` channel |
+| 4 min | 237 executed, 28 not executed, 13 of those `delayed` |
+
+The overview at four minutes (`curl -s http://127.0.0.1:8080/api/v1/stats/overview`, reformatted):
+
+```json
+{
+  "chains": {"degraded": 0, "halted": 0, "live": 2, "syncing": 0, "unknown": 0},
+  "dataMode": "simulated",
+  "delayed": {"count": 13, "lowerBound": false},
+  "messagesByState": {"committed": 0, "executed": 237, "failed": 0, "orphaned": 0, "sent": 0, "source_finalized": 28},
+  "notExecuted": 28,
+  "openIncidents": {"critical": 0, "info": 0, "warning": 2},
+  "stalled": {"count": 0, "lowerBound": false}
+}
+```
+
+One of the two alerts, as the `log` channel wrote it to the service's log (some fields left out):
+
+```json
+{"level":"WARN","msg":"incident alert","transition":"opened",
+ "incident":{"kind":"messages_delayed","severity":"warning","status":"open","title":"Messages are overdue",
+  "provenance":"inferred","dataSource":"simulated","laneId":"3379446385462418246-3379446385462418247",
+  "evidence":[{"label":"count","value":"1"},{"label":"oldestAt","value":"2026-12-13T21:56:06Z"}]}}
+```
+
+The counts depend on the machine and on timing. The demo is the service's ordinary start with a generated
+configuration: `sentinel migrate up`, `sentinel config check`, then `sentinel run --config FILE`, with the database's
+address in the environment variable that the configuration names. [`config/simulated.yaml`](config/simulated.yaml) is
+the configuration it starts from, and [`tools/demo/local.sh`](tools/demo/local.sh) is the whole script.
+
 ## Status
 
 "Implemented" means the code is on `main` with tests that run in CI on every push. "In progress" means written and
@@ -207,6 +275,8 @@ under test, not merged. "Planned" means not started or not yet verified.
 
 | Area | What is there | Where |
 |---|---|---|
+| The service | `sentinel run` starts the `indexer`, `alerts` and `api` roles, together or in separate processes: one lease per chain, so that two processes never ingest the same chain; start-up checks of the schema version and of each chain's stored identity and finality; a failed role is restarted without stopping the others; SIGINT or SIGTERM stops it cleanly. Also `sentinel migrate`, `config check` and `decode retry` | `cmd/sentinel` |
+| Integration suite | The built binary against a scripted chain and PostgreSQL: a killed process is continued without a duplicate, two processes ingest each chain once, a stopping process hands its leases over, a reorganised send becomes `orphaned`, a late message raises an alert at a webhook, a failing chain does not stop another | `test/integration` |
 | Chain access | JSON-RPC client and provider pool: token-bucket rate limits, retries with backoff and jitter, circuit breakers, sticky pinning, per-provider history floors | `internal/rpc` |
 | Following a chain | Finality policy per chain (finality tag or depth), block window, detection of reorganisations | `internal/chain` |
 | Ingestion | Range reads anchored to block hashes; logs, derived state and cursor in one transaction; rollback above the finalized block; halt on a finality violation | `internal/ingest` |
@@ -218,25 +288,30 @@ under test, not merged. "Planned" means not started or not yet verified.
 | Detection and alerting | The seven rules above, incidents, delivery to webhooks through the outbox with idempotency keys | `internal/alert`, `internal/incident` |
 | HTTP API | Read-only API and event stream, described in `api/openapi.yaml` | `internal/api` |
 | Dashboard | Overview, message explorer and detail, lanes, latency, chains, providers, sync, reorganisations, alert rules, incidents; tested against the API's schema | `web/` |
-| Local simulation | Solidity harness contracts and a simulator that drives them on two local chains. CI runs the simulator's scenarios against real local nodes; they do not involve the service yet | `contracts/`, `internal/sim`, `cmd/simulator` |
+| Local simulation | Solidity harness contracts and a simulator that drives them on two local chains. CI runs the simulator's scenarios against real local nodes, and then the service against the simulator for a minute (`make demo`), failing unless messages are tracked to their execution | `contracts/`, `internal/sim`, `cmd/simulator`, `tools/demo` |
 | Monitoring assets | Prometheus alert rules and five Grafana dashboards, checked by a test against the metric names of the specification | `deploy/` |
 | Chain presets | Ethereum, Arbitrum One, Base, OP Mainnet, Polygon PoS, Avalanche C-Chain, BNB Smart Chain; Sepolia testnets and Fuji; local development chains | `internal/config` |
 
 ### In progress
 
-- **`sentinel run`**: the single binary that starts the `indexer`, `alerts` and `api` roles, with leases, start-up
-  checks and a clean stop. Until it is merged, the components above run in their test suites, not as one service.
-- **Back-fill of history**, and the operator commands that inspect and resume a halted chain.
+- **Back-fill of history.** The service follows each chain from where its live stream starts (by default the
+  finalized block at first start). The engine already records the ranges of history it sets aside to read later: a
+  start far behind the finalized block, a long stop, a contract that joins the log filter. The worker that reads them
+  is not merged. Until it is, the API reports a message whose execution may lie in such a range as not judged
+  (`destination_catching_up`), never as on time.
+- **`sentinel chain inspect` and `sentinel chain resume`**, the operator commands for a halted chain. The binary
+  accepts them and answers that the operation is not available yet.
 
 ### Planned
 
-- A fault-injection suite that runs the built binary against a scripted chain and PostgreSQL: crashes, provider
-  faults, reorganisations, lease hand-over.
+- A wider fault-injection suite for the built binary: provider faults, a database outage, deep reorganisations, each
+  with its recovery. The integration suite above covers kills, lease hand-over and one reorganisation.
 - A benchmark with its raw results committed.
 - A check of live mode against public endpoints. The decoders are already tested against real mainnet transactions;
   the whole service has not yet been run against a live network.
 - The Docker Compose stack in `deploy/`, verified end to end.
-- The dashboard verified against the running service.
+- The dashboard verified against the running service in a browser. Today its tests run against the API's schema,
+  and the running service serves it (`make demo`).
 - More documentation: database schema, threat model, API guide, benchmark results.
 
 ## Running the checks
@@ -249,6 +324,7 @@ make test-db-up       # PostgreSQL 17 for the tests, in memory, on 127.0.0.1:554
 make verify           # format check, vet, lint, build, package tests with the race detector
 make web-verify       # dashboard: generated API types, lint, type check, tests, build
 make contracts-test   # Foundry tests of the harness contracts
+make integration      # the built binary against a scripted chain and PostgreSQL
 make e2e              # the simulator's scenarios on two local development chains
 ```
 
@@ -292,7 +368,8 @@ docs/adr/        architectural decision records
 docs/research/   notes on the protocol, with their sources
 fixtures/golden/ real CCIP transactions used as decoder fixtures
 internal/        the Go packages listed under Status
-test/            end-to-end scenarios
+test/            integration suite of the built binary, end-to-end scenarios of the simulator
+tools/demo/      the local demo behind `make demo`
 tools/fixtures/  scripts that build and verify the fixtures
 web/             the React dashboard
 ```
