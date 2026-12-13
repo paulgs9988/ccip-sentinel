@@ -487,12 +487,23 @@ The backlog is split when a run of the engine finds more than `ingest.BackfillSe
 and the recorded finalized block, at a first start or after a long stop. The blocks from the cursor up to the
 finalized block become backfill streams of at most `BackfillSegment` blocks each, created in the transaction that
 moves the live cursor to the block after the finalized one. Workers take the streams of a chain newest first, so that
-the most recent history is read first.
+the most recent history is read first. A worker takes only a stream whose next block is at or below the recorded
+finalized block, and gives the stream back when the rest of its range lies above that block: a stream that waits for
+finality holds no worker.
+
+A backfill stream's name says what it covers: its origin, its range and the fingerprint of the filter it reads with.
+Creating a stream under a name that exists already sets that stream back: it becomes active, its next block is the
+first of its range, and its `created_head_time` is that of the new creation. A range that a split or a filter change
+names is therefore read, whatever was read under that name before, and reading it again changes nothing that is
+stored (7.3). An operator's request for history names a range at or below the recorded finalized block; it is refused
+where that range is already read, or being read, with the current filter: at or above the live stream's first block,
+or inside a backfill stream that carries the current filter's fingerprint.
 
 Backfill streams only ever read blocks at or below the recorded finalized block, so they never interact with
 reorganisations. A backfill stream keeps the block time of the chain's recorded head at the moment it was created
 (`created_head_time`): no block of its range is newer, which is what lets 25.1 say which messages the unread part of
-the range can still concern.
+the range can still concern. A rewind that makes a stream read blocks again (7.7) gives it the head time of that
+moment: the blocks it reads then may be newer than those it read before.
 
 ### 7.2 The live cycle
 
@@ -583,8 +594,12 @@ of the write transaction that the server cancelled for running longer than `coor
 While halving can still help it does not count; once the span is a single block it counts, and the stream halts like
 any other range that keeps failing instead of retrying for ever.
 After `PoisonAttempts` consecutive counted failures on the same range the stream halts (`status = 'halted'`,
-`halt_kind = 'range_failed'`, with the reason), the chain is set to `halted` and a `chain_halted` incident opens. The
-engine never skips a range to get past an error; 7.7 says how a halted stream resumes.
+`halt_kind = 'range_failed'`, with the reason). When it is the live stream, the chain is set to `halted` and a
+`chain_halted` incident opens under the chain's key. A backfill stream that halts leaves the chain's status alone
+(7.7) and opens a `chain_halted` incident of its own, of severity `warning`, under the chain's key followed by `/` and
+the stream's name: while it stands the range is unread, and when the stream reaches into the live stream's range the
+chain stays catching up (25.1). The engine never skips a range to get past an error; 7.7 says how a halted stream
+resumes.
 
 ### 7.4 Rollback
 
@@ -698,8 +713,8 @@ the first position is recorded and while the chain's first contract discovery ha
 
 A stream halts for one of two reasons, and they end differently.
 
-- **A range that keeps failing** (`range_failed`, 7.3). The engine tries the range again every `HaltedRetryInterval`.
-  The first success makes the stream active again and resolves the incident. A success is a range written by the
+- **A range that keeps failing** (`range_failed`, 7.3). The engine tries the range again every `HaltedRetryInterval`,
+  once each time. The first success makes the stream active again and resolves its incident. A success is a range written by the
   transaction of 7.3. A position recorded while there is nothing to read is not one, and neither is a rollback: both
   leave the halt as it is, and after a rollback the range to try begins where the rollback put the cursor. Deploying
   a fix, or the disappearance of whatever made the range fail, is all the recovery needs.
@@ -717,15 +732,23 @@ A stream halts for one of two reasons, and they end differently.
   has (a fact it has recorded is never derived a second time). The verified height is lowered to that block if it was
   above it, and reconciliation carries on from there: what it had already verified is not read again.
 
+  A rewind reaches the backfill streams too. One whose range ends above the block becomes active with
+  `next_block = min(next_block, max(from_block, block + 1))`, takes the block time of the provider's head at that
+  moment as its `created_head_time` (7.1), and has its incident resolved if it had halted; one that ends at or below
+  the block is left as it is. When the block is below the live stream's first block, the live cursor is set to that
+  first block: `from_block` stays what it is (7.1), `from_block_time` is read again from the provider, and what lies
+  between is history that the backfill streams covering it read again.
+
   Choosing the block is the operator's decision, and `sentinel chain inspect --chain <name>` supplies the evidence for
   it. The command changes nothing: it walks the block hashes stored for the chain (`raw_logs`) downward from the
   recorded finalized block, asks a provider for the header at each height, and prints the highest stored block the
   provider still serves with the same hash, together with the first one it does not. The former is the natural
   argument for `--rewind-to`.
 
-`chain resume` runs as one transaction that, in this order, calls `LeaseManager.Revoke` on the chain's lease, locks the
-cursor, refuses a stream that is not halted (rolling everything back, the revocation included), makes its changes and
-resolves the incident. The lease row comes first because it is first in the lock order of 7.3: an engine holds it
+`chain resume` acts on the live stream. It runs as one transaction that, in this order, calls `LeaseManager.Revoke`
+on the chain's lease, locks the cursor, refuses a stream that is not halted (rolling everything back, the revocation
+included), makes its changes and resolves the chain's incident; a backfill stream halts only for a range that keeps
+failing, and resumes by itself. The lease row comes first because it is first in the lock order of 7.3: an engine holds it
 before it asks for the cursor, and a command that took them the other way round could deadlock with it. The revocation
 is what makes the command safe to run while engines are up: whichever process holds the lease fails its next fence
 check or renewal, drops what it has in memory, and the next holder starts from the stored state.
@@ -1616,6 +1639,13 @@ due rows in `(block_number, log_index)` order: it reads each raw log again, proj
 if it had just arrived in a batch (22.4 steps 2 to 8) and deletes its row, and stamps one that still fails with the
 current version, clearing the operator's mark. The engine repeats the transaction until the sink reports nothing
 due.
+
+A retry transaction that fails is tried again after the pause of 7.3, and its failures count as those of a range's
+own work do there. While they do not count (the database is unavailable) the run reads nothing, and the chain becomes
+`degraded` once that has lasted `DegradedAfter` (7.7). After `PoisonAttempts` counted failures in a row the run stops
+retrying and starts to read: the rows stay quarantined and due, their incident stays open, the failure is logged, and
+the next run begins with them again. Giving up is safe here where skipping a range is not, because nothing is lost by
+it: the raw logs are stored, and the incident says that they are not decoded.
 
 The operator's command `sentinel decode retry --chain <name>` decodes nothing itself. In one transaction it revokes
 the chain's lease (`LeaseManager.Revoke`, as `chain resume` does, 7.7) and then marks every quarantined log of the

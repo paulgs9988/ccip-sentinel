@@ -49,7 +49,9 @@ type IncidentKind string
 const (
 	// IncidentAllProvidersDown: no provider of a chain could be pinned.
 	IncidentAllProvidersDown IncidentKind = "all_providers_down"
-	// IncidentChainHalted: a range kept failing and the live stream halted.
+	// IncidentChainHalted: a range kept failing and a stream halted. The live
+	// stream's incident has the chain as its key. A backfill stream's has the
+	// chain followed by "/" and the stream's name, and is a warning.
 	IncidentChainHalted IncidentKind = "chain_halted"
 	// IncidentReorgBeyondFinality: a block recorded as final was replaced.
 	IncidentReorgBeyondFinality IncidentKind = "reorg_beyond_finality"
@@ -160,7 +162,8 @@ type Evidence struct {
 type Incident struct {
 	Kind IncidentKind
 	// Key distinguishes incidents of the same kind: a chain id, a lane id
-	// ("<source selector>-<destination selector>"), or "chain:<selector>".
+	// ("<source selector>-<destination selector>"), "chain:<selector>", or a
+	// chain id followed by "/" and a stream's name (a halted backfill stream).
 	// At most one incident is open per (Kind, Key).
 	Key        string
 	Severity   Severity
