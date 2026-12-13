@@ -94,7 +94,9 @@ func TestParseExample(t *testing.T) {
 	if config.Chains[1].DataSource != core.DataSimulated || config.Chains[1].Finality.SafeTag != true {
 		t.Fatalf("local defaults = %#v", config.Chains[1])
 	}
-	if config.RPC.MaxAttempts != 4 || config.Ingest.InitialSpan != 2000 || config.API.QueryTimeout != 5*time.Second {
+	if config.RPC.MaxAttempts != 4 || config.Ingest.InitialSpan != 2000 ||
+		config.Lifecycle.EnrichRetryBase != 15*time.Second || config.API.QueryTimeout != 5*time.Second ||
+		config.API.CommitRootLimit != 20 {
 		t.Fatalf("defaults not applied: %#v %#v %#v", config.RPC, config.Ingest, config.API)
 	}
 	thresholds := config.LaneThresholds(5009297550715157269, 4949039107694359620)
@@ -482,7 +484,7 @@ func TestRedactedRoundTrip(t *testing.T) {
 	}
 }
 
-func TestEveryKeyRedactedRoundTrip(t *testing.T) {
+func TestEveryKeyEffectiveRoundTrip(t *testing.T) {
 	t.Parallel()
 	data := `database: {urlEnv: DB, maxConns: 9}
 http: {listen: "127.0.0.1:9000", staticDir: web/dist, corsOrigins: [https://ui.invalid]}
@@ -536,8 +538,8 @@ maintenance:
   retentionBatch: 44
   retentionInterval: 44s
 registry: {refreshInterval: 45s, statusInterval: 46s}
-lifecycle: {maxObservationGap: 47s, advanceBatch: 48, maxRootSpan: 49, enrichAttempts: 50}
-api: {queryTimeout: 51s, flagScanLimit: 52, streamCoalesce: 53ms, streamMaxClients: 54}
+lifecycle: {maxObservationGap: 47s, advanceBatch: 48, maxRootSpan: 49, enrichAttempts: 50, enrichRetryBase: 51s}
+api: {queryTimeout: 52s, flagScanLimit: 53, commitRootLimit: 54, streamCoalesce: 55ms, streamMaxClients: 56}
 chains:
 - preset: ethereum-mainnet
   name: first
@@ -613,7 +615,7 @@ alert:
 	if err != nil {
 		t.Fatal(err)
 	}
-	redacted := config.Redacted()
+	redacted := config.Effective()
 	if !bytes.Contains(redacted, []byte("<set>")) || bytes.Contains(redacted, []byte("signing-secret")) {
 		t.Fatalf("redaction markers are wrong:\n%s", redacted)
 	}

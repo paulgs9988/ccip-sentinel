@@ -155,9 +155,11 @@ func TestEveryPositiveParameterRejectsZero(t *testing.T) {
 		{"maintenance.retentionBatch", "0"}, {"registry.refreshInterval", "0s"},
 		{"registry.statusInterval", "0s"}, {"lifecycle.maxObservationGap", "0s"},
 		{"lifecycle.advanceBatch", "0"}, {"lifecycle.maxRootSpan", "0"}, {"lifecycle.enrichAttempts", "0"},
+		{"lifecycle.enrichRetryBase", "0s"},
 		{"alert.evaluateInterval", "0s"}, {"alert.delayedAfter", "0s"}, {"alert.stalledAfter", "0s"}, {"alert.delayedLookback", "0s"},
 		{"alert.failedLookback", "0s"}, {"alert.commitLookback", "0s"}, {"alert.evidenceLimit", "0"},
 		{"alert.scanLimit", "0"}, {"api.queryTimeout", "0s"}, {"api.flagScanLimit", "0"},
+		{"api.commitRootLimit", "0"},
 		{"api.streamCoalesce", "0s"}, {"api.streamMaxClients", "0"},
 	}
 	for _, test := range tests {
@@ -540,16 +542,16 @@ func TestEveryRawLeafHasARedactedPath(t *testing.T) {
 	}}
 
 	actual := make(map[string]bool)
-	collectYAMLPaths(t, config.Redacted(), actual)
+	collectYAMLPaths(t, config.Effective(), actual)
 	literal := *config
 	literal.Database = DatabaseConfig{URL: secret("postgres://db.invalid/x", true), Literal: true, MaxConns: 20}
-	collectYAMLPaths(t, literal.Redacted(), actual)
+	collectYAMLPaths(t, literal.Effective(), actual)
 
 	expected := make(map[string]bool)
 	collectRawLeafPaths(reflect.TypeFor[rawConfig](), "", expected)
 	for path := range expected {
 		if !actual[path] {
-			t.Errorf("raw leaf %s is absent from Redacted()", path)
+			t.Errorf("raw leaf %s is absent from Effective()", path)
 		}
 	}
 }

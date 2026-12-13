@@ -133,6 +133,7 @@ type rawLifecycle struct {
 	AdvanceBatch      *int      `yaml:"advanceBatch"`
 	MaxRootSpan       *uint64   `yaml:"maxRootSpan"`
 	EnrichAttempts    *int      `yaml:"enrichAttempts"`
+	EnrichRetryBase   *duration `yaml:"enrichRetryBase"`
 }
 
 type rawAlert struct {
@@ -154,6 +155,7 @@ type rawAlert struct {
 type rawAPI struct {
 	QueryTimeout     *duration `yaml:"queryTimeout"`
 	FlagScanLimit    *int      `yaml:"flagScanLimit"`
+	CommitRootLimit  *int      `yaml:"commitRootLimit"`
 	StreamCoalesce   *duration `yaml:"streamCoalesce"`
 	StreamMaxClients *int      `yaml:"streamMaxClients"`
 }

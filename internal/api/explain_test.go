@@ -84,7 +84,7 @@ func TestPlanLargeAPITables(t *testing.T) {
 
 	sequence := int64(101)
 	commitQuery, commitArgs := buildCommitEventsQuery(messageRecord{SourceSelector: "1002",
-		DestSelector: "2002", SequenceNumber: &sequence})
+		DestSelector: "2002", SequenceNumber: &sequence}, DefaultConfig().CommitRootLimit)
 	cases = append(cases, planCase{"commit_history", commitQuery, commitArgs,
 		[]string{"commit_roots_cover", "commit_roots_orphaned_cover"}})
 	cases = append(cases, planCase{"lane_versions", laneVersionsQuery, []any{pair.Source, pair.Dest},

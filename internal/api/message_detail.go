@@ -10,8 +10,6 @@ import (
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 )
 
-const commitRootCandidateLimit = 20
-
 func (s *Server) loadMessageEvents(ctx context.Context, tx pgx.Tx, message messageRecord,
 	chains map[string]chainRecord,
 ) ([]object, []object, any, error) {
@@ -45,7 +43,7 @@ func (s *Server) loadMessageEvents(ctx context.Context, tx pgx.Tx, message messa
 		timeline = append(timeline, timelineEntry("source_finality", status, core.Inferred,
 			nil, nil, at, nil, ready, nil, nil, nil, detail))
 	}
-	commitEvents, commitTimeline, err := loadCommitEvents(ctx, tx, message)
+	commitEvents, commitTimeline, err := loadCommitEvents(ctx, tx, message, s.config.CommitRootLimit)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -168,11 +166,11 @@ func tokenTransfers(body []byte) ([]object, error) {
 	return result, nil
 }
 
-func loadCommitEvents(ctx context.Context, tx pgx.Tx, message messageRecord) ([]object, []object, error) {
+func loadCommitEvents(ctx context.Context, tx pgx.Tx, message messageRecord, limit int) ([]object, []object, error) {
 	if message.Version != core.Version16 || message.SequenceNumber == nil {
 		return []object{}, []object{}, nil
 	}
-	query, args := buildCommitEventsQuery(message)
+	query, args := buildCommitEventsQuery(message, limit)
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, nil, err
@@ -210,7 +208,7 @@ func loadCommitEvents(ctx context.Context, tx pgx.Tx, message messageRecord) ([]
 	return events, timeline, nil
 }
 
-func buildCommitEventsQuery(message messageRecord) (string, []any) {
+func buildCommitEventsQuery(message messageRecord, limit int) (string, []any) {
 	query := `WITH roots AS (
  SELECT * FROM (
   SELECT cr.chain_id, cr.block_number, cr.block_hash, cr.log_index,
@@ -220,7 +218,7 @@ cr.canonical, cr.final, cr.block_time
   FROM commit_roots cr
   WHERE cr.source_selector = $1::numeric AND cr.dest_selector = $2::numeric
     AND cr.max_seq_nr >= $3 AND cr.canonical
-  ORDER BY cr.max_seq_nr LIMIT $4
+  ORDER BY cr.block_number DESC, cr.log_index DESC, cr.block_hash DESC, cr.root_index DESC LIMIT $4
  ) canonical_roots
  UNION ALL
  SELECT * FROM (
@@ -231,7 +229,7 @@ cr.canonical, cr.final, cr.block_time
   FROM commit_roots cr
   WHERE cr.source_selector = $1::numeric AND cr.dest_selector = $2::numeric
     AND cr.max_seq_nr >= $3 AND NOT cr.canonical
-  ORDER BY cr.max_seq_nr LIMIT $4
+  ORDER BY cr.block_number DESC, cr.log_index DESC, cr.block_hash DESC, cr.root_index DESC LIMIT $4
  ) orphaned_roots
 )
 SELECT cr.chain_id, cr.block_number, cr.block_hash, cr.log_index,
@@ -239,7 +237,7 @@ cr.root_index, cr.tx_hash, cr.offramp, cr.source_selector::text, cr.dest_selecto
 cr.onramp, cr.min_seq_nr, cr.max_seq_nr, cr.merkle_root, cr.blessed,
 cr.canonical, cr.final, cr.block_time
 FROM roots cr WHERE $3 BETWEEN cr.min_seq_nr AND cr.max_seq_nr`
-	args := []any{message.SourceSelector, message.DestSelector, *message.SequenceNumber, commitRootCandidateLimit}
+	args := []any{message.SourceSelector, message.DestSelector, *message.SequenceNumber, limit}
 	if completeSendPointer(message) {
 		args = append(args, message.OnRamp)
 		query += fmt.Sprintf(` AND (cr.onramp = $%d OR

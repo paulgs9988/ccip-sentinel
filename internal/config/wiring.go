@@ -26,13 +26,12 @@ func KnownKeys() []string {
 	return slices.Compact(keys)
 }
 
-// UnsupportedParameters lists section 17 parameters which the current owner
-// APIs cannot receive. Keeping them beside KnownKeys makes omissions visible
-// without accepting a file key that cannot be honoured.
+// UnsupportedParameters lists section 17 parameters which the current
+// implementation cannot honour end to end. Keeping them beside KnownKeys
+// makes incomplete behaviour visible even when an owner accepts the value.
 func UnsupportedParameters() map[string]string {
 	return map[string]string{
-		"api.commitRootLimit":       "internal/api.Config has no CommitRootLimit field",
-		"lifecycle.enrichRetryBase": "internal/config has no file field for lifecycle.Config.EnrichRetryBase",
+		"ingest.backfillWorkers": "internal/ingest accepts the count but does not yet run back-fill workers",
 	}
 }
 
@@ -153,7 +152,7 @@ func (c *Config) LifecycleProjector() lifecycle.Config {
 	return lifecycle.Config{
 		MaxObservationGap: c.Lifecycle.MaxObservationGap,
 		AdvanceBatch:      c.Lifecycle.AdvanceBatch, MaxRootSpan: c.Lifecycle.MaxRootSpan,
-		EnrichAttempts: c.Lifecycle.EnrichAttempts,
+		EnrichAttempts: c.Lifecycle.EnrichAttempts, EnrichRetryBase: c.Lifecycle.EnrichRetryBase,
 	}
 }
 
@@ -232,7 +231,8 @@ func (c *Config) MaintenanceJob() maintenance.Config {
 func (c *Config) HTTPAPI() api.Config {
 	result := api.Config{
 		QueryTimeout: c.API.QueryTimeout, FlagScanLimit: c.API.FlagScanLimit,
-		StreamCoalesce: c.API.StreamCoalesce, StreamMaxClients: c.API.StreamMaxClients,
+		CommitRootLimit: c.API.CommitRootLimit,
+		StreamCoalesce:  c.API.StreamCoalesce, StreamMaxClients: c.API.StreamMaxClients,
 		DataMode: dataMode(c.Chains), Policies: make(map[core.ChainID]api.PolicyConfig, len(c.Chains)),
 		DefaultThresholds: core.LaneThresholds{
 			DelayedAfter: c.Alert.DelayedAfter, StalledAfter: c.Alert.StalledAfter,

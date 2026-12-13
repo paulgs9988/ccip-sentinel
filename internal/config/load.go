@@ -200,7 +200,8 @@ func defaults() *Config {
 		},
 		Registry: RegistryConfig{RefreshInterval: 5 * time.Minute, StatusInterval: time.Minute},
 		Lifecycle: LifecycleConfig{
-			MaxObservationGap: 30 * time.Second, AdvanceBatch: 5000, MaxRootSpan: 4096, EnrichAttempts: 5,
+			MaxObservationGap: 30 * time.Second, AdvanceBatch: 5000, MaxRootSpan: 4096,
+			EnrichAttempts: 5, EnrichRetryBase: 15 * time.Second,
 		},
 		Alert: AlertConfig{
 			EvaluateInterval: 30 * time.Second, DelayedAfter: 15 * time.Minute,
@@ -210,7 +211,7 @@ func defaults() *Config {
 			EvidenceLimit: 20, ScanLimit: 10000, Rules: rules,
 		},
 		API: APIConfig{
-			QueryTimeout: 5 * time.Second, FlagScanLimit: 10000,
+			QueryTimeout: 5 * time.Second, FlagScanLimit: 10000, CommitRootLimit: 20,
 			StreamCoalesce: 500 * time.Millisecond, StreamMaxClients: 200,
 		},
 	}
@@ -231,6 +232,8 @@ func convertTop(raw *rawConfig, out *Config, env Env, errs *errorList) {
 	convertRegistry(&raw.Registry, &out.Registry)
 	convertLifecycle(&raw.Lifecycle, &out.Lifecycle)
 	convertAPI(&raw.API, &out.API)
+	positiveDuration(errs, "lifecycle.enrichRetryBase", out.Lifecycle.EnrichRetryBase)
+	positiveInt(errs, "api.commitRootLimit", out.API.CommitRootLimit)
 
 	out.Chains = make([]ChainConfig, 0, len(raw.Chains))
 	for i := range raw.Chains {
@@ -329,11 +332,13 @@ func convertLifecycle(raw *rawLifecycle, out *LifecycleConfig) {
 	setInt(raw.AdvanceBatch, &out.AdvanceBatch)
 	setUint(raw.MaxRootSpan, &out.MaxRootSpan)
 	setInt(raw.EnrichAttempts, &out.EnrichAttempts)
+	out.EnrichRetryBase = durationOr(raw.EnrichRetryBase, out.EnrichRetryBase)
 }
 
 func convertAPI(raw *rawAPI, out *APIConfig) {
 	out.QueryTimeout = durationOr(raw.QueryTimeout, out.QueryTimeout)
 	setInt(raw.FlagScanLimit, &out.FlagScanLimit)
+	setInt(raw.CommitRootLimit, &out.CommitRootLimit)
 	out.StreamCoalesce = durationOr(raw.StreamCoalesce, out.StreamCoalesce)
 	setInt(raw.StreamMaxClients, &out.StreamMaxClients)
 }

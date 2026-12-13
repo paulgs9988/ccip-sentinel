@@ -13,6 +13,7 @@ import (
 const (
 	defaultQueryTimeout     = 5 * time.Second
 	defaultFlagScanLimit    = 10_000
+	defaultCommitRootLimit  = 20
 	defaultStreamCoalesce   = 500 * time.Millisecond
 	defaultStreamMaxClients = 200
 	defaultStreamRetryAfter = 5
@@ -79,6 +80,7 @@ type MetaConfig struct {
 type Config struct {
 	QueryTimeout     time.Duration
 	FlagScanLimit    int
+	CommitRootLimit  int
 	StreamCoalesce   time.Duration
 	StreamMaxClients int
 	StreamRetryAfter int
@@ -102,6 +104,7 @@ func DefaultConfig() Config {
 	return Config{
 		QueryTimeout:     defaultQueryTimeout,
 		FlagScanLimit:    defaultFlagScanLimit,
+		CommitRootLimit:  defaultCommitRootLimit,
 		StreamCoalesce:   defaultStreamCoalesce,
 		StreamMaxClients: defaultStreamMaxClients,
 		StreamRetryAfter: defaultStreamRetryAfter,
@@ -121,6 +124,9 @@ func (c Config) Validate() error {
 	}
 	if c.FlagScanLimit <= 0 {
 		return fmt.Errorf("api: flag scan limit must be positive")
+	}
+	if c.CommitRootLimit <= 0 {
+		return fmt.Errorf("api: commit root limit must be positive")
 	}
 	if c.StreamCoalesce <= 0 {
 		return fmt.Errorf("api: stream coalesce duration must be positive")
@@ -207,6 +213,9 @@ func configWithDefaults(c Config) (Config, error) {
 	}
 	if c.FlagScanLimit == 0 {
 		c.FlagScanLimit = defaults.FlagScanLimit
+	}
+	if c.CommitRootLimit == 0 {
+		c.CommitRootLimit = defaults.CommitRootLimit
 	}
 	if c.StreamCoalesce == 0 {
 		c.StreamCoalesce = defaults.StreamCoalesce

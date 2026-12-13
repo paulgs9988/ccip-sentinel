@@ -146,6 +146,56 @@ true, '{}', $8, $8, $16)`, messageID, testSourceSelector.String(),
 	}
 }
 
+func TestMessageDetailCommitRootLimitKeepsNewestOfEachKind(t *testing.T) {
+	pool, _, server, clock := newMessageTestServerWithConfig(t, func(config *Config) {
+		config.CommitRootLimit = 1
+	})
+	ctx := context.Background()
+	messageID := fixedBytes(180)
+	onRamp := append(make([]byte, 19), byte(0x31))
+	offRamp := append(make([]byte, 19), byte(0x32))
+	_, err := pool.Exec(ctx, `INSERT INTO messages (
+message_id, state, version, source_selector, dest_selector, sequence_number,
+onramp, offramp, ordering_time, created_at, updated_at
+) VALUES ($1, 'orphaned', '1.6', $2::numeric, $3::numeric, 10, $4, $5, $6, $6, $6)`,
+		messageID, testSourceSelector.String(), testDestSelector.String(), onRamp, offRamp, clock.Now())
+	if err != nil {
+		t.Fatalf("insert message: %v", err)
+	}
+	for canonicalOffset, canonical := range []bool{true, false} {
+		for block := int64(10); block <= 11; block++ {
+			_, err = pool.Exec(ctx, `INSERT INTO commit_roots (
+chain_id, block_hash, log_index, root_index, block_number, block_time, tx_hash,
+offramp, dest_selector, source_selector, onramp, min_seq_nr, max_seq_nr,
+merkle_root, blessed, canonical, orphaned_at, final, observed_at, observed_source
+) VALUES (42161, $1, 0, 0, $2, $3, $4, $5, $6::numeric, $7::numeric,
+$8, 1, 20, $9, true, $10, CASE WHEN $10 THEN NULL ELSE $3::timestamptz END, false, $3, 'live')`,
+				fixedBytes(byte(int(block)+canonicalOffset*20)), block, clock.Now().Add(time.Duration(block)*time.Minute),
+				fixedBytes(byte(int(block)+40+canonicalOffset*20)), offRamp, testDestSelector.String(),
+				testSourceSelector.String(), onRamp, fixedBytes(byte(int(block)+80+canonicalOffset*20)), canonical)
+			if err != nil {
+				t.Fatalf("insert commit root: %v", err)
+			}
+		}
+	}
+	detail := getObject(t, server.Client(), server.URL+"/api/v1/messages/"+hexBytes(messageID), http.StatusOK)
+	var roots []map[string]any
+	for _, raw := range detail["events"].([]any) {
+		event := raw.(map[string]any)
+		if event["eventName"] == "CommitReportAccepted" {
+			roots = append(roots, event)
+		}
+	}
+	if len(roots) != 2 {
+		t.Fatalf("commit roots = %d, want newest canonical and orphaned: %#v", len(roots), roots)
+	}
+	for _, root := range roots {
+		if root["blockNumber"] != float64(11) {
+			t.Fatalf("commit root block = %#v, want newest block 11", root["blockNumber"])
+		}
+	}
+}
+
 func TestMessageDetailWithoutObservedSend(t *testing.T) {
 	pool, _, server, clock := newMessageTestServer(t)
 	ctx := context.Background()

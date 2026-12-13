@@ -138,6 +138,7 @@ type LifecycleConfig struct {
 	AdvanceBatch      int
 	MaxRootSpan       uint64
 	EnrichAttempts    int
+	EnrichRetryBase   time.Duration
 }
 
 type AlertConfig struct {
@@ -159,6 +160,7 @@ type AlertConfig struct {
 type APIConfig struct {
 	QueryTimeout     time.Duration
 	FlagScanLimit    int
+	CommitRootLimit  int
 	StreamCoalesce   time.Duration
 	StreamMaxClients int
 }
