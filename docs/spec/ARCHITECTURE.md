@@ -129,8 +129,11 @@ endpoints without a database and reports what it found (32.5). Every process ser
 
 With `http.staticDir` set, the `api` role also serves the dashboard from that directory. The dashboard's addresses
 are routes of a single-page application, so a request for a path that is not a file of the directory and does not
-begin with `/api/` is answered with `index.html`. The probes, `/metrics` and `/api/` are never shadowed by a file, a
-directory is never listed, and a file whose name begins with a dot is not served.
+begin with `/api/` is answered with `index.html`, unless the last segment of the path has a file extension: a missing
+asset is answered with status 404, because a page in place of a script hides a broken deployment. The probes,
+`/metrics` and every path that begins with `/api/` are never answered from the directory. A directory is never
+listed, a file whose name begins with a dot is not served, and neither is a file that a symbolic link places outside
+the directory.
 
 **Stopping.** SIGINT or SIGTERM ends `run`. One root context is cancelled; every role returns and is joined; the
 leases are released, so that another process takes over at once; the event streams of connected clients (28.6) are
