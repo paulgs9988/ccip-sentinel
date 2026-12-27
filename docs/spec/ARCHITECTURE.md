@@ -2764,9 +2764,14 @@ express: what the values mean, where they come from, and how the server behaves.
   that timeout as its statement timeout, so that the parts of a response agree with each other. Responses carry
   `Cache-Control: no-store` and `X-Request-Id`.
 - These conventions are those of the operations under `/api/v1`. `/healthz`, `/readyz` and `/metrics` are for probes
-  and scrapers: they take no parameters and ignore any they are given. The first two answer with a small JSON object
-  and `Cache-Control: no-store`; a readiness that fails is `503` with the same object, which says what is not ready.
-  `/metrics` is the Prometheus text format.
+  and scrapers: they take no parameters and ignore any they are given. They accept `GET` and `HEAD`, and answer any
+  other method with `405` and `Allow: GET, HEAD`. The first two answer with a small JSON object and
+  `Cache-Control: no-store`; a readiness that fails is `503` with the same object, which says what is not ready.
+  `/metrics` is the Prometheus text format. All three carry `X-Request-Id`.
+- Every response of the listener, whatever the path and the status, carries `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'` and `Referrer-Policy: no-referrer`. No
+  page can frame the dashboard or the API, and a browser takes each response for the type it declares. The service
+  sends no policy that restricts scripts or styles.
 
 **Paging.** A list that grows with what the chains hold is paged by an opaque cursor: messages, lanes,
 reorganisations, reconciliation runs and incidents. `limit` defaults to 50 and may not exceed 200. A list that the
@@ -3070,8 +3075,8 @@ are required unless a default is given.
 
 | Key | Meaning |
 |---|---|
-| `name` | Unique within the chain; the only thing by which the service refers to the provider (5.2). |
-| `url` or `urlEnv` | Exactly one. `url` is for keyless public endpoints. |
+| `name` | Unique within the chain. The service refers to the provider by this name, and shows the scheme and host of its URL beside it unless `hideHost` is set (5.2). |
+| `url` or `urlEnv` | Exactly one. `url` is for keyless public endpoints: it stands in the file, and `config check` prints it as it is written, path included. An endpoint whose URL carries a key, in its path or anywhere else, is given by `urlEnv`. |
 | `optional` | Only with `urlEnv`: the provider is left out when the variable is not set. Default: false, and an unset variable is an error. |
 | `hideHost` | The host name is a secret too (5.2). Default: false. |
 | `timeout`, `ratePerSecond`, `burst`, `maxConcurrency`, `maxBatch`, `maxRange`, `maxResponseBytes` | Override the `rpc` parameter of the same name for this provider. |
@@ -3120,7 +3125,9 @@ Validation reports every problem it finds, not the first.
 - A file holds one YAML document. Anchors, aliases and merge keys are refused: the format needs none of them.
 - A literal `url` has no fragment, and `hideHost` is accepted only next to `urlEnv`: a host that must stay out of
   logs cannot be written into the file (5.2).
-- A chain needs at least one provider that is not optional, or one optional provider whose variable is set.
+- A chain needs at least one provider that is not optional, or one optional provider whose variable is set. A chain
+  that ends up with a single provider is accepted, and `run` logs a warning that names the chain: with one provider,
+  every second read of section 8 goes to the provider that gave the first.
 - For every lane, `delayedAfter` is at least one minute and at most `stalledAfter`. `alert.delayedLookback` is longer
   than every `stalledAfter`, `alert.failedLookback` longer than `alert.failedAfter`, and `alert.commitLookback` longer
   than `alert.commitExecutionBudget`.
@@ -3258,8 +3265,11 @@ So that nobody reads more into a green run than it shows:
 ### 32.2 The simulator
 
 `internal/sim` drives the contracts: deploy, send, commit, execute, fail, retry, curse, reorganise. It signs nothing
-and holds no key. Transactions are sent from the development node's unlocked accounts, and the only nodes it will talk
-to are ones that report a development chain id listed in its configuration. `cmd/simulator` wraps it as a traffic
+and holds no key. Transactions are sent from the development node's unlocked accounts. Before it sends anything it
+checks each node twice: the node reports a chain id that the simulator's configuration lists, and the node answers
+`anvil_nodeInfo`, a method that only a development node has. It refuses the chain id of every network in the chain
+presets (section 29), whatever its configuration lists: a mistaken flag cannot point the simulator at a public
+network. `cmd/simulator` wraps it as a traffic
 generator for the demo stack: steady sends in both directions between two chains on 2.0 and on 1.6, executions after
 the source block is final, and, at configurable rates, failed executions that are retried later, messages that are
 never executed, reorganisations of the source chain above its final block, and a curse that is set and lifted.
