@@ -736,6 +736,9 @@ A stream halts for one of two reasons, and they end differently.
   must also be the chain the asked provider serves: the command asks the provider for the header at the height of the
   highest block at or below it that holds a canonical row in `raw_logs`, and refuses when the hashes differ, because
   what was derived at or below the block would then not stand; `chain inspect` names the highest block that passes.
+  A backfill worker may store a block between that question and the transaction, so the command reads the stored
+  block again inside the transaction, after the lease is revoked (from then on no holder can store anything before
+  the transaction ends), and refuses when it is not the block it compared.
   Naming it is the operator's statement that the chain up to and including it is still final: what was derived at or
   below it stands, and the chain continues as one followed for the first time from the next block. The recorded safe
   and finalized blocks are cleared until the next observation, so the first position that reaches the sink after a
