@@ -169,12 +169,13 @@ the evaluator never touches them), and through the API: a chain's `status` (`syn
 ### Reorganisations and final blocks
 
 A reorganisation above the finalized block is found at the next observation. In one transaction the engine marks the
-orphaned logs (not deleted: the record of the abandoned fork is kept), reverts the derived state, records a `reorgs` row
-and sets the cursor back; the range is then re-read. A reorganisation at or below the finalized block is different: the
-provider may be on another fork, the policy may be too optimistic, or the chain may really have replaced a final block.
-The engine asks a second provider that is current. If it agrees with the record, the first provider is distrusted and
-nothing halts. If it also contradicts the record, or none is left, no data is changed: the stream halts with `halt_kind
-= 'finality_violation'`, the chain is `halted`, and `reorg_beyond_finality` opens. Nothing retries; an operator decides
+orphaned logs (not deleted: the record of the abandoned fork is kept), reverts the derived state, records a `reorgs`
+row and sets the cursor back; the range is then re-read. A reorganisation at or below the finalized block is different:
+the provider may be on another fork, the policy may be too optimistic, or the chain may really have replaced a final
+block. The engine asks a second provider that is current. If it agrees with the record, the first provider is
+distrusted (a warning in the log, and the counter `sentinel_rpc_provider_distrusted_total`) and nothing halts. If it
+also contradicts the record, or none is left, no data is changed: the stream halts with `halt_kind =
+'finality_violation'`, the chain is `halted`, and `reorg_beyond_finality` opens. Nothing retries; an operator decides
 ([7.4](spec/ARCHITECTURE.md#74-rollback), [7.7](spec/ARCHITECTURE.md#77-status-halting-and-resuming)).
 
 ### A crash in the middle of a write

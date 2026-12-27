@@ -111,11 +111,13 @@ goes to A, which shows the invented log again. That read equals the store, so th
 provider, and marks the range as checked. A third independent provider gives the second read somewhere else to go. A
 second provider therefore protects against one that leaves logs out, not against one that consistently adds them.
 
-What the operator sees when this happens: no log line and no incident. The run is recorded as a `match`, B's circuit
-opens, and `/api/v1/providers` shows B with the error kind `inconsistent`; the circuit closes again later, so the
-distrust is not permanent. A provider that is distrusted with nothing else wrong is the sign to look for. With a third,
-independent provider C the second read goes to C: B and C agree, the invented log is taken out of the record, the run
-is recorded as `repaired` and a `reconciliation_mismatch` incident opens.
+What the operator sees when this happens: no incident. The run is recorded as a `match`, B's circuit opens, the log
+holds a warning that names the chain, the provider and the reason, the counter
+`sentinel_rpc_provider_distrusted_total` moves for B (the providers dashboard has a panel for it), and
+`/api/v1/providers` shows B with the error kind `inconsistent`; the circuit closes again later, so the distrust is not
+permanent. A provider that is distrusted with nothing else wrong is the sign to look for. With a third, independent
+provider C the second read goes to C: B and C agree, the invented log is taken out of the record, the run is recorded
+as `repaired` and a `reconciliation_mismatch` incident opens.
 
 ### 4.2 Database
 
