@@ -1,6 +1,7 @@
 package config
 
 import (
+	"slices"
 	"time"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
@@ -119,4 +120,14 @@ var presets = map[string]preset{
 		PollInterval: 2 * time.Second, LiveLagBlocks: 60, HeadStallAfter: 2 * time.Minute,
 		ExpectedFinality: 10 * time.Second,
 	},
+}
+
+// PresetChainIDs returns every chain id reserved by a built-in network preset.
+func PresetChainIDs() []uint64 {
+	result := make([]uint64, 0, len(presets))
+	for _, configured := range presets {
+		result = append(result, uint64(configured.ChainID))
+	}
+	slices.Sort(result)
+	return result
 }

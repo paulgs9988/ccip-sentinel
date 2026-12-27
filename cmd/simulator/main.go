@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/ccip"
+	"github.com/paulgs9988/ccip-sentinel/internal/config"
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
 	"github.com/paulgs9988/ccip-sentinel/internal/sim"
 )
@@ -81,13 +82,14 @@ func run(ctx context.Context, options options, clock core.Clock) error {
 	}
 	// #nosec G115 -- both durations are positive, so their quotient is non-negative.
 	configured.CurseMinTicks = uint64(minimumTicks)
-	// #nosec G404 -- the simulator requires reproducible, seeded traffic rather than cryptographic randomness.
-	a, err := sim.NewClient(options.nodeA, []uint64{options.chainA}, clock, rand.New(rand.NewPCG(options.seed, 1)))
+	presetChainIDs := config.PresetChainIDs()
+	aRandom := rand.New(rand.NewPCG(options.seed, 1)) // #nosec G404 -- reproducible simulator traffic.
+	a, err := sim.NewClient(options.nodeA, []uint64{options.chainA}, clock, aRandom, presetChainIDs)
 	if err != nil {
 		return err
 	}
-	// #nosec G404 -- the simulator requires reproducible, seeded traffic rather than cryptographic randomness.
-	b, err := sim.NewClient(options.nodeB, []uint64{options.chainB}, clock, rand.New(rand.NewPCG(options.seed, 2)))
+	bRandom := rand.New(rand.NewPCG(options.seed, 2)) // #nosec G404 -- reproducible simulator traffic.
+	b, err := sim.NewClient(options.nodeB, []uint64{options.chainB}, clock, bRandom, presetChainIDs)
 	if err != nil {
 		return err
 	}

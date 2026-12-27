@@ -110,6 +110,8 @@ func attachmentServer(t *testing.T, result func(string, json.RawMessage) any) *h
 		switch request.Method {
 		case "eth_chainId":
 			value = "0x7a69"
+		case "anvil_nodeInfo":
+			value = map[string]any{"currentBlockNumber": "0x0"}
 		case "eth_accounts":
 			value = []string{"0x0000000000000000000000000000000000000001"}
 		default:

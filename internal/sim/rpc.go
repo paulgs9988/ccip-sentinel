@@ -16,11 +16,13 @@ import (
 
 // Client is a guarded JSON-RPC connection to one local development node.
 type Client struct {
-	url     string
-	allowed map[uint64]struct{}
-	clock   core.Clock
-	random  *rand.Rand
-	http    *http.Client
+	url               string
+	allowed           map[uint64]struct{}
+	forbidden         map[uint64]struct{}
+	presetIDsSupplied bool
+	clock             core.Clock
+	random            *rand.Rand
+	http              *http.Client
 
 	mu      sync.Mutex
 	nextID  uint64
@@ -30,7 +32,13 @@ type Client struct {
 
 // NewClient constructs a client. The chain id is deliberately checked before
 // every transaction and every call that changes the state of a development node.
-func NewClient(url string, developmentChainIDs []uint64, clock core.Clock, random *rand.Rand) (*Client, error) {
+func NewClient(
+	url string,
+	developmentChainIDs []uint64,
+	clock core.Clock,
+	random *rand.Rand,
+	presetChainIDs ...[]uint64,
+) (*Client, error) {
 	if url == "" {
 		return nil, errors.New("sim: node URL is empty")
 	}
@@ -44,7 +52,17 @@ func NewClient(url string, developmentChainIDs []uint64, clock core.Clock, rando
 	for _, id := range developmentChainIDs {
 		allowed[id] = struct{}{}
 	}
-	return &Client{url: url, allowed: allowed, clock: clock, random: random, http: &http.Client{}}, nil
+	forbidden := make(map[uint64]struct{})
+	if len(presetChainIDs) > 1 {
+		return nil, errors.New("sim: preset chain ids must be supplied once")
+	}
+	if len(presetChainIDs) == 1 {
+		for _, id := range presetChainIDs[0] {
+			forbidden[id] = struct{}{}
+		}
+	}
+	return &Client{url: url, allowed: allowed, forbidden: forbidden,
+		presetIDsSupplied: len(presetChainIDs) == 1, clock: clock, random: random, http: &http.Client{}}, nil
 }
 
 type rpcRequest struct {
@@ -128,7 +146,17 @@ func (c *Client) guard(ctx context.Context) error {
 		return fmt.Errorf("sim: eth_chainId: %w", err)
 	}
 	if _, ok := c.allowed[chainID]; !ok {
-		return fmt.Errorf("sim: refusing write to chain id %d: not in caller's development chain ids", chainID)
+		return fmt.Errorf("sim: configured chain id check failed: node reports %d", chainID)
+	}
+	var nodeInfo json.RawMessage
+	if err := c.rpc(ctx, "anvil_nodeInfo", []any{}, &nodeInfo); err != nil {
+		return fmt.Errorf("sim: development-node check failed: anvil_nodeInfo: %w", err)
+	}
+	if !c.presetIDsSupplied && chainID != 31337 && chainID != 31338 {
+		return fmt.Errorf("sim: preset chain id check failed: no preset ids supplied for chain id %d", chainID)
+	}
+	if _, forbidden := c.forbidden[chainID]; forbidden {
+		return fmt.Errorf("sim: preset chain id check failed: refusing write to chain id %d", chainID)
 	}
 	c.mu.Lock()
 	c.chainID = chainID

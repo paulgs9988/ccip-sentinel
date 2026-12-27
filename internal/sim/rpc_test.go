@@ -51,6 +51,78 @@ func TestGuardRefusesUnknownChainBeforeTransaction(t *testing.T) {
 	}
 }
 
+func TestGuardChecksDevelopmentNodeAndPresetBeforeAnyWrite(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		chainID    string
+		allowed    []uint64
+		presets    []uint64
+		anvilError bool
+		wantError  string
+	}{
+		{name: "anvil method absent", chainID: "0x7a69", allowed: []uint64{31337},
+			presets: []uint64{1}, anvilError: true, wantError: "development-node check failed"},
+		{name: "preset chain id", chainID: "0x1", allowed: []uint64{1},
+			presets: []uint64{1}, wantError: "preset chain id check failed"},
+		{name: "chain id not configured", chainID: "0x7a6a", allowed: []uint64{31337},
+			presets: []uint64{1}, wantError: "configured chain id check failed"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			var methods []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					ID     uint64 `json:"id"`
+					Method string `json:"method"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Errorf("decode request: %v", err)
+					return
+				}
+				mu.Lock()
+				methods = append(methods, request.Method)
+				mu.Unlock()
+				response := map[string]any{"jsonrpc": "2.0", "id": request.ID}
+				switch request.Method {
+				case "eth_chainId":
+					response["result"] = test.chainID
+				case "anvil_nodeInfo":
+					if test.anvilError {
+						response["error"] = map[string]any{"code": -32601, "message": "method not found"}
+					} else {
+						response["result"] = map[string]any{"currentBlockNumber": "0x0"}
+					}
+				default:
+					response["result"] = nil
+				}
+				_ = json.NewEncoder(w).Encode(response)
+			}))
+			t.Cleanup(server.Close)
+			// #nosec G404 -- this test requires a deterministic source.
+			client, err := sim.NewClient(server.URL, test.allowed, core.SystemClock{},
+				rand.New(rand.NewPCG(11, 12)), test.presets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.Deploy(t.Context(), sim.LocalASelector, sim.LocalBSelector)
+			if err == nil || !strings.Contains(err.Error(), test.wantError) {
+				t.Fatalf("Deploy error = %v, want %q", err, test.wantError)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, method := range methods {
+				if method == "eth_sendTransaction" || strings.HasPrefix(method, "anvil_mine") ||
+					strings.HasPrefix(method, "anvil_reorg") || strings.HasPrefix(method, "evm_") {
+					t.Fatalf("guard failure sent write %q; methods = %v", method, methods)
+				}
+			}
+		})
+	}
+}
+
 func TestRPCRejectsNonOKHTTPStatus(t *testing.T) {
 	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -115,6 +187,8 @@ func TestReceiptWaitHasInjectedClockBoundAndDoesNotReplayPendingCall(t *testing.
 		switch request.Method {
 		case "eth_chainId":
 			result = "0x7a69"
+		case "anvil_nodeInfo":
+			result = map[string]any{"currentBlockNumber": "0x0"}
 		case "eth_accounts":
 			result = []string{"0x0000000000000000000000000000000000000001"}
 		case "eth_sendTransaction":
@@ -180,6 +254,8 @@ func TestGuardRechecksChainBeforeEveryNodeWrite(t *testing.T) {
 			} else {
 				result = "0x1"
 			}
+		case "anvil_nodeInfo":
+			result = map[string]any{"currentBlockNumber": "0x0"}
 		case "eth_accounts":
 			result = []string{"0x0000000000000000000000000000000000000001"}
 		case "anvil_mine":
