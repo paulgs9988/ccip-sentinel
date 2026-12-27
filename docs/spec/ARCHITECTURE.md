@@ -85,23 +85,27 @@ restarted without losing or duplicating state.
 | `cmd/sentinel/` | The single binary. Wiring only: flags, configuration, start and stop. |
 | `cmd/simulator/` | Traffic generator for the local demonstration stack (32.2). |
 | `internal/core/` | The contract: domain types, interfaces between packages, the error taxonomy. Imports only the standard library and pgx types. |
-| `internal/store/` | Connection pool, transaction helper, PostgreSQL error classification. `internal/store/migrate` is the migration runner. |
+| `internal/store/` | Connection pool, transaction helper, PostgreSQL error classification. `internal/store/migrate` is the migration runner; it creates and owns the table `schema_migrations`. |
 | `internal/rpc/` | JSON-RPC client and the provider pool (section 5). Implements `core.ChainClient`, `core.Pinner`, `core.ProviderReporter`. Owns table `provider_status`. |
 | `internal/chain/` | Finality policy, chain observation, the stored block window (section 6). Implements `core.ChainView`, `core.BlockWindow`, `core.BlockWindowWriter`. Owns tables `chains`, `blocks`, `chain_state`. |
 | `internal/ingest/` | The ingestion engine, the finality reconciler and the resume operation (sections 7 and 8). Owns tables `raw_logs`, `ingest_cursors`, `reorgs`, `reconciliation_runs`. |
 | `internal/coord/` | Leases with fencing tokens and the transactional outbox (section 9). Implements `core.LeaseManager`, `core.Outbox`. Owns tables `leases`, `outbox`. |
 | `internal/incident/` | Incident store. Implements `core.IncidentStore`. Owns table `incidents`. |
 | `internal/maintenance/` | The retention job (9.4). Owns no table; calls the owning packages. |
-| `internal/testkit/` | Test support: fake clock, scripted fake chain, per-test database. `internal/testkit/rpcserver` serves the fake chain over JSON-RPC; `internal/testkit/faultproxy` is a TCP proxy that can cut connections. Never imported by non-test code. |
+| `internal/testkit/` | Test support: fake clock, scripted fake chain, per-test database. `internal/testkit/rpcserver` serves the fake chain over JSON-RPC; `internal/testkit/faultproxy` is a TCP proxy that can cut connections. Imported only by test files, by the suites under `test/` and by the benchmark (section 33); never by the binary. |
 | `internal/ccip/` | Decoding of CCIP events and of the view calls the registry makes (section 20). Pure functions that import only `core`. `internal/ccip/synth` builds synthetic events for tests and the benchmark. |
 | `internal/registry/` | Contract discovery and lane status (section 21). Owns tables `contracts`, `lane_contracts`. |
 | `internal/lifecycle/` | The message projector: implements `core.LogSink` (section 22), the fold, execution details (section 27), retention of its own rows. Owns tables `message_sends`, `message_executions`, `commit_roots`, `messages`, `lanes`, `decode_failures`. |
-| `internal/alert/` | The evaluator and alert delivery (sections 25 and 26). Owns no table: it uses incidents and the outbox through `core`. |
-| `internal/api/` | The HTTP API and the event stream (section 28). Reads every table, writes none. |
+| `internal/alert/` | The evaluator (section 25); `internal/alert/delivery` sends alerts to their channels (section 26). They own no table: they use incidents and the outbox through `core`. |
+| `internal/api/` | The HTTP API and the event stream (section 28). Reads tables that other packages own, writes none. |
 | `internal/config/` | The configuration file and the chain presets (section 29). The only package that reads the environment. |
-| `internal/sim/` | Drives the simulator contracts (32.2). Imported only by `cmd/simulator` and by tests. |
+| `internal/buildinfo/` | Version, commit and build date of the binary, set when it is built; the `sentinel_build_info` metric. |
+| `internal/sim/` | Drives the simulator contracts (32.2). `internal/sim/artifacts` embeds their compiled form, and `internal/sim/artifacts/gen` writes it (`make sim-artifacts`). Imported only by `cmd/simulator` and by tests. |
 | `contracts/` | Foundry project with the simulator contracts (32.1). |
 | `bench/` | The benchmark and the generator of its report (section 33). |
+| `test/` | Suites that run the built binary from outside: `test/integration` against the scripted chain (`make integration`; the reliability tests of 32.4), `test/e2e` on development chains (`make e2e`; 32.3). |
+| `fixtures/golden/` | Logs returned by public nodes, with decodes made by an independent tool, that the decoders are tested against (section 20). |
+| `tools/` | `tools/demo` runs the local demonstration without containers (`make demo`); `tools/fixtures` holds the scripts that build and verify the golden fixtures. |
 | `config/` | Example configuration files. |
 | `db/migrations/` | Forward-only SQL migrations, embedded into the binary by `db/embed.go`. |
 | `api/openapi.yaml` | The HTTP API. Server and client types are generated from it. |
