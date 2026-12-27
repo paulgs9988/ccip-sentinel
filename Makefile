@@ -31,6 +31,12 @@ SENTINEL_TEST_DATABASE_URL ?= postgres://sentinel:sentinel@127.0.0.1:55432/senti
 export SENTINEL_TEST_DATABASE_URL
 export SENTINEL_TEST_REQUIRE_DB := 1
 
+# The benchmark needs a PostgreSQL with durable settings. `make bench-db-up` starts one in Docker with the server's
+# default settings and a volume of its own; its password is a local one for a server on the loopback interface.
+BENCH_DATABASE_URL ?= postgres://sentinel:sentinel-bench@127.0.0.1:55433/sentinel?sslmode=disable
+export BENCH_DATABASE_URL
+BENCH_ARGS ?=
+
 # The full-stack suites carry a build tag each, so that `make test` does not
 # run them; vet and lint see them all the same.
 SUITE_TAGS := integration,e2e
@@ -39,7 +45,7 @@ FORGE ?= forge
 
 .PHONY: help build fmt fmt-check vet lint test verify web-install web-verify verify-all security migrate test-db-up test-db-down docker-build up down clean
 .PHONY: integration e2e contracts-build contracts-test contracts-fmt-check bench bench-report generate generate-check live-check sim-artifacts sim-artifacts-check
-.PHONY: demo
+.PHONY: demo bench-db-up bench-db-down
 
 help: ## List available targets.
 	@awk 'BEGIN {FS = ":.*## "; printf "Usage: make <target>\n\nTargets:\n"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -106,7 +112,7 @@ demo: build ## Run the service on two local chains with simulated traffic and se
 	GO='$(GO)' DEMO_POSTGRES_URL='$(DATABASE_URL)' tools/demo/local.sh
 
 bench: build ## Run the benchmark on an idle machine; writes raw results to bench/results/.
-	$(GO) run ./bench/cmd/bench -binary $(CURDIR)/bin/sentinel -out bench/results
+	$(GO) run ./bench/cmd/bench -binary $(CURDIR)/bin/sentinel -out bench/results $(BENCH_ARGS)
 
 bench-report: ## Render docs/benchmarks.md from the raw results and nothing else.
 	$(GO) run ./bench/cmd/report -in bench/results -out docs/benchmarks.md
@@ -139,6 +145,19 @@ test-db-up: ## Start the isolated PostgreSQL 17 test database when absent.
 
 test-db-down: ## Remove the isolated PostgreSQL test database.
 	@docker rm -f sentinel-test-pg >/dev/null 2>&1 || true
+
+bench-db-up: ## Start a PostgreSQL 17 with durable settings for the benchmark when absent.
+	@if docker container inspect sentinel-bench-pg >/dev/null 2>&1; then \
+		test "$$(docker inspect -f '{{.State.Running}}' sentinel-bench-pg)" = true || docker start sentinel-bench-pg >/dev/null; \
+	else \
+		docker run -d --name sentinel-bench-pg -v sentinel-bench-data:/var/lib/postgresql/data -p 127.0.0.1:55433:5432 \
+			-e POSTGRES_USER=sentinel -e POSTGRES_PASSWORD=sentinel-bench -e POSTGRES_DB=sentinel \
+			postgres:17-alpine >/dev/null; \
+	fi
+
+bench-db-down: ## Remove the benchmark database and its volume.
+	@docker rm -f sentinel-bench-pg >/dev/null 2>&1 || true
+	@docker volume rm sentinel-bench-data >/dev/null 2>&1 || true
 
 docker-build: ## Build the production container image.
 	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg BUILD_DATE=$(BUILD_DATE) -t ccip-sentinel:local .
