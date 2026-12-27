@@ -389,6 +389,8 @@ web/             the React dashboard
 
 - [Message lifecycle](docs/message-lifecycle.md): states, evidence, transitions, lateness flags.
 - [Failure scenarios](docs/failure-scenarios.md): what can go wrong and what the service does.
+- [Architecture map](docs/architecture.md): the parts, the packages, where each pattern is implemented.
+- [Database](docs/database.md): every table, its keys, its indexes, who writes and reads it.
 - [Architecture specification](docs/spec/ARCHITECTURE.md): the complete design.
 - [Decision records](docs/adr/README.md).
 - [Protocol research notes](docs/research/), with sources.
