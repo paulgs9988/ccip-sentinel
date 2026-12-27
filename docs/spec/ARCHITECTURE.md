@@ -3321,7 +3321,8 @@ API only. Mining is under the test's control, so every scenario is deterministic
 ### 32.4 Reliability tests
 
 `make integration` runs the failure scenarios as black-box tests of the real binary against the scripted chain
-(`internal/testkit/rpcserver`), with fault proxies in front of the chain and of the database. `internal/ccip/synth`
+(`internal/testkit/rpcserver`), which injects the provider faults itself, with a fault proxy in front of the
+database. `internal/ccip/synth`
 produces the logs: synthetic events with valid encodings, used by these tests, by the benchmark and by nothing in
 production. Each scenario ends with the same assertion, the one that matters: when the dust has settled, every
 message's summary equals the fold of the events the scripted chain holds as canonical, no event is missing, and none

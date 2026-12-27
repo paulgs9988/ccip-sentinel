@@ -277,6 +277,7 @@ under test, not merged. "Planned" means not started or not yet verified.
 |---|---|---|
 | The service | `sentinel run` starts the `indexer`, `alerts` and `api` roles, together or in separate processes: one lease per chain, so that two processes never ingest the same chain; start-up checks of the schema version and of each chain's stored identity and finality; a failed role is restarted without stopping the others; SIGINT or SIGTERM stops it cleanly. Also `sentinel migrate`, `config check` and `decode retry` | `cmd/sentinel` |
 | Integration suite | The built binary against a scripted chain and PostgreSQL: a killed process is continued without a duplicate, two processes ingest each chain once, a stopping process hands its leases over, a reorganised send becomes `orphaned`, a late message raises an alert at a webhook, a failing chain does not stop another | `test/integration` |
+| Fault-injection suite | Faults injected into the built binary while it follows scripted chains: repeated and out-of-order events, a process killed at seeded points of ingestion, provider timeouts, rate limits and changing range limits, one chain unavailable while the other advances, reorganisations above finality and a replaced final block that halts the chain, database connections cut inside a transaction and an outage, two processes on the same chains, restarts after every stage of a message, and 5,000 events with the faults mixed in. Every scenario ends by comparing the API's answers and the stored rows with a model of the script | `test/integration/reliability` |
 | Chain access | JSON-RPC client and provider pool: token-bucket rate limits, retries with backoff and jitter, circuit breakers, sticky pinning, per-provider history floors | `internal/rpc` |
 | Following a chain | Finality policy per chain (finality tag or depth), block window, detection of reorganisations | `internal/chain` |
 | Ingestion | Range reads anchored to block hashes; logs, derived state and cursor in one transaction; rollback above the finalized block; halt on a finality violation | `internal/ingest` |
@@ -302,8 +303,8 @@ under test, not merged. "Planned" means not started or not yet verified.
 
 ### Planned
 
-- A wider fault-injection suite for the built binary: provider faults, a database outage, deep reorganisations, each
-  with its recovery. The integration suite above covers kills, lease hand-over and one reorganisation.
+- The rest of the fault-injection suite: overlapping back-fill and live ranges, and an operator's rewind. Its run
+  with 100,000 events exists as an opt-in test (`SENTINEL_TEST_PLANS=1`) and has not been run yet.
 - A benchmark with its raw results committed.
 - The whole service run against a live network. `sentinel live-check` has read both networks of the example
   configuration ([record](docs/live-check.md)); `sentinel run` has not yet followed one.
@@ -322,7 +323,7 @@ make test-db-up       # PostgreSQL 17 for the tests, in memory, on 127.0.0.1:554
 make verify           # format check, vet, lint, build, package tests with the race detector
 make web-verify       # dashboard: generated API types, lint, type check, tests, build
 make contracts-test   # Foundry tests of the harness contracts
-make integration      # the built binary against a scripted chain and PostgreSQL
+make integration      # the built binary against scripted chains and PostgreSQL, with injected faults
 make e2e              # the simulator's scenarios on two local development chains
 ```
 
@@ -367,7 +368,7 @@ docs/adr/        architectural decision records
 docs/research/   notes on the protocol, with their sources
 fixtures/golden/ real CCIP transactions used as decoder fixtures
 internal/        the Go packages listed under Status
-test/            integration suite of the built binary, end-to-end scenarios of the simulator
+test/            integration and fault-injection suites of the built binary, end-to-end scenarios of the simulator
 tools/demo/      the local demo behind `make demo`
 tools/fixtures/  scripts that build and verify the fixtures
 web/             the React dashboard

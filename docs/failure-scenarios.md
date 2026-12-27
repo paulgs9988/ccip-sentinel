@@ -254,7 +254,7 @@ lost lease is started again by the binary after a growing pause, and counted in 
 The tests below exist in the tree and each was opened to confirm it exercises the behaviour. Most run at package
 level: each package against PostgreSQL, a scripted chain, or local development chains. The last rows are from the
 integration suite (`test/integration`, `make integration`), which starts the built binary against a scripted chain and
-PostgreSQL. A wider suite that injects provider and database faults into the built binary is planned.
+PostgreSQL. The fault-injection suite beside it, run by the same target, has its own table below.
 
 | Scenario | Test (file and function) | What it shows |
 |---|---|---|
@@ -293,7 +293,35 @@ PostgreSQL. A wider suite that injects provider and database faults into the bui
 | Late message to alert (built binary) | `test/integration/boot/boot_test.go` `TestEvaluatorAndDeliverySendAlert` | A `messages_delayed` alert reaches a webhook; the test moves the stored readiness time back to pass the threshold |
 | Schema changes under a running process (built binary) | `test/integration/boot/boot_test.go` `TestReadinessTurnsUnavailableWhenSchemaChanges` | Readiness turns unavailable |
 
-Scenarios with no automated test yet: a panic that ends the process; a real database outage or failover (the tests above
-inject errors, they do not stop PostgreSQL); a dead alert endpoint exercised through the running service; the operator
-commands `chain inspect`, `chain resume` and `decode retry`; `finality_stalled` and `head_stalled` against a live
-chain.
+### Faults injected into the built binary
+
+`test/integration/reliability` starts the built binary against scripted chains and PostgreSQL
+([32.4](spec/ARCHITECTURE.md#324-reliability-tests)). Provider faults come from the scripted RPC servers themselves
+(answers held back, HTTP errors, repeated logs, range limits that change); database faults from a proxy in front of
+PostgreSQL that cuts connections and refuses new ones; the process is killed, stopped and resumed with signals. Every
+scenario ends with the same closing check. A model of the script folds the events the scripted chains hold as
+canonical, by rules written for the test,
+and the result is compared with what the service says and stores: the API's message list, every message's detail and
+timeline, and the rows of `raw_logs` and of the event tables. Nothing may be missing and nothing may be there twice.
+For the script in which a final block is replaced, the check is the halt, its reason, and that every stored row is
+what it was before. The check has tests of its own, which hand it wrong records and expect each to be refused.
+
+| Scenario of the specification | Tests in `test/integration/reliability` |
+|---|---|
+| Duplicate events | `TestScenarioDuplicateEventsProviderReturnsRepeatedLogAndRange`; `TestScenarioDuplicateEventsStoredLogWrittenAgainAfterForkReturns`; `TestScenarioDuplicateEventsRestartReReadsRange` |
+| Out-of-order events | `TestScenarioOutOfOrderEventsCommitAndExecutionReadableBeforeSend`; `TestScenarioOutOfOrderEventsCommitAndExecutionWithoutStoredSend`; `TestScenarioOutOfOrderEventsChainsStartedInEitherOrder` |
+| Worker crash | `TestScenarioWorkerCrashAtSeededIngestionPoints`: killed inside the write transaction, during a rollback, between two ranges, and with an answer held |
+| RPC timeouts and rate limits | `TestScenarioRPCTimeoutRateLimitsAndChangingRangeLimit` |
+| Chain unavailable | `TestScenarioChainUnavailableWhileOtherChainAdvancesThenRecovers` |
+| Source reorganisation | `TestScenarioSourceReorganisationAtSeededDepthsAboveFinality`; `TestScenarioSourceReorganisationRemovesSendWithoutReplacement`; `TestScenarioSourceReorganisationReplacedFinalBlockHaltsWithoutChangingRows`; on the destination chain `TestScenarioDestinationReorganisationRemovesExecutionThenExecutesAgain` and `TestScenarioDestinationReorganisationRemovesCommitRoot` |
+| Database interruption | `TestScenarioDatabaseInterruptionMidTransactionAndOutage` |
+| Concurrent processing | `TestScenarioConcurrentProcessingForWholeScript`; `TestScenarioConcurrentProcessingStoppedBeyondExpiryWritesNothingAfterTakeover`; `TestScenarioConcurrentProcessingRevokedLeaseRefusesTheWriteInFlight` |
+| Restart and recovery | `TestScenarioRestartRecoveryAfterEveryMessageStage` |
+| High volume | `TestScenarioHighVolumeMixedFaults5000Events`; `TestScenarioHighVolumeMixedFaults100000Events`, which is opt-in (`SENTINEL_TEST_PLANS=1`) and has not been run yet |
+
+Not in the suite yet: overlapping backfill and live ranges, and an operator's rewind.
+
+Scenarios with no automated test yet: a panic that ends the process; a database failover (the tests above inject
+errors, cut connections and make the database unreachable through a proxy; none stops or replaces PostgreSQL); a dead
+alert endpoint exercised through the running service; the operator commands `chain inspect`, `chain resume` and
+`decode retry`; `finality_stalled` and `head_stalled` against a live chain.
