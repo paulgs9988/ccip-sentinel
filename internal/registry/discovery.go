@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
 
 	"github.com/paulgs9988/ccip-sentinel/internal/ccip"
 	"github.com/paulgs9988/ccip-sentinel/internal/core"
@@ -12,11 +14,138 @@ import (
 )
 
 type discoveryResult struct {
-	block      core.Header
-	routerType *string
-	armProxy   *core.Address
-	contracts  map[core.Address]contractRecord
-	pairs      map[pairKey]pairRecord
+	block       core.Header
+	routerType  *string
+	armProxy    *core.Address
+	routerPairs int
+	contracts   map[core.Address]contractRecord
+	pairs       map[pairKey]pairRecord
+}
+
+// Discovery is the result of reading Router discovery without storing it.
+type Discovery struct {
+	// Block is the latest block at which every discovery call was made.
+	Block core.Header
+	// RouterType is the Router's decoded typeAndVersion value.
+	RouterType string
+	// RouterLanes is the number of resolved lane and ramp-role pairs named by the Router.
+	RouterLanes int
+	// Contracts contains the discovered ramps in ascending address order.
+	Contracts []DiscoveredContract
+}
+
+// DiscoveredContract describes one ramp found while reading Router discovery.
+type DiscoveredContract struct {
+	// Role is the single resolved role used for the contract.
+	Role Role
+	// Address is the ramp contract address.
+	Address core.Address
+	// Remotes contains the remote selectors for this role in ascending order.
+	Remotes []core.ChainSelector
+	// TypeAndVersion is the ramp's decoded typeAndVersion value, or empty when unreadable.
+	TypeAndVersion string
+	// Family is the protocol message version identified for the ramp.
+	Family core.MessageVersion
+	// Supported reports whether the service reads this ramp family.
+	Supported bool
+	// Reason explains why an unsupported ramp is not read.
+	Reason string
+}
+
+// DiscoveryError reports how far a discovery read progressed and wraps its cause.
+type DiscoveryError struct {
+	// LanesExamined is the number of Router lane selectors whose OnRamp was read.
+	LanesExamined int
+	// LanesNamed is the total number of Router lane selectors to examine.
+	LanesNamed int
+	// ContractsInspected is the number of named contracts whose metadata was read.
+	ContractsInspected int
+	// ContractsFound is the total number of named contracts to inspect.
+	ContractsFound int
+	// Cause is the error that stopped discovery.
+	Cause error
+}
+
+// Error returns the underlying discovery failure without adding presentation text.
+func (e *DiscoveryError) Error() string { return e.Cause.Error() }
+
+// Unwrap exposes the underlying discovery failure.
+func (e *DiscoveryError) Unwrap() error { return e.Cause }
+
+type discoveryReadOptions struct {
+	fixed   map[core.Address]contractRecord
+	readARM bool
+}
+
+type discoveryProgress struct {
+	lanesExamined      int
+	lanesNamed         int
+	contractsInspected int
+	contractsFound     int
+}
+
+// ReadDiscovery reads Router discovery steps 1 through 6 without storing the result.
+func ReadDiscovery(
+	ctx context.Context,
+	client core.ChainClient,
+	logger *slog.Logger,
+	cfg ChainConfig,
+) (Discovery, error) {
+	var err error
+	cfg, err = cfg.withDefaults()
+	if err != nil {
+		return Discovery{}, err
+	}
+	if client == nil || logger == nil {
+		return Discovery{}, fmt.Errorf("registry: client and logger are required")
+	}
+	if client.ChainID() != cfg.ChainID {
+		return Discovery{}, core.E(core.KindFatal, "registry.discover", core.ErrChainMismatch)
+	}
+	r := &Registry{cfg: cfg, logger: logger}
+	progress := discoveryProgress{}
+	result, err := r.readDiscoveryFrom(ctx, client, discoveryReadOptions{
+		fixed: map[core.Address]contractRecord{}, readARM: false,
+	}, &progress)
+	if err != nil {
+		return Discovery{}, &DiscoveryError{
+			LanesExamined: progress.lanesExamined, LanesNamed: progress.lanesNamed,
+			ContractsInspected: progress.contractsInspected, ContractsFound: progress.contractsFound,
+			Cause: err,
+		}
+	}
+	discovery := Discovery{
+		Block: result.block, RouterLanes: result.routerPairs,
+		Contracts: make([]DiscoveredContract, 0, len(result.contracts)),
+	}
+	if result.routerType != nil {
+		discovery.RouterType = *result.routerType
+	}
+	addresses := make([]core.Address, 0, len(result.contracts))
+	for address := range result.contracts {
+		addresses = append(addresses, address)
+	}
+	slices.SortFunc(addresses, func(a, b core.Address) int { return strings.Compare(a.Hex(), b.Hex()) })
+	for _, address := range addresses {
+		contract := result.contracts[address]
+		remotes := make([]core.ChainSelector, 0)
+		for key := range result.pairs {
+			if key.address == address && key.role == contract.role {
+				remotes = append(remotes, key.remote)
+			}
+		}
+		slices.Sort(remotes)
+		typeAndVersion := ""
+		if contract.typeAndVersion != nil {
+			typeAndVersion = *contract.typeAndVersion
+		}
+		discovery.Contracts = append(discovery.Contracts, DiscoveredContract{
+			Role: contract.role, Address: address, Remotes: remotes,
+			TypeAndVersion: typeAndVersion, Family: contract.family,
+			Supported: contract.supported, Reason: contract.reason,
+		})
+	}
+	return discovery, nil
 }
 
 // Discover reads and atomically stores one latest-block Router discovery.
@@ -61,6 +190,15 @@ func (r *Registry) readDiscovery(ctx context.Context) (discoveryResult, error) {
 	if client.ChainID() != r.cfg.ChainID {
 		return discoveryResult{}, core.E(core.KindFatal, "registry.discover", core.ErrChainMismatch)
 	}
+	return r.readDiscoveryFrom(ctx, client, discoveryReadOptions{readARM: true}, nil)
+}
+
+func (r *Registry) readDiscoveryFrom(
+	ctx context.Context,
+	client core.ChainClient,
+	options discoveryReadOptions,
+	progress *discoveryProgress,
+) (discoveryResult, error) {
 	header, err := client.HeaderByTag(ctx, core.TagLatest)
 	if err != nil {
 		return discoveryResult{}, err
@@ -115,10 +253,19 @@ func (r *Registry) readDiscovery(ctx context.Context) (discoveryResult, error) {
 		selectors = append(selectors, selector)
 	}
 	slices.Sort(selectors)
-	for _, selector := range selectors {
+	if progress != nil {
+		progress.lanesNamed = len(selectors)
+	}
+	for index, selector := range selectors {
+		if progress != nil {
+			progress.lanesExamined = index
+		}
 		data, callErr := client.Call(ctx, r.cfg.Router, ccip.GetOnRampCall(selector), at)
 		if callErr != nil {
 			return discoveryResult{}, fmt.Errorf("read Router OnRamp for %s: %w", selector, callErr)
+		}
+		if progress != nil {
+			progress.lanesExamined = index + 1
 		}
 		address, decodeErr := ccip.DecodeGetOnRampReturn(data)
 		if decodeErr != nil {
@@ -139,9 +286,22 @@ func (r *Registry) readDiscovery(ctx context.Context) (discoveryResult, error) {
 		roles[key.address][key.role] = struct{}{}
 	}
 	contracts := make(map[core.Address]contractRecord, len(roles))
-	fixed, err := r.loadConfirmedContracts(ctx)
-	if err != nil {
-		return discoveryResult{}, err
+	fixed := options.fixed
+	if fixed == nil {
+		fixed, err = r.loadConfirmedContracts(ctx)
+		if err != nil {
+			return discoveryResult{}, err
+		}
+	}
+	if progress != nil {
+		allContracts := make(map[core.Address]struct{}, len(roles)+len(r.cfg.ExtraContracts))
+		for address := range roles {
+			allContracts[address] = struct{}{}
+		}
+		for _, extra := range r.cfg.ExtraContracts {
+			allContracts[extra.Address] = struct{}{}
+		}
+		progress.contractsFound = len(allContracts)
 	}
 	for address, namedRoles := range roles {
 		role := RoleOffRamp // step 2 wins when the contract names neither role.
@@ -186,7 +346,11 @@ func (r *Registry) readDiscovery(ctx context.Context) (discoveryResult, error) {
 			return discoveryResult{}, inspectErr
 		}
 		contracts[address] = contract
+		if progress != nil {
+			progress.contractsInspected++
+		}
 	}
+	routerPairs := len(pairs)
 
 	for _, extra := range r.cfg.ExtraContracts {
 		key := pairKey{role: extra.Role, remote: extra.RemoteSelector, address: extra.Address}
@@ -198,12 +362,18 @@ func (r *Registry) readDiscovery(ctx context.Context) (discoveryResult, error) {
 			r.logger.Warn("configured ramp has a different Router role", "chain", r.cfg.ChainName,
 				"address", extra.Address.Hex(), "configured_role", extra.Role, "router_role", existing.role)
 			delete(pairs, key)
+			if progress != nil {
+				progress.contractsInspected++
+			}
 			continue
 		}
 		if established, ok := fixed[extra.Address]; ok && established.role != extra.Role {
 			r.logger.Warn("configured ramp has a different established role", "chain", r.cfg.ChainName,
 				"address", extra.Address.Hex(), "configured_role", extra.Role, "established_role", established.role)
 			delete(pairs, key)
+			if progress != nil {
+				progress.contractsInspected++
+			}
 			continue
 		}
 		contract, inspectErr := r.inspectRamp(ctx, client, at, extra.Address, extra.Role, extra.Family)
@@ -217,21 +387,26 @@ func (r *Registry) readDiscovery(ctx context.Context) (discoveryResult, error) {
 		contract.reason = ""
 		contract.originConfigured = true
 		contracts[extra.Address] = contract
+		if progress != nil {
+			progress.contractsInspected++
+		}
 	}
 
 	var armProxy *core.Address
-	data, callErr := client.Call(ctx, r.cfg.Router, ccip.GetArmProxyCall(), at)
-	if callErr != nil && !errors.Is(callErr, core.ErrCallReverted) {
-		return discoveryResult{}, fmt.Errorf("read Router arm proxy: %w", callErr)
-	}
-	if callErr == nil {
-		if address, decodeErr := ccip.DecodeGetArmProxyReturn(data); decodeErr == nil && !address.IsZero() {
-			armProxy = &address
+	if options.readARM {
+		data, callErr := client.Call(ctx, r.cfg.Router, ccip.GetArmProxyCall(), at)
+		if callErr != nil && !errors.Is(callErr, core.ErrCallReverted) {
+			return discoveryResult{}, fmt.Errorf("read Router arm proxy: %w", callErr)
+		}
+		if callErr == nil {
+			if address, decodeErr := ccip.DecodeGetArmProxyReturn(data); decodeErr == nil && !address.IsZero() {
+				armProxy = &address
+			}
 		}
 	}
 	return discoveryResult{
 		block: header, routerType: routerType, armProxy: armProxy,
-		contracts: contracts, pairs: pairs,
+		routerPairs: routerPairs, contracts: contracts, pairs: pairs,
 	}, nil
 }
 

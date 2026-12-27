@@ -94,7 +94,7 @@ WHERE chain_id = $1 AND address = $2`, seed.ChainID, ramp.Bytes()).Scan(&support
 	}
 }
 
-func TestDiscoveryAddressNamedInBothRolesKeepsSelfReportedRoleAndSkipsZeroOffRamp(t *testing.T) {
+func TestReadDiscoveryMatchesStoredDiscoveryAndResolvesDualRole(t *testing.T) {
 	pool := testkit.NewDB(t)
 	seed := testkit.SeedChain(t, pool, testkit.ChainSeed{
 		ChainID: 307, Selector: 100, Name: "dual-role", DataSource: "simulated",
@@ -132,6 +132,10 @@ func TestDiscoveryAddressNamedInBothRolesKeepsSelfReportedRoleAndSkipsZeroOffRam
 	r := &Registry{pool: pool, pinner: testkit.NewPinner(chain.Client()), logger: discardLogger(),
 		cfg: ChainConfig{ChainID: seed.ChainID, ChainName: seed.Name, Selector: seed.Selector,
 			Router: router, DataSource: core.DataSimulated, Watched: []core.ChainSelector{209}}}
+	exported, err := ReadDiscovery(context.Background(), chain.Client(), discardLogger(), r.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	result, err := r.readDiscovery(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -140,10 +144,62 @@ func TestDiscoveryAddressNamedInBothRolesKeepsSelfReportedRoleAndSkipsZeroOffRam
 	if len(result.pairs) != 1 || contract.role != RoleOnRamp || !contract.supported || contract.family != core.Version16 {
 		t.Fatalf("dual-role discovery = pairs %v contract %#v", result.pairs, contract)
 	}
+	if len(exported.Contracts) != 1 {
+		t.Fatalf("exported contracts = %#v", exported.Contracts)
+	}
+	exportedContract := exported.Contracts[0]
+	if exported.RouterLanes != result.routerPairs || exportedContract.Role != contract.role ||
+		exportedContract.Family != contract.family || exportedContract.Supported != contract.supported ||
+		exportedContract.Reason != contract.reason || contract.typeAndVersion == nil ||
+		exportedContract.TypeAndVersion != *contract.typeAndVersion ||
+		len(exportedContract.Remotes) != 1 || exportedContract.Remotes[0] != 209 {
+		t.Fatalf("exported discovery %#v lanes=%d differs from stored read %#v lanes=%d",
+			exportedContract, exported.RouterLanes, contract, result.routerPairs)
+	}
 	for key := range result.pairs {
 		if key.role != RoleOnRamp {
 			t.Fatalf("kept pair role = %s, want OnRamp", key.role)
 		}
+	}
+}
+
+func TestReadDiscoveryReturnsStructuredProgressAndPreservesStoredError(t *testing.T) {
+	chain := testkit.NewChain(t, 308, testkit.WithSeed("registry-discovery-progress"))
+	chain.Mine(1)
+	router := testAddress(21)
+	stop := errors.New("scripted OnRamp failure")
+	chain.HandleCall(router, func(_ context.Context, data []byte, _ core.BlockRef) ([]byte, error) {
+		switch selector(data) {
+		case ccip.SelectorTypeAndVersion:
+			return abiString("Router 1.0.0"), nil
+		case ccip.SelectorGetOffRamps:
+			return abiOffRamps([]ccip.OffRampRef{{SourceSelector: 209, Address: testAddress(22)}}), nil
+		case ccip.SelectorGetOnRamp:
+			if len(data) == 36 && data[35] == 209 {
+				return abiAddress(core.Address{}), nil
+			}
+			return nil, stop
+		}
+		return nil, core.ErrCallReverted
+	})
+	cfg := ChainConfig{
+		ChainID: 308, ChainName: "progress", Selector: 100, Router: router,
+		DataSource: core.DataSimulated, Watched: []core.ChainSelector{210},
+	}
+	_, exportedErr := ReadDiscovery(context.Background(), chain.Client(), discardLogger(), cfg)
+	var progress *DiscoveryError
+	if !errors.As(exportedErr, &progress) {
+		t.Fatalf("error = %T %v, want DiscoveryError", exportedErr, exportedErr)
+	}
+	if progress.LanesExamined != 1 || progress.LanesNamed != 2 ||
+		progress.ContractsInspected != 0 || progress.ContractsFound != 0 || !errors.Is(progress, stop) {
+		t.Fatalf("progress = %#v", progress)
+	}
+	r := &Registry{pinner: testkit.NewPinner(chain.Client()), logger: discardLogger(), cfg: cfg}
+	_, storedErr := r.readDiscovery(context.Background())
+	want := "read Router OnRamp for 210: Call: unknown: scripted OnRamp failure"
+	if storedErr == nil || storedErr.Error() != want || exportedErr.Error() != want {
+		t.Fatalf("stored error %q, exported cause %q, want %q", storedErr, exportedErr, want)
 	}
 }
 
