@@ -299,6 +299,30 @@
         "w": 12,
         "h": 8
       }
+    },
+    {
+      "id": 11,
+      "title": "Providers distrusted",
+      "type": "timeseries",
+      "description": "increase(sentinel_rpc_provider_distrusted_total[1h]) is how often, in the last hour, a provider was set aside because its answer contradicted final data that another provider confirmed.",
+      "targets": [
+        {
+          "expr": "increase(sentinel_rpc_provider_distrusted_total{chain=~\"$chain\"}[1h])",
+          "legendFormat": "{{chain}} {{provider}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 43,
+        "w": 24,
+        "h": 8
+      }
     }
   ]
 }
