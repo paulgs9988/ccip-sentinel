@@ -280,7 +280,10 @@ declaring it broken. The run of faults is ended only by an answer: a success, or
 reply. Other errors that are not faults leave the count as it is, so a provider is not kept alive by requests that
 were cancelled. A trip is consecutive when the circuit had been closed for less than `MaxOpenFor` since the one before;
 a provider that fails again right after each recovery therefore stays out for longer each time.
-`Pinner.Distrust` opens the circuit directly, whether or not the client it names has been released.
+`Pinner.Distrust` opens the circuit directly, whether or not the client it names has been released. It is the one
+way a provider is set aside for what it answered and not for failing to answer, so it leaves a trace of its own: the
+counter `sentinel_rpc_provider_distrusted_total`, a log line at warning level with the chain, the provider's name and
+the reason it was given, and `inconsistent` as the provider's last error in the status the API serves.
 
 **Providers that cannot serve a request.** Three behaviours seen on public endpoints
 (`docs/research/official-docs.md`, section 7) are neither a rate limit nor a range limit, and treating them as either
@@ -1257,6 +1260,7 @@ label is the configured chain name. No label ever holds a URL, a hash, an addres
 | `sentinel_rpc_circuit_transitions_total` | counter | `chain`, `provider`, `to` |
 | `sentinel_rpc_provider_head_block` | gauge | `chain`, `provider` |
 | `sentinel_rpc_provider_healthy` | gauge (0 or 1) | `chain`, `provider` |
+| `sentinel_rpc_provider_distrusted_total` | counter | `chain`, `provider` |
 | `sentinel_rpc_method_unavailable` | gauge (0 or 1) | `chain`, `provider`, `method` |
 | `sentinel_chain_head_block`, `sentinel_chain_safe_block`, `sentinel_chain_finalized_block`, `sentinel_chain_verified_block` | gauge | `chain` |
 | `sentinel_chain_head_timestamp_seconds` | gauge | `chain` |
