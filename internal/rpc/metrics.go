@@ -13,6 +13,7 @@ type poolMetrics struct {
 	rateWait           *prometheus.HistogramVec
 	circuitState       *prometheus.GaugeVec
 	circuitTransitions *prometheus.CounterVec
+	distrusted         *prometheus.CounterVec
 	head               *prometheus.GaugeVec
 	healthy            *prometheus.GaugeVec
 	methodUnavailable  *prometheus.GaugeVec
@@ -35,6 +36,8 @@ func newPoolMetrics(registerer prometheus.Registerer) (*poolMetrics, error) {
 			Help: "Provider circuit state: closed 0, half-open 1, open 2."}, []string{"chain", "provider"}),
 		circuitTransitions: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sentinel_rpc_circuit_transitions_total",
 			Help: "Provider circuit transitions."}, []string{"chain", "provider", "to"}),
+		distrusted: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sentinel_rpc_provider_distrusted_total",
+			Help: "Providers distrusted after serving inconsistent data."}, []string{"chain", "provider"}),
 		head: prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "sentinel_rpc_provider_head_block",
 			Help: "Latest observed provider head block."}, []string{"chain", "provider"}),
 		healthy: prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "sentinel_rpc_provider_healthy",
@@ -59,6 +62,9 @@ func newPoolMetrics(registerer prometheus.Registerer) (*poolMetrics, error) {
 		return nil, err
 	}
 	if m.circuitTransitions, err = registerMetric(registerer, m.circuitTransitions); err != nil {
+		return nil, err
+	}
+	if m.distrusted, err = registerMetric(registerer, m.distrusted); err != nil {
 		return nil, err
 	}
 	if m.head, err = registerMetric(registerer, m.head); err != nil {

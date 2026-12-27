@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"slices"
@@ -726,7 +727,7 @@ func newPinnedClient(pool *Pool, provider *provider) (core.ChainClient, func(), 
 }
 
 // Distrust directly opens the selected provider's circuit.
-func (p *Pool) Distrust(client core.ChainClient, _ error) {
+func (p *Pool) Distrust(client core.ChainClient, reason error) {
 	pinned, ok := client.(*pinnedClient)
 	if !ok || pinned.pool != p {
 		return
@@ -739,6 +740,16 @@ func (p *Pool) Distrust(client core.ChainClient, _ error) {
 	pinned.provider.openCircuitLocked(now)
 	pinned.provider.updateHealthMetricLocked(now)
 	pinned.provider.mu.Unlock()
+	p.metrics.distrusted.WithLabelValues(p.chainName, pinned.provider.name).Inc()
+	reasonText := "no reason given"
+	if reason != nil {
+		reasonText = reason.Error()
+	}
+	slog.Default().Warn("RPC provider distrusted",
+		"chain", p.chainName,
+		"provider", pinned.provider.name,
+		"reason", reasonText,
+	)
 }
 
 // ProviderStatuses returns one current, secret-safe snapshot per provider.
