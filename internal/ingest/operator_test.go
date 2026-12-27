@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -89,6 +90,56 @@ VALUES ($1, $2) ON CONFLICT DO NOTHING`, log.BlockHash.Bytes(), log.LogIndex); e
 		}
 	}
 	return nil
+}
+
+type gatedRevokeLeaseManager struct {
+	core.LeaseManager
+	called      chan struct{}
+	proceed     chan struct{}
+	releaseOnce sync.Once
+}
+
+func (l *gatedRevokeLeaseManager) Revoke(
+	ctx context.Context,
+	tx pgx.Tx,
+	name string,
+	at time.Time,
+) error {
+	close(l.called)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-l.proceed:
+		return l.LeaseManager.Revoke(ctx, tx, name, at)
+	}
+}
+
+func (l *gatedRevokeLeaseManager) release() {
+	l.releaseOnce.Do(func() { close(l.proceed) })
+}
+
+type gatedLatestClient struct {
+	core.ChainClient
+	called      chan struct{}
+	proceed     chan struct{}
+	releaseOnce sync.Once
+}
+
+func (c *gatedLatestClient) HeaderByTag(ctx context.Context, tag core.BlockTag) (core.Header, error) {
+	if tag != core.TagLatest {
+		return c.ChainClient.HeaderByTag(ctx, tag)
+	}
+	close(c.called)
+	select {
+	case <-ctx.Done():
+		return core.Header{}, ctx.Err()
+	case <-c.proceed:
+		return c.ChainClient.HeaderByTag(ctx, tag)
+	}
+}
+
+func (c *gatedLatestClient) release() {
+	c.releaseOnce.Do(func() { close(c.proceed) })
 }
 
 func prepareOperatorChain(t *testing.T) *engineHarness {
@@ -184,6 +235,38 @@ func resumeChainForTest(
 	)
 }
 
+func operatorBoundaryLog(t *testing.T, h *engineHarness, block uint64, logIndex uint32) core.Log {
+	t.Helper()
+	logs := h.chain.CanonicalLogs(testFilter, block, block)
+	if len(logs) != 1 {
+		t.Fatalf("canonical logs at block %d = %d, want 1", block, len(logs))
+	}
+	log := logs[0]
+	log.LogIndex = logIndex
+	return log
+}
+
+func writeOperatorBoundaryLog(
+	t *testing.T,
+	h *engineHarness,
+	lease core.Lease,
+	log core.Log,
+) {
+	t.Helper()
+	writer := &Engine{chain: testChainID}
+	err := store.InTx(context.Background(), h.pool, func(tx pgx.Tx) error {
+		if err := h.leases.CheckFence(context.Background(), tx, lease); err != nil {
+			return err
+		}
+		return writer.insertRawLogsFrom(
+			context.Background(), tx, []core.Log{log}, core.SourceBackfill, h.clock.Now(), false,
+		)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestT8InspectFindsAgreementWithoutChangingState(t *testing.T) {
 	h := prepareOperatorChain(t)
 	before := operatorStateDigest(t, h)
@@ -233,6 +316,60 @@ func TestT8InspectFindsAgreementWithoutChangingState(t *testing.T) {
 	}
 }
 
+func TestInspectChainStartsWithRecordedFinalizedBlock(t *testing.T) {
+	h := newEngineHarness(t)
+	h.useTagFinality(t)
+	mineLogs(h.chain, 1, 0xC4)
+	if _, _ = h.chain.MineBlock(); h.chain.Head().Number != 2 {
+		t.Fatal("empty finalized block was not mined")
+	}
+	h.chain.SetFinalized(2)
+	engine := h.newEngine(t, databaseSink{}, nil)
+	lease := h.acquire(t, "inspect-empty-finalized")
+	cancel, done := runToWait(t, engine, h.clock, lease, testFilter)
+	awaitLiveNext(t, h, 3)
+	stopRun(t, cancel, done)
+	if err := h.leases.Release(context.Background(), lease); err != nil {
+		t.Fatal(err)
+	}
+
+	h.chain.ReorgFinalized(1, nil)
+	result, err := InspectChain(context.Background(), h.pool, testChainID, h.upstream, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.State != InspectDetermined || result.RecordedFinalized == nil ||
+		result.RecordedFinalized.Number != 2 || result.Agreement == nil || result.Agreement.Number != 1 ||
+		result.FirstMismatch == nil || result.FirstMismatch.Number != 2 {
+		t.Fatalf("empty-finalized-block inspection = %+v, want finalized/mismatch 2 and agreement 1", result)
+	}
+}
+
+func TestInspectChainRefusesSelfContradictingFinalizedRecord(t *testing.T) {
+	h := prepareOperatorChain(t)
+	contradictory := bytes.Repeat([]byte{0x7C}, 32)
+	if _, err := h.pool.Exec(context.Background(), `UPDATE raw_logs
+SET block_hash = $2
+WHERE chain_id = $1 AND block_number = 5 AND canonical`, testChainID, contradictory); err != nil {
+		t.Fatal(err)
+	}
+	result, err := InspectChain(context.Background(), h.pool, testChainID, h.upstream, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storedHash, err := core.HashFromBytes(contradictory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantReason := fmt.Sprintf(
+		"stored canonical log block at finalized height 5 has hash %s, not recorded finalized hash %s",
+		storedHash.Hex(), h.chain.Head().Hash.Hex(),
+	)
+	if result.State != InspectUndetermined || result.Agreement != nil || result.Reason != wantReason {
+		t.Fatalf("self-contradicting inspection = %+v, want reason %q", result, wantReason)
+	}
+}
+
 func TestInspectChainPagesStoredBlocksDownward(t *testing.T) {
 	h := prepareOperatorChain(t)
 	stored, err := core.HashFromBytes(bytes.Repeat([]byte{0xA5}, 32))
@@ -263,7 +400,8 @@ tx_hash, tx_index, address, topic0, topics, data, canonical, source, ingested_at
 		t.Fatal(err)
 	}
 	if _, err := h.pool.Exec(context.Background(), `UPDATE chain_state
-SET finalized_number = 10005 WHERE chain_id = $1`, testChainID); err != nil {
+SET finalized_number = 10005, finalized_hash = $2 WHERE chain_id = $1`,
+		testChainID, stored.Bytes()); err != nil {
 		t.Fatal(err)
 	}
 	client := &boundedInspectClient{
@@ -512,13 +650,32 @@ SET verified_number = 5 WHERE chain_id = $1`, testChainID); err != nil {
 	insertTestBackfill(t, h, "backfill/t10/below", testFilter, 1, 2)
 	markBackfillComplete(t, h, "backfill/t10/below", 3)
 
+	oldBlock4 := h.chain.CanonicalLogs(testFilter, 4, 4)[0].BlockHash
 	h.chain.ReorgFinalized(2,
 		[]testkit.LogSpec{{Address: testAddress, Topics: []core.Hash{testTopic}, Data: []byte{0xE4}}},
 		[]testkit.LogSpec{{Address: testAddress, Topics: []core.Hash{testTopic}, Data: []byte{0xE5}}},
 	)
+	unsafe := uint64(4)
+	beforeUnsafe := operatorStateDigest(t, h)
+	err = resumeChainForTest(t, h, &unsafe, h.upstream, reversibleSink{})
+	wantUnsafe := fmt.Sprintf(
+		"ingest.resume: invalid_request: stored block 4 has hash %s but provider serves %s; run chain inspect",
+		oldBlock4.Hex(), h.chain.CanonicalLogs(testFilter, 4, 4)[0].BlockHash.Hex(),
+	)
+	if core.KindOf(err) != core.KindInvalidRequest || err.Error() != wantUnsafe {
+		t.Fatalf("unsafe rewind = %v, want %q", err, wantUnsafe)
+	}
+	if afterUnsafe := operatorStateDigest(t, h); afterUnsafe != beforeUnsafe {
+		t.Fatalf("unsafe rewind changed state\nbefore: %s\nafter:  %s", beforeUnsafe, afterUnsafe)
+	}
 	rewindTo := uint64(3)
 	if err := resumeChainForTest(t, h, &rewindTo, h.upstream, reversibleSink{}); err != nil {
 		t.Fatal(err)
+	}
+	err = resumeChainForTest(t, h, &rewindTo, h.upstream, reversibleSink{})
+	if core.KindOf(err) != core.KindInvalidRequest ||
+		err.Error() != "ingest.resume: invalid_request: live stream is not halted" {
+		t.Fatalf("second rewind = %v, want live stream refusal", err)
 	}
 
 	var next uint64
@@ -612,6 +769,190 @@ WHERE chain_id = $1 AND kind = 'backfill' AND status <> 'complete'`, testChainID
 	}
 	if net != len(want) {
 		t.Fatalf("final sink rows = %d, want %d canonical logs", net, len(want))
+	}
+}
+
+func TestResumeChainRechecksStoredBoundaryAfterRevocation(t *testing.T) {
+	tests := []struct {
+		name       string
+		prepareLog func(*testing.T, *engineHarness) core.Log
+		wantRefuse bool
+	}{
+		{
+			name: "conflicting hash at boundary",
+			prepareLog: func(t *testing.T, h *engineHarness) core.Log {
+				log := operatorBoundaryLog(t, h, 3, 103)
+				hash, err := core.HashFromBytes(bytes.Repeat([]byte{0xE3}, 32))
+				if err != nil {
+					t.Fatal(err)
+				}
+				log.BlockHash = hash
+				return log
+			},
+			wantRefuse: true,
+		},
+		{
+			name: "new higher boundary",
+			prepareLog: func(t *testing.T, h *engineHarness) core.Log {
+				log := operatorBoundaryLog(t, h, 3, 103)
+				if _, err := h.pool.Exec(context.Background(), `DELETE FROM raw_logs
+WHERE chain_id = $1 AND canonical AND block_number = 3`, testChainID); err != nil {
+					t.Fatal(err)
+				}
+				return log
+			},
+			wantRefuse: true,
+		},
+		{
+			name: "new log above boundary",
+			prepareLog: func(t *testing.T, h *engineHarness) core.Log {
+				return operatorBoundaryLog(t, h, 4, 104)
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			h := prepareOperatorChain(t)
+			log := test.prepareLog(t, h)
+			const backfill = "backfill/operator-boundary/1-5"
+			insertTestBackfill(t, h, backfill, testFilter, 1, 5)
+			haltOperatorStream(t, h, "live", "finality_violation")
+			lease := h.acquire(t, "operator-boundary-writer")
+			gated := &gatedLatestClient{
+				ChainClient: h.upstream,
+				called:      make(chan struct{}),
+				proceed:     make(chan struct{}),
+			}
+			t.Cleanup(gated.release)
+			rewindTo := uint64(3)
+			done := make(chan error, 1)
+			go func() {
+				done <- ResumeChain(
+					context.Background(), h.pool, testChainID, &rewindTo,
+					h.leases, h.window, h.incident, databaseSink{}, gated, h.clock, h.registry,
+				)
+			}()
+
+			waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			select {
+			case <-gated.called:
+			case <-waitCtx.Done():
+				waitCancel()
+				t.Fatal("resume did not finish its stored-boundary comparison")
+			}
+			waitCancel()
+			writeOperatorBoundaryLog(t, h, lease, log)
+			beforeResume := operatorStateDigest(t, h)
+			gated.release()
+
+			waitCtx, waitCancel = context.WithTimeout(context.Background(), 10*time.Second)
+			var err error
+			select {
+			case err = <-done:
+			case <-waitCtx.Done():
+				waitCancel()
+				t.Fatal("resume did not finish after the provider continued")
+			}
+			waitCancel()
+			if test.wantRefuse {
+				const want = "ingest.resume: invalid_request: stored record changed while the command ran; " +
+					"run chain inspect again"
+				if core.KindOf(err) != core.KindInvalidRequest || err.Error() != want {
+					t.Fatalf("resume after stored boundary changed = %v, want %q", err, want)
+				}
+				if afterResume := operatorStateDigest(t, h); afterResume != beforeResume {
+					t.Fatalf("refused resume changed state\nbefore: %s\nafter:  %s", beforeResume, afterResume)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var canonical bool
+			var orphanedAt *time.Time
+			if err := h.pool.QueryRow(context.Background(), `SELECT canonical, orphaned_at
+FROM raw_logs WHERE chain_id = $1 AND block_hash = $2 AND log_index = $3`,
+				testChainID, log.BlockHash.Bytes(), log.LogIndex).Scan(&canonical, &orphanedAt); err != nil {
+				t.Fatal(err)
+			}
+			if canonical || orphanedAt == nil {
+				t.Fatalf("new log above rewind canonical/orphaned_at = %t/%v, want false/non-nil", canonical, orphanedAt)
+			}
+		})
+	}
+}
+
+func TestResumeChainReadsStoredBoundaryAfterLeaseRevocation(t *testing.T) {
+	h := prepareOperatorChain(t)
+	log := operatorBoundaryLog(t, h, 3, 103)
+	hash, err := core.HashFromBytes(bytes.Repeat([]byte{0xE3}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	log.BlockHash = hash
+	const backfill = "backfill/operator-revocation/1-5"
+	insertTestBackfill(t, h, backfill, testFilter, 1, 5)
+	haltOperatorStream(t, h, "live", "finality_violation")
+	lease := h.acquire(t, "operator-revocation-writer")
+	gated := &gatedRevokeLeaseManager{
+		LeaseManager: h.leases,
+		called:       make(chan struct{}),
+		proceed:      make(chan struct{}),
+	}
+	t.Cleanup(gated.release)
+	rewindTo := uint64(3)
+	done := make(chan error, 1)
+	go func() {
+		done <- ResumeChain(
+			context.Background(), h.pool, testChainID, &rewindTo,
+			gated, h.window, h.incident, databaseSink{}, h.upstream, h.clock, h.registry,
+		)
+	}()
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	select {
+	case <-gated.called:
+	case <-waitCtx.Done():
+		waitCancel()
+		t.Fatal("resume did not reach lease revocation")
+	}
+	waitCancel()
+	writeOperatorBoundaryLog(t, h, lease, log)
+	beforeResume := operatorStateDigest(t, h)
+	gated.release()
+
+	waitCtx, waitCancel = context.WithTimeout(context.Background(), 10*time.Second)
+	select {
+	case err = <-done:
+	case <-waitCtx.Done():
+		waitCancel()
+		t.Fatal("resume did not finish after lease revocation")
+	}
+	waitCancel()
+	const want = "ingest.resume: invalid_request: stored record changed while the command ran; " +
+		"run chain inspect again"
+	if core.KindOf(err) != core.KindInvalidRequest || err.Error() != want {
+		t.Fatalf("resume after stored boundary changed = %v, want %q", err, want)
+	}
+	if afterResume := operatorStateDigest(t, h); afterResume != beforeResume {
+		t.Fatalf("refused resume changed state\nbefore: %s\nafter:  %s", beforeResume, afterResume)
+	}
+}
+
+func TestResumeWithNoStoredLogAtOrBelowBoundary(t *testing.T) {
+	h := prepareOperatorChain(t)
+	haltOperatorStream(t, h, "live", "finality_violation")
+	rewindTo := uint64(0)
+	if err := resumeChainForTest(t, h, &rewindTo, h.upstream, databaseSink{}); err != nil {
+		t.Fatal(err)
+	}
+	var next uint64
+	if err := h.pool.QueryRow(context.Background(), `SELECT next_block FROM ingest_cursors
+WHERE chain_id = $1 AND stream = 'live'`, testChainID).Scan(&next); err != nil {
+		t.Fatal(err)
+	}
+	if next != 1 {
+		t.Fatalf("rewind with no stored log at or below boundary next block = %d, want 1", next)
 	}
 }
 

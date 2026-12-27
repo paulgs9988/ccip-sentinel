@@ -30,15 +30,16 @@ const (
 
 // InspectResult is the evidence returned by InspectChain.
 type InspectResult struct {
-	State         InspectState
-	Agreement     *core.BlockRef
-	FirstMismatch *core.BlockRef
-	Provider      string
-	Reason        string
+	State             InspectState
+	RecordedFinalized *core.BlockRef
+	Agreement         *core.BlockRef
+	FirstMismatch     *core.BlockRef
+	Provider          string
+	Reason            string
 }
 
-// InspectChain walks stored canonical log-block hashes downward from the
-// recorded finalized height and compares them with one pinned provider. It
+// InspectChain walks the recorded finalized block and stored canonical
+// log-block hashes downward, comparing them with one pinned provider. It
 // changes no state.
 func InspectChain(
 	ctx context.Context,
@@ -51,63 +52,99 @@ func InspectChain(
 		return InspectResult{}, core.Errorf(core.KindInvalidRequest, "ingest.inspect", "invalid inspection request")
 	}
 	result := InspectResult{State: InspectUndetermined, Provider: providerName(client)}
-	var finalized *uint64
-	if err := pool.QueryRow(ctx, `SELECT finalized_number FROM chain_state WHERE chain_id = $1`, chain).
-		Scan(&finalized); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			result.Reason = "the chain has no recorded position"
-			return result, nil
-		}
-		return InspectResult{}, store.Classify(err)
+	position, err := scanRecordedPosition(pool.QueryRow(ctx, recordedPositionQuery, chain))
+	if err != nil {
+		return InspectResult{}, err
 	}
-	if finalized == nil {
+	if !position.known {
+		result.Reason = "the chain has no recorded position"
+		return result, nil
+	}
+	if !position.finalizedKnown {
 		result.Reason = "the chain has no recorded finalized block"
 		return result, nil
 	}
-	before := *finalized
+	finalized := position.finalized
+	result.RecordedFinalized = &finalized
+	var contradictoryHash []byte
+	err = pool.QueryRow(ctx, `SELECT block_hash
+FROM raw_logs
+WHERE chain_id = $1 AND canonical AND block_number = $2 AND block_hash <> $3
+ORDER BY block_hash
+LIMIT 1`, chain, finalized.Number, finalized.Hash.Bytes()).Scan(&contradictoryHash)
+	if err == nil {
+		storedHash, hashErr := core.HashFromBytes(contradictoryHash)
+		if hashErr != nil {
+			return InspectResult{}, core.E(core.KindUnknown, "ingest.inspect", hashErr)
+		}
+		result.Reason = fmt.Sprintf(
+			"stored canonical log block at finalized height %d has hash %s, not recorded finalized hash %s",
+			finalized.Number, storedHash.Hex(), finalized.Hash.Hex(),
+		)
+		return result, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return InspectResult{}, store.Classify(err)
+	}
+
+	includeFinalized := true
+	rawBefore := finalized.Number
+	rawExhausted := false
 	visited := false
+	var lastMismatch *core.BlockRef
 	for {
-		rows, err := pool.Query(ctx, `SELECT block_number,
+		stored := make([]core.BlockRef, 0, batchSize)
+		if includeFinalized {
+			stored = append(stored, finalized)
+			includeFinalized = false
+		}
+		remaining := batchSize - len(stored)
+		if remaining > 0 && !rawExhausted {
+			rows, queryErr := pool.Query(ctx, `SELECT block_number,
        decode(min(encode(block_hash, 'hex')), 'hex'), count(DISTINCT block_hash)
 FROM raw_logs
-WHERE chain_id = $1 AND canonical AND block_number <= $2
+WHERE chain_id = $1 AND canonical AND block_number < $2
 GROUP BY block_number
 ORDER BY block_number DESC
-LIMIT $3`, chain, before, batchSize)
-		if err != nil {
-			return InspectResult{}, store.Classify(err)
-		}
-		stored := make([]core.BlockRef, 0, batchSize)
-		for rows.Next() {
-			var ref core.BlockRef
-			var hashBytes []byte
-			var hashCount int
-			if err := rows.Scan(&ref.Number, &hashBytes, &hashCount); err != nil {
-				rows.Close()
-				return InspectResult{}, store.Classify(err)
+LIMIT $3`, chain, rawBefore, remaining)
+			if queryErr != nil {
+				return InspectResult{}, store.Classify(queryErr)
 			}
-			ref.Hash, err = core.HashFromBytes(hashBytes)
-			if err != nil {
-				rows.Close()
-				return InspectResult{}, core.E(core.KindUnknown, "ingest.inspect", err)
+			rawCount := 0
+			for rows.Next() {
+				var ref core.BlockRef
+				var hashBytes []byte
+				var hashCount int
+				if scanErr := rows.Scan(&ref.Number, &hashBytes, &hashCount); scanErr != nil {
+					rows.Close()
+					return InspectResult{}, store.Classify(scanErr)
+				}
+				ref.Hash, queryErr = core.HashFromBytes(hashBytes)
+				if queryErr != nil {
+					rows.Close()
+					return InspectResult{}, core.E(core.KindUnknown, "ingest.inspect", queryErr)
+				}
+				if hashCount != 1 {
+					rows.Close()
+					result.Reason = fmt.Sprintf("more than one stored canonical block exists at height %d", ref.Number)
+					return result, nil
+				}
+				stored = append(stored, ref)
+				rawBefore = ref.Number
+				rawCount++
 			}
-			if hashCount != 1 {
-				rows.Close()
-				result.Reason = fmt.Sprintf("more than one stored canonical block exists at height %d", ref.Number)
-				return result, nil
+			rowsErr := rows.Err()
+			rows.Close()
+			if rowsErr != nil {
+				return InspectResult{}, store.Classify(rowsErr)
 			}
-			stored = append(stored, ref)
-		}
-		rowsErr := rows.Err()
-		rows.Close()
-		if rowsErr != nil {
-			return InspectResult{}, store.Classify(rowsErr)
+			rawExhausted = rawCount < remaining
 		}
 		if len(stored) == 0 {
 			if !visited {
-				result.Reason = "no stored canonical log block is available at or below finality"
+				result.Reason = "no recorded finalized block or stored canonical log block is available"
 			} else {
-				result.Reason = "no stored canonical log block agrees with the provider"
+				result.Reason = "no stored block agrees with the provider"
 			}
 			return result, nil
 		}
@@ -133,21 +170,23 @@ LIMIT $3`, chain, before, batchSize)
 			}
 			if header.Hash != storedRef.Hash {
 				copy := storedRef
-				result.FirstMismatch = &copy
+				if result.FirstMismatch == nil {
+					result.FirstMismatch = &copy
+				}
+				lastMismatch = &copy
 				continue
 			}
 			copy := storedRef
 			result.Agreement = &copy
+			result.FirstMismatch = lastMismatch
 			result.State = InspectDetermined
 			result.Reason = ""
 			return result, nil
 		}
-		lowest := stored[len(stored)-1].Number
-		if lowest == 0 {
-			result.Reason = "no stored canonical log block agrees with the provider"
+		if rawExhausted {
+			result.Reason = "no stored block agrees with the provider"
 			return result, nil
 		}
-		before = lowest - 1
 	}
 }
 
@@ -174,6 +213,18 @@ type rewindEvidence struct {
 	newHead  core.Header
 }
 
+type resumeTransactionError struct{ err error }
+
+func (e *resumeTransactionError) Error() string { return e.err.Error() }
+func (e *resumeTransactionError) Unwrap() error { return e.err }
+
+// ResumeOutcomeUnknown reports whether a resume failure must be treated as a
+// possibly committed transaction rather than a refusal or preflight failure.
+func ResumeOutcomeUnknown(err error) bool {
+	var transactionErr *resumeTransactionError
+	return core.KindOf(err) != core.KindInvalidRequest && errors.As(err, &transactionErr)
+}
+
 // ResumeChain revokes the chain lease and reactivates its halted live stream
 // in one transaction. With rewindTo it first takes back all canonical raw-log
 // effects above that height and rewinds every affected backfill cursor.
@@ -195,19 +246,25 @@ func ResumeChain(
 		return core.Errorf(core.KindInvalidRequest, "ingest.resume", "invalid resume request")
 	}
 	var evidence rewindEvidence
+	var comparedStored *core.BlockRef
+	var comparedHashCount int
 	if rewindTo != nil {
 		if client == nil || client.ChainID() != chain || *rewindTo == ^uint64(0) {
 			return core.Errorf(core.KindInvalidRequest, "ingest.resume", "invalid rewind provider or block")
 		}
 		var recordedFinalized *uint64
 		var liveFrom uint64
+		var liveStatus string
 		if err := pool.QueryRow(
-			ctx, `SELECT s.finalized_number, c.from_block
+			ctx, `SELECT s.finalized_number, c.from_block, c.status
 FROM chain_state s
 JOIN ingest_cursors c USING (chain_id)
 WHERE s.chain_id = $1 AND c.stream = 'live'`, chain,
-		).Scan(&recordedFinalized, &liveFrom); err != nil {
+		).Scan(&recordedFinalized, &liveFrom, &liveStatus); err != nil {
 			return store.Classify(err)
+		}
+		if liveStatus != "halted" {
+			return core.Errorf(core.KindInvalidRequest, "ingest.resume", "live stream is not halted")
 		}
 		if recordedFinalized == nil || *rewindTo >= *recordedFinalized {
 			return core.Errorf(core.KindInvalidRequest, "ingest.resume",
@@ -218,6 +275,37 @@ WHERE s.chain_id = $1 AND c.stream = 'live'`, chain,
 		if err != nil {
 			return err
 		}
+		if evidence.ancestor.Number != *rewindTo || evidence.ancestor.Hash.IsZero() {
+			return core.Errorf(core.KindInconsistent, "ingest.resume", "provider returned inconsistent rewind header")
+		}
+		stored, hashCount, err := highestCanonicalLogBlock(ctx, pool, chain, *rewindTo)
+		if err != nil {
+			return err
+		}
+		comparedStored = stored
+		comparedHashCount = hashCount
+		if hashCount > 1 {
+			return core.Errorf(core.KindInvalidRequest, "ingest.resume",
+				"more than one stored canonical block exists at height %d; run chain inspect", stored.Number)
+		}
+		if stored != nil {
+			served := evidence.ancestor
+			if stored.Number != *rewindTo {
+				served, err = client.HeaderByNumber(ctx, stored.Number)
+				if err != nil {
+					return err
+				}
+			}
+			if served.Number != stored.Number || served.Hash.IsZero() {
+				return core.Errorf(core.KindInconsistent, "ingest.resume",
+					"provider returned inconsistent stored-block header at height %d", stored.Number)
+			}
+			if served.Hash != stored.Hash {
+				return core.Errorf(core.KindInvalidRequest, "ingest.resume",
+					"stored block %d has hash %s but provider serves %s; run chain inspect",
+					stored.Number, stored.Hash.Hex(), served.Hash.Hex())
+			}
+		}
 		first := max(*rewindTo+1, liveFrom)
 		evidence.first, err = client.HeaderByNumber(ctx, first)
 		if err != nil {
@@ -227,7 +315,7 @@ WHERE s.chain_id = $1 AND c.stream = 'live'`, chain,
 		if err != nil {
 			return err
 		}
-		if evidence.ancestor.Number != *rewindTo || evidence.first.Number != first ||
+		if evidence.first.Number != first ||
 			evidence.newHead.Number < *rewindTo {
 			return core.Errorf(core.KindInconsistent, "ingest.resume", "provider returned inconsistent rewind headers")
 		}
@@ -242,7 +330,9 @@ WHERE s.chain_id = $1 AND c.stream = 'live'`, chain,
 	}
 	now := clock.Now()
 	logsOrphaned := 0
+	transactionStarted := false
 	err = store.InTx(ctx, pool, func(tx pgx.Tx) error {
+		transactionStarted = true
 		leaseName := "ingest/" + chain.String()
 		if err := leases.Revoke(ctx, tx, leaseName, now); err != nil {
 			return err
@@ -255,6 +345,17 @@ WHERE s.chain_id = $1 AND c.stream = 'live'`, chain,
 			return core.Errorf(core.KindInvalidRequest, "ingest.resume", "live stream is not halted")
 		}
 		if rewindTo != nil {
+			// Revoke's UPDATE holds the lease row lock, so a writer waits at CheckFence's
+			// SELECT FOR SHARE. Under READ COMMITTED this read sees writers Revoke waited for,
+			// while later writers cannot pass CheckFence until this transaction ends.
+			stored, hashCount, err := highestCanonicalLogBlock(ctx, tx, chain, *rewindTo)
+			if err != nil {
+				return err
+			}
+			if !sameCanonicalLogBoundary(comparedStored, comparedHashCount, stored, hashCount) {
+				return core.Errorf(core.KindInvalidRequest, "ingest.resume",
+					"stored record changed while the command ran; run chain inspect again")
+			}
 			position, err := scanRecordedPosition(tx.QueryRow(
 				ctx, recordedPositionQuery+` FOR UPDATE`, chain,
 			))
@@ -365,7 +466,53 @@ WHERE chain_id = $1 AND stream = 'live'`, chain,
 	if err == nil && logsOrphaned > 0 {
 		metrics.logsOrphaned.WithLabelValues(chainName).Add(float64(logsOrphaned))
 	}
+	if err != nil && transactionStarted {
+		return &resumeTransactionError{err: err}
+	}
 	return err
+}
+
+func highestCanonicalLogBlock(
+	ctx context.Context,
+	queryer interface {
+		QueryRow(context.Context, string, ...any) pgx.Row
+	},
+	chain core.ChainID,
+	atOrBelow uint64,
+) (*core.BlockRef, int, error) {
+	var ref core.BlockRef
+	var hashBytes []byte
+	var hashCount int
+	err := queryer.QueryRow(ctx, `SELECT block_number,
+       decode(min(encode(block_hash, 'hex')), 'hex'), count(DISTINCT block_hash)
+FROM raw_logs
+WHERE chain_id = $1 AND canonical AND block_number <= $2
+GROUP BY block_number
+ORDER BY block_number DESC
+LIMIT 1`, chain, atOrBelow).Scan(&ref.Number, &hashBytes, &hashCount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, 0, nil
+	}
+	if err != nil {
+		return nil, 0, store.Classify(err)
+	}
+	ref.Hash, err = core.HashFromBytes(hashBytes)
+	if err != nil {
+		return nil, 0, core.E(core.KindUnknown, "ingest.resume", err)
+	}
+	return &ref, hashCount, nil
+}
+
+func sameCanonicalLogBoundary(
+	first *core.BlockRef,
+	firstHashCount int,
+	second *core.BlockRef,
+	secondHashCount int,
+) bool {
+	if firstHashCount != secondHashCount || first == nil || second == nil {
+		return firstHashCount == secondHashCount && first == nil && second == nil
+	}
+	return first.Number == second.Number && first.Hash == second.Hash
 }
 
 func insertResumeReorg(
