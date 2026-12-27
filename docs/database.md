@@ -7,9 +7,7 @@ and a migration differ, the migration is right. Section numbers in link text ref
 [the specification](spec/ARCHITECTURE.md). The overall design is in [architecture.md](architecture.md).
 
 The [README status section](../README.md#status) says what is implemented today. This document describes the schema as
-it is and the design as the specification gives it. In particular, the schema holds the cursors of back-fill streams,
-and the engine records them; the workers that read those ranges are not on `main` yet, so read "back-fill" below as what
-the tables can hold.
+it is and the design as the specification gives it.
 
 The mapping from an index to a query comes from reading the SQL in the code, in the function named. Some of the
 mappings are also asserted by the plan tests of `internal/api` and `internal/alert` (`explain_test.go`,
@@ -370,13 +368,15 @@ Every log the indexer matched, on every fork it saw, exactly as the chain emitte
 Ingestion progress. Each chain has one `live` stream that follows the head, and any number of bounded `backfill` streams
 that cover history for a filter that was added later. `next_block` is the first block not yet ingested, and it moves in
 the same transaction that stores the logs of the blocks before it ([7.1](spec/ARCHITECTURE.md#71-streams-and-cursors)).
-The live stream is named `live`. `Engine.createFilterBackfills` creates a back-fill stream per segment when the log
-filter gains addresses, named `backfill/<filter fingerprint>/<live next block>/<first>-<last>`; nothing else creates
-one at this commit. Requests for history and the workers that read back-fill streams are not on `main` yet, so such a
-stream stays `active` until they are.
+The live stream is named `live`. A back-fill stream is named `backfill/<origin>/<first>-<last>/<filter fingerprint>`.
+The origin is `backlog` (the live stream started, or came back, more than one segment behind the finalized block),
+`filter` (the log filter gained addresses) or `history` (a range asked for through the engine). Workers read the
+streams of a chain newest first, and a stream is `complete` once its `next_block` has passed its `to_block`.
 
-- **Key.** Primary key `(chain_id, stream)`. `INSERT ... ON CONFLICT (chain_id, stream) DO NOTHING` makes creating the
-  same segment twice harmless.
+- **Key.** Primary key `(chain_id, stream)`. Creating a stream under a name that exists sets it back: `INSERT ... ON
+  CONFLICT (chain_id, stream) DO UPDATE` makes it `active` again at the first block of its range, so a range that a
+  split or a filter change names is read, whatever was read under that name before. Reading it again changes nothing
+  that is stored.
 - **Unique index.** `ingest_cursors_one_live` on `(chain_id) WHERE kind = 'live'`: a chain cannot have two live streams.
   It also serves the lookups of the live cursor (`kind = 'live'`, for example in the alert rules).
 - **Checks.** `next_block >= from_block`; `to_block IS NULL OR to_block >= from_block`; `next_block <= to_block + 1`;

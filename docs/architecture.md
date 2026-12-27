@@ -6,9 +6,9 @@ document and the specification differ, the specification wins. Section numbers i
 The database has its own document: [database.md](database.md).
 
 The [README status section](../README.md#status) says what is implemented today. This document describes the design as
-the specification gives it. Two things the specification describes are not on `main` yet: the workers that read
-back-fill ranges (the ranges are recorded) and the operations behind `sentinel chain inspect` and `chain resume`.
-They are named where they matter.
+the specification gives it. One thing the specification describes is not wired into the binary yet: the commands
+`sentinel chain inspect` and `chain resume` (the operations behind them are in `internal/ingest`). It is named where
+it matters.
 
 ## What the system is
 
@@ -48,7 +48,7 @@ flowchart LR
     REG["registry: contract discovery<br/>and lane status"]
     ENG["ingest: live stream and rollback"]
     REC["ingest: finality reconciler"]
-    BACK["ingest: back-fill cursors<br/>(workers in progress)"]
+    BACK["ingest: back-fill streams<br/>and their workers"]
     PROJ["lifecycle: message projector<br/>decoding through ccip"]
     ENR["lifecycle: execution enrichment"]
     RET["maintenance: retention job"]
@@ -112,8 +112,8 @@ Four things the picture does not show:
   others ([9.3 Incidents](spec/ARCHITECTURE.md#93-incidents)).
 - The retention job is a singleton under a lease, and the execution enrichment worker runs under the chain's lease.
 - Back-fill: the engine records ranges of history it sets aside as `ingest_cursors` rows of kind `backfill`
-  ([7.1](spec/ARCHITECTURE.md#71-streams-and-cursors)). The worker that reads them is described by
-  [7.6](spec/ARCHITECTURE.md#76-bounded-work-and-back-pressure) and is not merged yet.
+  ([7.1](spec/ARCHITECTURE.md#71-streams-and-cursors)). A fixed number of workers per chain reads them, newest
+  first, under the chain's lease ([7.6](spec/ARCHITECTURE.md#76-bounded-work-and-back-pressure)).
 
 ## One log, from the provider to the dashboard
 
@@ -282,7 +282,7 @@ mechanism column names the code path that was read to write the row.
 | At-least-once delivery | A range of blocks is read again until its result has been committed, and an alert is delivered again until its delivery is acknowledged. | The cursor's `next_block` moves in the same transaction that stores the range (`Engine.writeRange`). An outbox row is claimed with a lock that expires (`locked_until`); a row that is not acknowledged becomes due again (`Outbox.Claim`). | `ingest`, `coord` | [0004](adr/0004-head-ingestion-rollback-and-finality-reconciliation.md), [0007](adr/0007-transactional-outbox-for-alerts.md) | [7.3](spec/ARCHITECTURE.md#73-the-write-transaction), [9.2](spec/ARCHITECTURE.md#92-outbox) |
 | Idempotency and de-duplication | Storing the same log, the same event or the same alert twice leaves one row. | `raw_logs` primary key `(chain_id, block_hash, log_index)` with `ON CONFLICT` (`Engine.insertRawLogsFrom`); event rows keyed the same way; outbox `UNIQUE (topic, dedup_key)` with `ON CONFLICT DO NOTHING` (`Outbox.Enqueue`); the `Idempotency-Key` header on a webhook (`alert/delivery`). | `ingest`, `lifecycle`, `coord`, `alert/delivery` | [0002](adr/0002-raw-log-identity-and-marking.md), [0014](adr/0014-event-rows-and-folded-summary.md), [0007](adr/0007-transactional-outbox-for-alerts.md) | [7.3](spec/ARCHITECTURE.md#73-the-write-transaction), [22.1](spec/ARCHITECTURE.md#221-event-rows), [26](spec/ARCHITECTURE.md#26-alert-delivery) |
 | Transactional outbox | An alert is queued if and only if the incident change that caused it committed. | `incident.Store.Open` (for a new incident and for a rise in severity) and `Resolve` call `Outbox.Enqueue` with the caller's transaction, so the incident row and the outbox row commit together. A refresh that does not raise the severity queues nothing. | `incident`, `coord` | [0007](adr/0007-transactional-outbox-for-alerts.md), [0020](adr/0020-two-stage-alert-delivery.md) | [9.2](spec/ARCHITECTURE.md#92-outbox), [9.3](spec/ARCHITECTURE.md#93-incidents) |
-| Bounded parallelism | Concurrent work is capped at each shared resource. | A concurrency limit per provider (`provider.acquireConcurrency`); the size of the database pool (`database.maxConns`, `store.Open`). The back-fill workers that `ingest.backfillWorkers` configures are not merged, so no worker count bounds back-fill yet. | `rpc`, `store` | [0012](adr/0012-bounded-workers-and-back-pressure.md) | [7.6](spec/ARCHITECTURE.md#76-bounded-work-and-back-pressure) |
+| Bounded parallelism | Concurrent work is capped at each shared resource. | A concurrency limit per provider (`provider.acquireConcurrency`); the size of the database pool (`database.maxConns`, `store.Open`). The number of back-fill workers per chain (`ingest.backfillWorkers`). | `rpc`, `store`, `ingest` | [0012](adr/0012-bounded-workers-and-back-pressure.md) | [7.6](spec/ARCHITECTURE.md#76-bounded-work-and-back-pressure) |
 | Back-pressure | A slow provider or a slow database slows the readers down; nothing queues without bound. | The live stream reads its next range only after the previous one has committed (`Engine` loop); the span of a read shrinks when a provider refuses it and grows again by one eighth (`spanState`); readers wait on the provider's rate limit and concurrency limit. | `ingest`, `rpc` | [0012](adr/0012-bounded-workers-and-back-pressure.md) | [7.6](spec/ARCHITECTURE.md#76-bounded-work-and-back-pressure) |
 | Rate limiting | No provider is sent requests faster than its configured rate over time; a configured burst may go out at once. | A token bucket per provider with a rate and a burst (the `tokens`, `rate` and `burst` fields of `provider` in `internal/rpc`). | `rpc` | [0008](adr/0008-rpc-provider-pool.md) | [5.2](spec/ARCHITECTURE.md#52-provider-pool) |
 | Exponential backoff with jitter | Retries from several chains and processes do not arrive together. | The delay is drawn evenly from `[0, min(max, base * 2^n)]`: RPC retries (`Pool.retryDelay`), engine retries (constants `retryBaseBackoff` 200 ms and `retryMaxBackoff` 10 s in `internal/ingest`), alert redelivery (`delivery.BaseBackoff`, `MaxBackoff`). | `rpc`, `ingest`, `alert/delivery` | [0008](adr/0008-rpc-provider-pool.md), [0007](adr/0007-transactional-outbox-for-alerts.md) | [5.2](spec/ARCHITECTURE.md#52-provider-pool), [7.3](spec/ARCHITECTURE.md#73-the-write-transaction), [26](spec/ARCHITECTURE.md#26-alert-delivery) |

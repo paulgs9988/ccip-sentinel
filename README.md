@@ -15,9 +15,9 @@ keys.
 
 > [!IMPORTANT]
 > **Status: in development.** The service runs end to end on local development chains with simulated CCIP traffic:
-> [`make demo`](#run-it-locally) starts it together with the dashboard. It has not yet been run against a live
-> network, and back-fill of history is in progress. The [status section](#status) says exactly what is implemented,
-> what is in progress and what is planned.
+> [`make demo`](#run-it-locally) starts it together with the dashboard. The service itself has not yet followed a live
+> network; a read-only check of two public networks is [recorded](docs/live-check.md). The
+> [status section](#status) says exactly what is implemented, what is in progress and what is planned.
 
 ## The problem
 
@@ -280,6 +280,7 @@ under test, not merged. "Planned" means not started or not yet verified.
 | Chain access | JSON-RPC client and provider pool: token-bucket rate limits, retries with backoff and jitter, circuit breakers, sticky pinning, per-provider history floors | `internal/rpc` |
 | Following a chain | Finality policy per chain (finality tag or depth), block window, detection of reorganisations | `internal/chain` |
 | Ingestion | Range reads anchored to block hashes; logs, derived state and cursor in one transaction; rollback above the finalized block; halt on a finality violation | `internal/ingest` |
+| History back-fill | History the live stream sets aside (a start far behind the finalized block, a long stop, a contract that joins the log filter) becomes bounded streams of final blocks, read newest first by a fixed number of workers per chain while the live stream follows the head. Until a stream is complete, a message whose execution may lie in its range is reported as not judged (`destination_catching_up`), never as on time | `internal/ingest` |
 | Finality reconciliation | Final ranges are read again through a second provider; a provider that contradicts the record is set aside | `internal/ingest` |
 | Coordination | Leases with fencing tokens, transactional outbox | `internal/coord` |
 | Contract discovery | OnRamps and OffRamps found from the Router; lane status (cursed, disabled) through view calls | `internal/registry` |
@@ -295,13 +296,9 @@ under test, not merged. "Planned" means not started or not yet verified.
 
 ### In progress
 
-- **Back-fill of history.** The service follows each chain from where its live stream starts (by default the
-  finalized block at first start). The engine already records the ranges of history it sets aside to read later: a
-  start far behind the finalized block, a long stop, a contract that joins the log filter. The worker that reads them
-  is not merged. Until it is, the API reports a message whose execution may lie in such a range as not judged
-  (`destination_catching_up`), never as on time.
-- **`sentinel chain inspect` and `sentinel chain resume`**, the operator commands for a halted chain. The binary
-  accepts them and answers that the operation is not available yet.
+- **`sentinel chain inspect` and `sentinel chain resume`**, the operator commands for a chain halted on a finality
+  violation. The operations are in `internal/ingest`, with their tests; the binary accepts the commands and answers
+  that they are not available yet.
 
 ### Planned
 
