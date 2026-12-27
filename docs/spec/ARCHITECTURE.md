@@ -3178,7 +3178,7 @@ ahead of the tables by the work of failed transactions. The tables are the recor
 | `sentinel_registry_unconfirmed_pairs` | gauge | `chain` | Pairs waiting for confirmation (21.1). |
 | `sentinel_registry_status_checks_total` | counter | `chain`, `outcome` (`ok`, `error`) | Status checks (21.3), each with its read of the Router's OffRamp list. |
 | `sentinel_registry_ramps_read_age_seconds` | gauge | `chain` | The service's clock minus `ramps_read_at`: how old the knowledge of the chain's OffRamps is (25.1). Absent while there is none. |
-| `sentinel_lane_side_status` | gauge (0 or 1) | `chain`, `role`, `remote`, `status` (`enabled`, `disabled`, `cursed`, `unknown`) | The conclusions of rule `lane-status/v1` for a side (21.3). |
+| `sentinel_lane_side_status` | gauge (0 or 1) | `chain`, `role`, `remote`, `status` (`enabled`, `disabled`, `cursed`, `unknown`) | The conclusions of rule `lane-status/v1` for a side (21.3), the rule taken over the gates of every pair the status check reads for the side. Four series for each side, each 1 while its statement holds and 0 while it does not: `enabled` and `disabled` state the configuration conclusion, `cursed` the curse conclusion, and `unknown` is 1 while either conclusion is unknown. A side with no such pair has no series. |
 | `sentinel_alert_evaluations_total` | counter | `rule`, `outcome` (`ok`, `error`) | Evaluations of a rule. |
 | `sentinel_alert_evaluation_duration_seconds` | histogram | `rule` | The time one evaluation took. |
 | `sentinel_alert_keys` | gauge | `rule`, `result` (`finding`, `clear`, `unknown`) | Keys by the result of the last evaluation (25.2). A rule that says `unknown` for most of its keys is not watching anything. |
