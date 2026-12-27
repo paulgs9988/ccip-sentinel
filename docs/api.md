@@ -31,7 +31,7 @@ the selectors `3379446385462418246` (`local-a`) and `3379446385462418247` (`loca
 | Methods | `GET` and `HEAD` under `/api/v1`. Any other method on an operation is `405` with `Allow: GET, HEAD`. |
 | Success | `Content-Type: application/json`; the event stream (`/api/v1/stream`) answers `text/event-stream`. |
 | Errors | `Content-Type: application/problem+json`. |
-| Headers | `Cache-Control: no-store` and `X-Request-Id: req-<hex>` on answers under `/api/v1`. |
+| Headers | `Cache-Control: no-store` and `X-Request-Id: req-<hex>` on answers under `/api/v1`. Every answer of the listener, the probes and the dashboard's files included, carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'` and `Referrer-Policy: no-referrer`. |
 | Chain selectors, amounts | Decimal strings. So are the ids of incidents, reorganisations and reconciliation runs. A selector parameter is between 1 and 18446744073709551615, an incident id between 1 and 9223372036854775807. |
 | Hashes, addresses | Lowercase hex with `0x`. A parameter in mixed case is refused. A message id or a transaction hash is exactly 32 bytes, a sender exactly 20. |
 | Times | RFC 3339 in UTC. A time parameter has the form `2026-12-11T10:00:00Z`, with up to nine decimal places on the seconds. |
@@ -515,6 +515,8 @@ curl -s "http://127.0.0.1:8080/api/v1/stats/latency?sourceSelector=$SRC&destSele
 ## 7. Probes and metrics
 
 These are outside `/api/v1`. Every `sentinel run` process serves them, whatever its roles. They take no parameters.
+They answer `GET` and `HEAD`; any other method gets `405` with `Allow: GET, HEAD`. Each answer carries an
+`X-Request-Id`.
 
 | Path | Answer |
 |---|---|

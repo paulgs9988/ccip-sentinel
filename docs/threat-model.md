@@ -34,10 +34,11 @@ names and hosts, error texts, alert channel names, thresholds).
 - `go list -deps ./cmd/sentinel` lists no `internal/sim` package and no third-party signing library.
 
 The simulator (`cmd/simulator`) does send transactions, with accounts held by a local development node. Before it
-writes it checks that the node reports one of the chain ids it was started with (`internal/sim/rpc.go`). Those ids and
-the node addresses are its own command-line flags, so the check catches a mistyped address, not a caller who names a
-real network: the simulator is a tool for local development chains and must never be pointed at anything else. The
-linter forbids go-ethereum (`.golangci.yml`).
+writes it checks three things (`internal/sim/rpc.go`): the node reports one of the chain ids the simulator was started
+with; the node answers `anvil_nodeInfo`, a method of the Anvil development node that an ordinary node does not have;
+and the chain id is not that of a network in the chain presets (`internal/config/presets.go`), so a development node
+that reports a public network's chain id is refused as well. The simulator is a tool for local development chains
+and must never be pointed at anything else. The linter forbids go-ethereum (`.golangci.yml`).
 
 ## 2. Assets
 
@@ -97,7 +98,7 @@ What a provider can do and what a second one buys is specified in
 | A provider answers **calls** falsely: the Router's list of ramps, or the status of a lane. | Discovery keeps only contracts that report a supported type and a matching chain selector, and confirms a pair at a final block. | `registry.Registry.Discover`, `registry.Registry.Confirm`; test `TestDiscoveryConfirmationFilterAndFence` | Discovery, confirmation and status reads use the pool's current provider. **No second provider checks them.** A lying provider can have its own address followed, or report a cursed lane as not cursed. |
 | A provider reports a **false final block**. | A final block that later differs gets a second opinion; if the record is contradicted and not supported, the chain halts and nothing is rewritten. | [7.4](spec/ARCHITECTURE.md#74-rollback); tests `TestIngestionModelDeepReorgHaltsAtFinality`, `TestSecondOpinion` | The finality position is taken from the provider in use. |
 | **Providers share one upstream**, so they fail or lie together. | None. | | Reconciliation then compares a source with itself. Nothing checks that providers are independent. |
-| **Only one provider** is configured. | None beyond the above. The configuration requires at least one and gives no warning. | `internal/config/validate.go` | A second read is the same provider. It can only add logs that were missing. |
+| **Only one provider** is configured. | None beyond the above. The configuration requires at least one, and `sentinel run` logs a warning for each chain that ends up with a single provider. | `internal/config/validate.go`; `warnSingleProviders` in `cmd/sentinel/run.go` | A second read is the same provider. It can only add logs that were missing. |
 | A **reorganisation beyond finality**. | The chain halts with an incident. | [ADR 0013](adr/0013-halting-and-resuming-a-chain.md) | The operator commands that resume such a chain are not implemented yet (README status). |
 | **Look-alike events** from an attacker's contract. | Only addresses the configured Router names, plus the operator's `extraContracts`, and five event topics are read; an answer outside the filter is refused. | [21.2](spec/ARCHITECTURE.md#212-the-filter); `registry.Registry.Discover`; `rpc.Endpoint.Logs` | An `extraContracts` entry that fails validation is only warned about. The history of a newly followed address from before the Router named it is accepted ([21.1](spec/ARCHITECTURE.md#211-discovery)). |
 | **Malformed or hostile log data** reaches the decoder. | Strict decoding with bounds; a 2.0 message id is recomputed; a log that does not decode is quarantined with an incident. | `internal/ccip`; tests `TestStrictness`, `TestDecodeAllocationBound`; `TestProjectQuarantinesBadLogAndContinuesThenRevertClearsIt` in `internal/lifecycle` | Fuzz targets run on their seed corpus only in `make verify`. While an execution log is quarantined the lane is not judged late. |
@@ -151,6 +152,7 @@ The API has **no authentication**
 | **Path traversal**, hidden files, or a **symbolic link** that leaves the directory. | Files are opened below a root handle, paths are validated, names beginning with a dot and anything that is not a regular file are refused, no directory listing. `/api/` paths are never files. | `staticHandler` in `cmd/sentinel/run.go`; tests `TestStaticHandlerServesSPAWithoutListingsOrHiddenFiles`, `TestStaticHandlerConfinesSymbolicLinks`, `TestProcessHandlerReservesEveryAPISlashPath` | Everything else in the directory is public. Point `staticDir` only at the built dashboard. |
 | **Markup injection** from chain data or error texts. | The API serves addresses, hashes and return data as hex. The dashboard's source uses no `dangerouslySetInnerHTML`, `innerHTML` or `eval`. An incident's evidence link is followed only for `/api/v1/` paths and `http` or `https` URLs. | `internal/api/json.go`; `web/src/pages/IncidentDetailPage.tsx` | **No `Content-Security-Policy`, `X-Content-Type-Options` or frame protection is sent**, so there is no second line of defence and the pages can be framed. |
 | Another **web site reads the API** from a visitor's browser. | No CORS header unless the origin is listed exactly. | `withCORS` in `cmd/sentinel/run.go` | CORS does not restrict clients that are not browsers. |
+| A page **frames the dashboard**, or a browser **guesses the type** of a file. | Every response of the listener carries `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. Dashboard files are served with a type named by their extension. | `withListenerHeaders` and `staticContentType` in `cmd/sentinel/run.go`; test `TestProcessHandlerResponseContract` | No policy restricts scripts or styles. |
 
 ### 4.5 Alert endpoints
 
@@ -192,9 +194,10 @@ An operator must cover these, or accept them.
 1. No authentication or authorisation on the API, the dashboard, `/metrics` or the probes.
 2. No TLS on the listener.
 3. No rate limit, connection limit or per-caller stream limit.
-4. No security headers (content security policy, content type options, framing).
+4. No content security policy for scripts and styles. The listener sets only the headers against framing, type
+   guessing and referrer leakage (section 4.4).
 5. No `Host` header check.
-6. No check that providers are independent, and no warning for a single provider.
+6. No check that providers are independent. A single provider is accepted, with a warning in the log.
 7. No second provider for contract calls: discovery, confirmation and lane status.
 8. With one or two providers, an invented log can survive the final-range check (section 4.1).
 9. No supported way yet to resume a chain halted by a finality violation.
@@ -212,13 +215,13 @@ An operator must cover these, or accept them.
     block.
 18. Block times are believed as a provider gives them.
 19. No limit on the size of a single message's detail.
-20. The simulator checks chain ids against its own command-line flags; nothing stops a caller from naming a real
-    network.
+20. The simulator's checks (section 1) refuse the preset networks and every node that is not a development node. A
+    network outside the presets whose node answered `anvil_nodeInfo` would pass.
 
 ## 6. Deployment checklist
 
 - [ ] Keep `http.listen` on loopback or a private network. To offer it further, put a proxy in front with TLS,
-  authentication, rate and connection limits and security headers, and restrict `/metrics`.
+  authentication, rate and connection limits and a content security policy, and restrict `/metrics`.
 - [ ] Run the `api` role in its own process (`--roles api`) when others can reach it, so that it has its own pool.
 - [ ] Give every chain at least two independently operated providers; three to outvote one that adds logs.
 - [ ] Put keyed provider URLs in variables (`urlEnv`), and set `hideHost` when the host name carries the key.

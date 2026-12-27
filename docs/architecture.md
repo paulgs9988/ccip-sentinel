@@ -333,16 +333,16 @@ passes in. Labels are bounded: a chain name, never a URL, hash or address ([16 M
 | `sentinel_incidents_open` | Open incidents by kind and severity. |
 | `sentinel_retention_` | Rows deleted and retention errors per table. |
 | `sentinel_db_pool_` | Database pool use. |
-| `sentinel_ccip_`, `sentinel_lifecycle_`, `sentinel_registry_` | Events and decode failures, projector time and summaries written, contracts on record. The gauge `sentinel_lane_side_status`, which the specification defines for lane status ([30](spec/ARCHITECTURE.md#30-protocol-metrics)), is not exported yet. |
+| `sentinel_ccip_`, `sentinel_lifecycle_`, `sentinel_registry_` | Events and decode failures, projector time and summaries written, contracts on record, and for each side of a lane the conclusions of the lane status rule (`sentinel_lane_side_status`, [30](spec/ARCHITECTURE.md#30-protocol-metrics)). |
 | `sentinel_message_`, `sentinel_messages_` | Messages pending by state, execution and finality latency as the process saw it. |
 | `sentinel_alert_` | Rule evaluations and their results, delivery attempts. |
 | `sentinel_http_`, `sentinel_stream_` | API requests and latency, open event streams, events and resyncs sent. |
 
-The probes are served by every process. `/healthz` answers 200 while the process runs. `/readyz` answers 200 only when
-the database answers and `schema_migrations` holds the version this binary embeds; otherwise 503 with the failing
-check named. The `/metrics` handler continues past a collector that fails, so a database outage costs the database-backed
-series and nothing else. Logs are structured (`log/slog`), as JSON or text and at a level set in the `log` section of
-the configuration. Prometheus rules and Grafana dashboards are in `deploy/`.
+The probes are served by every process, for `GET` and `HEAD`. `/healthz` answers 200 while the process runs. `/readyz`
+answers 200 only when the database answers and `schema_migrations` holds the version this binary embeds; otherwise 503
+with the failing check named. The `/metrics` handler continues past a collector that fails, so a database outage costs
+the database-backed series and nothing else. Logs are structured (`log/slog`), as JSON or text and at a level set in
+the `log` section of the configuration. Prometheus rules and Grafana dashboards are in `deploy/`.
 
 ## Where to read next
 
