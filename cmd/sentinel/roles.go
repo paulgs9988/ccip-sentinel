@@ -72,6 +72,13 @@ type projectorSink struct {
 	logger    *slog.Logger
 }
 
+type ingestionRuntime struct {
+	window    *chain.Store
+	shared    *coordination
+	projector *lifecycle.Projector
+	sink      projectorSink
+}
+
 func (s projectorSink) Project(ctx context.Context, tx pgx.Tx, change core.Change) error {
 	err := s.projector.Project(ctx, tx, change)
 	if err != nil && ctx.Err() == nil {
@@ -88,15 +95,20 @@ func (s projectorSink) RetryLogs(ctx context.Context, tx pgx.Tx, retry core.LogR
 	return more, err
 }
 
-func (a application) newIndexer(
+func (a application) newIngestionRuntime(
 	configured *config.Config,
 	pool *pgxpool.Pool,
-	window *chain.Store,
-	shared *coordination,
 	metrics *sharedRegistry,
 	logger *slog.Logger,
-	restarts *prometheus.CounterVec,
-) (*indexerRole, error) {
+) (*ingestionRuntime, error) {
+	window, err := chain.NewStore(pool, metrics)
+	if err != nil {
+		return nil, err
+	}
+	shared, err := a.newCoordination(configured, pool, metrics)
+	if err != nil {
+		return nil, err
+	}
 	projector, err := lifecycle.New(
 		configured.LifecycleProjector(), configured.LifecycleChains(), pool,
 		shared.incidents, a.clock, metrics,
@@ -105,6 +117,44 @@ func (a application) newIndexer(
 		return nil, err
 	}
 	sink := projectorSink{projector: projector, logger: logger}
+	return &ingestionRuntime{
+		window: window, shared: shared, projector: projector, sink: sink,
+	}, nil
+}
+
+func (a application) newConfiguredProviderPool(
+	configured *config.Config,
+	configuredChain config.ChainConfig,
+	providers []rpc.ProviderConfig,
+	httpClient *http.Client,
+	metrics prometheus.Registerer,
+) (*rpc.Pool, error) {
+	poolConfig, err := configured.RPCPool(configuredChain.Selector)
+	if err != nil {
+		return nil, err
+	}
+	random, err := newRandom()
+	if err != nil {
+		return nil, err
+	}
+	providerPool, err := rpc.NewPool(
+		configuredChain.ChainID, poolConfig, providers, httpClient, a.clock,
+		random, metrics, configuredChain.Name,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("chain %s provider pool: %w", configuredChain.Name, err)
+	}
+	return providerPool, nil
+}
+
+func (a application) newIndexer(
+	configured *config.Config,
+	pool *pgxpool.Pool,
+	runtime *ingestionRuntime,
+	metrics *sharedRegistry,
+	logger *slog.Logger,
+	restarts *prometheus.CounterVec,
+) (*indexerRole, error) {
 	transport := newProviderTransport(len(configured.Chains))
 	httpClient := &http.Client{Transport: transport}
 	result := &indexerRole{
@@ -115,40 +165,31 @@ func (a application) newIndexer(
 		closeIdle: transport.CloseIdleConnections,
 	}
 	for _, configuredChain := range configured.Chains {
-		poolConfig, err := configured.RPCPool(configuredChain.Selector)
-		if err != nil {
-			return nil, err
-		}
 		providers, err := configured.Providers(configuredChain.Selector)
 		if err != nil {
 			return nil, err
 		}
-		random, err := newRandom()
+		providerPool, err := a.newConfiguredProviderPool(
+			configured, configuredChain, providers, httpClient, metrics,
+		)
 		if err != nil {
 			return nil, err
 		}
-		providerPool, err := rpc.NewPool(
-			configuredChain.ChainID, poolConfig, providers, httpClient, a.clock,
-			random, metrics, configuredChain.Name,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("chain %s provider pool: %w", configuredChain.Name, err)
-		}
 		statusWriter, err := rpc.NewStatusWriter(
-			pool, providerPool, a.clock, configured.RPC.ProbeInterval, shared.holder,
+			pool, providerPool, a.clock, configured.RPC.ProbeInterval, runtime.shared.holder,
 		)
 		if err != nil {
 			return nil, err
 		}
 		view, err := chain.NewView(
-			configuredChain.ChainID, configuredChain.Finality, window, a.clock,
+			configuredChain.ChainID, configuredChain.Finality, runtime.window, a.clock,
 			configured.ChainObservation(configuredChain), metrics,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("chain %s view: %w", configuredChain.Name, err)
 		}
 		contractRegistry, err := registry.New(
-			pool, providerPool, view, shared.leases, shared.incidents, window,
+			pool, providerPool, view, runtime.shared.leases, runtime.shared.incidents, runtime.window,
 			a.clock, logger, configured.RegistryFor(configuredChain), metrics,
 		)
 		if err != nil {
@@ -156,8 +197,8 @@ func (a application) newIndexer(
 		}
 		engine, err := ingest.NewEngine(
 			configuredChain.ChainID, configured.Ingestion(configuredChain), ingest.Dependencies{
-				Pinner: providerPool, View: view, Window: window, Leases: shared.leases,
-				Incidents: shared.incidents, Sink: sink, Clock: a.clock,
+				Pinner: providerPool, View: view, Window: runtime.window, Leases: runtime.shared.leases,
+				Incidents: runtime.shared.incidents, Sink: runtime.sink, Clock: a.clock,
 			}, pool, metrics,
 		)
 		if err != nil {
@@ -165,14 +206,14 @@ func (a application) newIndexer(
 		}
 		result.chains = append(result.chains, &chainWorker{
 			name: configuredChain.Name, chainID: configuredChain.ChainID, clock: a.clock,
-			runner: shared.runner, pool: providerPool, status: statusWriter,
-			registry: contractRegistry, engine: engine, projector: projector,
-			leases: shared.leases, logger: logger,
+			runner: runtime.shared.runner, pool: providerPool, status: statusWriter,
+			registry: contractRegistry, engine: engine, projector: runtime.projector,
+			leases: runtime.shared.leases, logger: logger,
 		})
 	}
 	retention, err := maintenance.New(
-		pool, shared.runner, shared.leases, a.clock, configured.MaintenanceJob(),
-		retentionTasks(configured, projector.PruneOrphaned), metrics,
+		pool, runtime.shared.runner, runtime.shared.leases, a.clock, configured.MaintenanceJob(),
+		retentionTasks(configured, runtime.projector.PruneOrphaned), metrics,
 	)
 	if err != nil {
 		return nil, err

@@ -23,9 +23,7 @@ func TestEveryConfigurationKeyHasAWiringDestination(t *testing.T) {
 			t.Errorf("accepted configuration key %q has no wiring destination", key)
 		}
 	}
-	wantGaps := map[string]string{
-		"ingest.backfillWorkers": "internal/ingest accepts the count but does not yet run back-fill workers",
-	}
+	wantGaps := map[string]string{}
 	if gaps := config.UnsupportedParameters(); !reflect.DeepEqual(gaps, wantGaps) {
 		t.Fatalf("unsupported section 17 parameters = %#v, want %#v", gaps, wantGaps)
 	}

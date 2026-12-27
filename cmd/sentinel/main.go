@@ -18,10 +18,11 @@ import (
 const shutdownDeadline = 15 * time.Second
 
 type application struct {
-	stdout io.Writer
-	stderr io.Writer
-	clock  core.Clock
-	env    config.Env
+	stdout      io.Writer
+	stderr      io.Writer
+	clock       core.Clock
+	env         config.Env
+	resumeChain resumeChainFunc
 }
 
 type usageError struct {
@@ -139,7 +140,8 @@ Commands:
   migrate up|status
   config check
   run
-  chain inspect|resume
+  chain inspect --config FILE --chain NAME [--provider NAME]
+  chain resume --config FILE --chain NAME [--provider NAME] [--rewind-to BLOCK]
   decode retry
   live-check
 `

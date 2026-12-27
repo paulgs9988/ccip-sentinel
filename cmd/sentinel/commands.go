@@ -6,19 +6,60 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/paulgs9988/ccip-sentinel/db"
 	"github.com/paulgs9988/ccip-sentinel/internal/buildinfo"
 	"github.com/paulgs9988/ccip-sentinel/internal/config"
 	"github.com/paulgs9988/ccip-sentinel/internal/coord"
+	"github.com/paulgs9988/ccip-sentinel/internal/core"
+	"github.com/paulgs9988/ccip-sentinel/internal/ingest"
 	"github.com/paulgs9988/ccip-sentinel/internal/lifecycle"
+	"github.com/paulgs9988/ccip-sentinel/internal/rpc"
 	"github.com/paulgs9988/ccip-sentinel/internal/store"
 	"github.com/paulgs9988/ccip-sentinel/internal/store/migrate"
 )
+
+type resumeChainFunc func(
+	context.Context,
+	*pgxpool.Pool,
+	core.ChainID,
+	*uint64,
+	core.LeaseManager,
+	core.BlockWindowWriter,
+	core.IncidentStore,
+	core.LogSink,
+	core.ChainClient,
+	core.Clock,
+	prometheus.Registerer,
+) error
+
+type decimalBlockFlag struct{ value uint64 }
+
+func (f *decimalBlockFlag) String() string { return strconv.FormatUint(f.value, 10) }
+
+func (f *decimalBlockFlag) Set(value string) error {
+	if value == "" {
+		return errors.New("block must contain decimal digits")
+	}
+	for _, character := range value {
+		if character < '0' || character > '9' {
+			return errors.New("block must contain decimal digits")
+		}
+	}
+	parsed, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		return fmt.Errorf("block must be an unsigned decimal integer: %w", err)
+	}
+	f.value = parsed
+	return nil
+}
 
 const (
 	versionUsage = "Usage: sentinel version\n"
@@ -26,7 +67,9 @@ const (
 `
 	configUsage = `Usage: sentinel config check --config FILE
 `
-	chainUsage = `Usage: sentinel chain <inspect|resume> --config FILE --chain NAME [--rewind-to BLOCK]
+	chainUsage = `Usage:
+  sentinel chain inspect --config FILE --chain NAME [--provider NAME]
+  sentinel chain resume --config FILE --chain NAME [--provider NAME] [--rewind-to BLOCK]
 `
 	decodeUsage = `Usage: sentinel decode retry --config FILE --chain NAME
 `
@@ -142,7 +185,7 @@ func (a application) runConfig(args []string) error {
 	return err
 }
 
-func (a application) runChain(_ context.Context, args []string) error {
+func (a application) runChain(ctx context.Context, args []string) error {
 	if len(args) == 1 && isHelpFlag(args[0]) {
 		return &helpRequest{usage: chainUsage}
 	}
@@ -156,7 +199,9 @@ func (a application) runChain(_ context.Context, args []string) error {
 	flags := newFlagSet("chain " + action)
 	path := flags.String("config", "", "configuration file")
 	chainName := flags.String("chain", "", "configured chain name")
-	flags.Uint64("rewind-to", 0, "last block known to be final")
+	providerName := flags.String("provider", "", "configured provider name")
+	var rewindTo decimalBlockFlag
+	flags.Var(&rewindTo, "rewind-to", "last block known to be final")
 	if err := parseFlags(flags, args[1:], chainUsage); err != nil {
 		return err
 	}
@@ -166,17 +211,211 @@ func (a application) runChain(_ context.Context, args []string) error {
 	if action == "inspect" && flagWasSet(flags, "rewind-to") {
 		return commandUsage(errors.New("--rewind-to is valid only for chain resume"), chainUsage)
 	}
+	if flagWasSet(flags, "provider") && *providerName == "" {
+		return commandUsage(errors.New("--provider must not be empty"), chainUsage)
+	}
 	configured, err := config.Load(*path, a.env)
 	if err != nil {
+		if action == "resume" {
+			return resumeCommandError("", err, false)
+		}
 		return err
 	}
-	if _, ok := configured.ChainByName(*chainName); !ok {
-		return fmt.Errorf("chain %q is not configured", *chainName)
+	selected, ok := configured.ChainByName(*chainName)
+	if !ok {
+		err = fmt.Errorf("chain %q is not configured", *chainName)
+		if action == "resume" {
+			return resumeCommandError(*chainName, err, false)
+		}
+		return err
 	}
+	providers, err := configured.Providers(selected.Selector)
+	if err != nil {
+		if action == "resume" {
+			return resumeCommandError(selected.Name, err, false)
+		}
+		return err
+	}
+	provider, available, ok := selectOperatorProvider(providers, *providerName)
+	if !ok {
+		err = fmt.Errorf("provider %q is not configured for chain %q; available providers: %s",
+			*providerName, selected.Name, strings.Join(available, ", "))
+		if action == "resume" {
+			return resumeCommandError(selected.Name, err, false)
+		}
+		return err
+	}
+	pool, _, err := openConfiguredDatabase(ctx, configured, "ccip-sentinel-chain-"+action)
+	if err != nil {
+		if action == "resume" {
+			return resumeCommandError(selected.Name, err, false)
+		}
+		return err
+	}
+	defer pool.Close()
+	metrics := newSharedRegistry()
 	if action == "inspect" {
-		return errors.New("chain inspect requires an exported ingest inspection operation")
+		client, closeClient, err := a.newOperatorProvider(ctx, configured, selected, provider, metrics)
+		if err != nil {
+			return err
+		}
+		defer closeClient()
+		result, err := ingest.InspectChain(
+			ctx, pool, selected.ChainID, client, configured.Chain.WalkBatchSize,
+		)
+		if err != nil {
+			return err
+		}
+		return a.printInspection(selected.Name, result)
 	}
-	return errors.New("chain resume requires an exported ingest resume operation")
+	logger, err := configuredLogger(configured.Log, ioDiscard{})
+	if err != nil {
+		return resumeCommandError(selected.Name, err, false)
+	}
+	runtime, err := a.newIngestionRuntime(configured, pool, metrics, logger)
+	if err != nil {
+		return resumeCommandError(selected.Name, err, false)
+	}
+	var client core.ChainClient
+	closeClient := func() {}
+	var rewind *uint64
+	var rewindCursor uint64
+	if flagWasSet(flags, "rewind-to") {
+		rewind = &rewindTo.value
+		var fromBlock uint64
+		if err := pool.QueryRow(ctx, `SELECT from_block FROM ingest_cursors
+		WHERE chain_id = $1 AND stream = 'live'`, selected.ChainID).Scan(&fromBlock); err != nil {
+			return resumeCommandError(selected.Name, store.Classify(err), false)
+		}
+		rewindCursor = max(*rewind+1, fromBlock)
+		client, closeClient, err = a.newOperatorProvider(ctx, configured, selected, provider, metrics)
+		if err != nil {
+			return resumeCommandError(selected.Name, err, false)
+		}
+	}
+	defer closeClient()
+	resume := a.resumeChain
+	if resume == nil {
+		resume = ingest.ResumeChain
+	}
+	err = resume(
+		ctx, pool, selected.ChainID, rewind, runtime.shared.leases, runtime.window,
+		runtime.shared.incidents, runtime.sink, client, a.clock, metrics,
+	)
+	if err != nil {
+		return resumeCommandError(selected.Name, err, ingest.ResumeOutcomeUnknown(err))
+	}
+	if rewind == nil {
+		_, err = fmt.Fprintf(a.stdout, "chain=%s stream=live resumed\n", selected.Name)
+		return err
+	}
+	_, err = fmt.Fprintf(a.stdout,
+		"chain=%s stream=live rewound_to=%d cursor_next_block=%d resumed\n",
+		selected.Name, *rewind, rewindCursor)
+	return err
+}
+
+func resumeCommandError(chainName string, err error, outcomeUnknown bool) error {
+	command := "chain resume failed"
+	if chainName != "" {
+		command = "chain " + chainName + " live stream resume failed"
+	}
+	if core.KindOf(err) == core.KindInvalidRequest {
+		command = strings.TrimSuffix(command, " failed") + " refused"
+	}
+	if outcomeUnknown {
+		return fmt.Errorf("%s: %s; outcome is not known; the change is made in one transaction and was therefore made in full or not at all; check the chain's status before running the command again",
+			command, oneLine(err))
+	}
+	return fmt.Errorf("%s: %s; nothing was changed", command, oneLine(err))
+}
+
+func selectOperatorProvider(
+	providers []rpc.ProviderConfig,
+	name string,
+) (rpc.ProviderConfig, []string, bool) {
+	names := make([]string, 0, len(providers))
+	for _, provider := range providers {
+		names = append(names, provider.Name)
+		if name != "" && provider.Name == name {
+			return provider, names, true
+		}
+	}
+	if name == "" && len(providers) != 0 {
+		return providers[0], names, true
+	}
+	return rpc.ProviderConfig{}, names, false
+}
+
+func (a application) newOperatorProvider(
+	ctx context.Context,
+	configured *config.Config,
+	chain config.ChainConfig,
+	provider rpc.ProviderConfig,
+	metrics prometheus.Registerer,
+) (core.ChainClient, func(), error) {
+	transport := newProviderTransport(1)
+	providerPool, err := a.newConfiguredProviderPool(
+		configured, chain, []rpc.ProviderConfig{provider}, &http.Client{Transport: transport}, metrics,
+	)
+	if err != nil {
+		transport.CloseIdleConnections()
+		return nil, nil, err
+	}
+	client, release, err := providerPool.Pin(ctx)
+	if err != nil {
+		transport.CloseIdleConnections()
+		return nil, nil, err
+	}
+	return client, func() {
+		release()
+		transport.CloseIdleConnections()
+	}, nil
+}
+
+func (a application) printInspection(
+	chainName string,
+	result ingest.InspectResult,
+) error {
+	if _, err := fmt.Fprintf(a.stdout, "chain=%s\nprovider=%s\nstate=%s\n",
+		chainName, result.Provider, result.State); err != nil {
+		return err
+	}
+	if result.RecordedFinalized == nil {
+		if _, err := fmt.Fprintln(a.stdout, "recorded_finalized_block=none"); err != nil {
+			return err
+		}
+	} else if _, err := fmt.Fprintf(a.stdout, "recorded_finalized_block=%d\n",
+		result.RecordedFinalized.Number); err != nil {
+		return err
+	}
+	if result.Agreement != nil {
+		if _, err := fmt.Fprintf(a.stdout, "agreement_block=%d\nagreement_hash=%s\n",
+			result.Agreement.Number, result.Agreement.Hash.Hex()); err != nil {
+			return err
+		}
+	}
+	if result.FirstMismatch != nil {
+		if _, err := fmt.Fprintf(a.stdout, "mismatch_block=%d\nmismatch_stored_hash=%s\n",
+			result.FirstMismatch.Number, result.FirstMismatch.Hash.Hex()); err != nil {
+			return err
+		}
+	}
+	if result.State == ingest.InspectUndetermined {
+		if _, err := fmt.Fprintf(a.stdout, "reason=%s\n", oneLine(errors.New(result.Reason))); err != nil {
+			return err
+		}
+	}
+	if result.Agreement == nil || result.RecordedFinalized == nil {
+		_, err := fmt.Fprintln(a.stdout, "The available evidence supports no conclusion and no --rewind-to block.")
+		return err
+	}
+	if result.Agreement.Number < result.RecordedFinalized.Number {
+		_, err := fmt.Fprintf(a.stdout, "Evidence supports --rewind-to %d.\n", result.Agreement.Number)
+		return err
+	}
+	_, err := fmt.Fprintln(a.stdout, "Evidence supports resume without a rewind.")
+	return err
 }
 
 func (a application) runDecode(ctx context.Context, args []string) error {

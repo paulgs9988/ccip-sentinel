@@ -87,10 +87,6 @@ func (a application) runService(ctx context.Context, args []string) error {
 	if err := metrics.Register(newPoolCollector(pool)); err != nil {
 		return fmt.Errorf("register database pool metrics: %w", err)
 	}
-	window, err := chain.NewStore(pool, metrics)
-	if err != nil {
-		return err
-	}
 	restarts := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "sentinel_role_restarts_total",
 		Help: "Role runs restarted after a component error.",
@@ -99,8 +95,20 @@ func (a application) runService(ctx context.Context, args []string) error {
 		return fmt.Errorf("register role restart metric: %w", err)
 	}
 
+	var runtime *ingestionRuntime
 	var shared *coordination
-	if roles["indexer"] || roles["alerts"] {
+	if roles["indexer"] {
+		runtime, err = a.newIngestionRuntime(configured, pool, metrics, logger)
+		if err != nil {
+			return err
+		}
+		shared = runtime.shared
+	} else {
+		if _, err := chain.NewStore(pool, metrics); err != nil {
+			return err
+		}
+	}
+	if roles["alerts"] && shared == nil {
 		shared, err = a.newCoordination(configured, pool, metrics)
 		if err != nil {
 			return err
@@ -109,7 +117,7 @@ func (a application) runService(ctx context.Context, args []string) error {
 
 	var indexer *indexerRole
 	if roles["indexer"] {
-		indexer, err = a.newIndexer(configured, pool, window, shared, metrics, logger, restarts)
+		indexer, err = a.newIndexer(configured, pool, runtime, metrics, logger, restarts)
 		if err != nil {
 			return err
 		}

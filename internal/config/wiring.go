@@ -30,9 +30,7 @@ func KnownKeys() []string {
 // implementation cannot honour end to end. Keeping them beside KnownKeys
 // makes incomplete behaviour visible even when an owner accepts the value.
 func UnsupportedParameters() map[string]string {
-	return map[string]string{
-		"ingest.backfillWorkers": "internal/ingest accepts the count but does not yet run back-fill workers",
-	}
+	return map[string]string{}
 }
 
 func walkKnownKeys(value reflect.Type, prefix string, keys *[]string) {
