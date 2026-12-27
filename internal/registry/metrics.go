@@ -40,6 +40,7 @@ func newRegistryMetrics(
 		"discoveries":     metrics.discoveries,
 		"status checks":   metrics.statusChecks,
 		"database gauges": newRegistryCollector(pool, clock, cfg),
+		"lane status":     newLaneStatusCollector(pool, cfg),
 	} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("register registry %s metric: %w", name, err)

@@ -30,7 +30,7 @@ type Registry struct {
 	changes chan struct{}
 }
 
-// New constructs a per-chain registry and registers its five protocol
+// New constructs a per-chain registry and registers its six protocol
 // metrics. The ChainView is used only by confirmation.
 func New(
 	pool *pgxpool.Pool,
