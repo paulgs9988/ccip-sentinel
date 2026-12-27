@@ -6,9 +6,9 @@ document and the specification differ, the specification wins. Section numbers i
 The database has its own document: [database.md](database.md).
 
 The [README status section](../README.md#status) says what is implemented today. This document describes the design as
-the specification gives it. Three things the specification describes are not on `main` yet: the workers that read
-back-fill ranges (the ranges are recorded), the operations behind `sentinel chain inspect` and `chain resume`, and
-`sentinel live-check`. They are named where they matter.
+the specification gives it. Two things the specification describes are not on `main` yet: the workers that read
+back-fill ranges (the ranges are recorded) and the operations behind `sentinel chain inspect` and `chain resume`.
+They are named where they matter.
 
 ## What the system is
 
@@ -230,9 +230,10 @@ README).
 
 ## The process model
 
-There is one binary, `sentinel`, with the subcommands `version`, `migrate up|status`, `config check`, `run` and
-`decode retry`. `chain inspect` and `chain resume` are accepted by the command line and answer that the operation is not
-available yet; `live-check` is not there yet ([4](spec/ARCHITECTURE.md#4-process-model),
+There is one binary, `sentinel`, with the subcommands `version`, `migrate up|status`, `config check`, `run`,
+`decode retry` and `live-check`, a read-only check against the configured endpoints that needs no database
+([live-check.md](live-check.md)). `chain inspect` and `chain resume` are accepted by the command line and answer that
+the operation is not available yet ([4](spec/ARCHITECTURE.md#4-process-model),
 [ADR 0011](adr/0011-one-binary-with-roles.md)).
 
 `sentinel run --config FILE --roles indexer,alerts,api` starts the roles named (all three by default). The roles are

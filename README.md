@@ -291,6 +291,7 @@ under test, not merged. "Planned" means not started or not yet verified.
 | Local simulation | Solidity harness contracts and a simulator that drives them on two local chains. CI runs the simulator's scenarios against real local nodes, and then the service against the simulator for a minute (`make demo`), failing unless messages are tracked to their execution | `contracts/`, `internal/sim`, `cmd/simulator`, `tools/demo` |
 | Monitoring assets | Prometheus alert rules and five Grafana dashboards, checked by a test against the metric names of the specification | `deploy/` |
 | Chain presets | Ethereum, Arbitrum One, Base, OP Mainnet, Polygon PoS, Avalanche C-Chain, BNB Smart Chain; Sepolia testnets and Fuji; local development chains | `internal/config` |
+| Live check | `sentinel live-check` reads chain identity, head and finality, the Router's ramps and a short window of final blocks from the endpoints of a configuration, without a database. `config/live.example.yaml` names public endpoints for Ethereum and BNB Smart Chain; a run against both is [recorded with its date](docs/live-check.md) | `cmd/sentinel`, `config/` |
 
 ### In progress
 
@@ -307,8 +308,8 @@ under test, not merged. "Planned" means not started or not yet verified.
 - A wider fault-injection suite for the built binary: provider faults, a database outage, deep reorganisations, each
   with its recovery. The integration suite above covers kills, lease hand-over and one reorganisation.
 - A benchmark with its raw results committed.
-- A check of live mode against public endpoints. The decoders are already tested against real mainnet transactions;
-  the whole service has not yet been run against a live network.
+- The whole service run against a live network. `sentinel live-check` has read both networks of the example
+  configuration ([record](docs/live-check.md)); `sentinel run` has not yet followed one.
 - The Docker Compose stack in `deploy/`, verified end to end.
 - The dashboard verified against the running service in a browser. Today its tests run against the API's schema,
   and the running service serves it (`make demo`).
@@ -329,7 +330,8 @@ make e2e              # the simulator's scenarios on two local development chain
 ```
 
 CI runs the same targets against its own PostgreSQL service. `make help` lists the rest. The test suites use local
-services only; anything that touches a public network is a separate, opt-in command.
+services only; anything that touches a public network is a separate, opt-in command: `make live-check`
+([Live check](docs/live-check.md)).
 
 ## Design decisions
 
@@ -392,6 +394,7 @@ web/             the React dashboard
 - [Architecture map](docs/architecture.md): the parts, the packages, where each pattern is implemented.
 - [Database](docs/database.md): every table, its keys, its indexes, who writes and reads it.
 - [Threat model](docs/threat-model.md): each threat, the control in the code, and what is not addressed.
+- [Live check](docs/live-check.md): the read-only check against public networks, with the record of a run.
 - [Architecture specification](docs/spec/ARCHITECTURE.md): the complete design.
 - [Decision records](docs/adr/README.md).
 - [Protocol research notes](docs/research/), with sources.

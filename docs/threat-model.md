@@ -6,7 +6,8 @@ This document is for the person who deploys the service. A **control** is listed
 configuration of this repository; the path beside it is where to look. A test name means that a test exists, not that
 it was run for this document. What has no control is written under residual risk and collected in
 [Not addressed](#5-not-addressed). The [status table of the README](../README.md#status) says what is implemented; the
-service has not been run as a whole against a public network.
+service has not been run as a whole against a public network. A read-only check has been
+([live-check.md](live-check.md)).
 
 The contract is [the specification](spec/ARCHITECTURE.md). Behaviour under faults is in
 [failure scenarios](failure-scenarios.md) and is not repeated here. The API is described in [api.md](api.md).
