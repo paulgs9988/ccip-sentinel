@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,6 +14,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -69,6 +72,7 @@ func (a application) runService(ctx context.Context, args []string) error {
 		return err
 	}
 	slog.SetDefault(logger)
+	warnSingleProviders(logger, configured)
 
 	pool, schemaVersion, err := openConfiguredDatabase(ctx, configured, "ccip-sentinel-run")
 	if err != nil {
@@ -289,11 +293,11 @@ func processHandler(
 	apiServer *api.Server,
 ) (http.Handler, error) {
 	mux := http.NewServeMux()
-	mux.Handle("/healthz", api.HealthHandler())
-	mux.Handle("/readyz", api.ReadinessHandler(pool, schemaVersion, configured.API.QueryTimeout))
-	mux.Handle("/metrics", promhttp.HandlerFor(metrics.registry, promhttp.HandlerOpts{
+	mux.Handle("/healthz", getAndHeadOnly(api.HealthHandler()))
+	mux.Handle("/readyz", getAndHeadOnly(api.ReadinessHandler(pool, schemaVersion, configured.API.QueryTimeout)))
+	mux.Handle("/metrics", getAndHeadOnly(promhttp.HandlerFor(metrics.registry, promhttp.HandlerOpts{
 		ErrorHandling: promhttp.ContinueOnError,
-	}))
+	})))
 	if apiServer != nil {
 		apiHandler := withCORS(apiServer.Handler(), configured.HTTP.CORSOrigins)
 		mux.Handle("/api/v1", apiHandler)
@@ -310,7 +314,62 @@ func processHandler(
 	}
 	mux.Handle("/api", rootHandler)
 	mux.Handle("/", rootHandler)
-	return mux, nil
+	return withListenerHeaders(mux), nil
+}
+
+func warnSingleProviders(logger *slog.Logger, configured *config.Config) {
+	for _, chain := range configured.Chains {
+		providers := 0
+		for _, provider := range chain.Providers {
+			if !provider.Excluded {
+				providers++
+			}
+		}
+		if providers == 1 {
+			logger.Warn("chain has a single provider; second reads go to the same provider", "chain", chain.Name)
+		}
+	}
+}
+
+type headOnlyResponseWriter struct{ http.ResponseWriter }
+
+func (*headOnlyResponseWriter) Write(body []byte) (int, error) { return len(body), nil }
+
+func getAndHeadOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		switch request.Method {
+		case http.MethodGet:
+			next.ServeHTTP(response, request)
+		case http.MethodHead:
+			getRequest := request.Clone(request.Context())
+			getRequest.Method = http.MethodGet
+			next.ServeHTTP(&headOnlyResponseWriter{ResponseWriter: response}, getRequest)
+		default:
+			response.Header().Set("Allow", "GET, HEAD")
+			http.Error(response, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+}
+
+var processRequestSequence atomic.Uint64
+
+func withListenerHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		response.Header().Set("X-Content-Type-Options", "nosniff")
+		response.Header().Set("X-Frame-Options", "DENY")
+		response.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		response.Header().Set("Referrer-Policy", "no-referrer")
+		response.Header().Set("X-Request-Id", processRequestID())
+		next.ServeHTTP(response, request)
+	})
+}
+
+func processRequestID() string {
+	var value [12]byte
+	if _, err := rand.Read(value[:]); err == nil {
+		return "req-" + hex.EncodeToString(value[:])
+	}
+	return fmt.Sprintf("req-fallback-%d", processRequestSequence.Add(1))
 }
 
 func staticHandler(root string) (http.Handler, error) {
@@ -367,8 +426,40 @@ func staticHandler(root string) (http.Handler, error) {
 			return
 		}
 		defer func() { _ = file.Close() }()
+		response.Header().Set("Content-Type", staticContentType(relative, file))
 		http.ServeContent(response, request, path.Base(relative), fileInfo.ModTime(), file)
 	}), nil
+}
+
+func staticContentType(name string, file *os.File) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".html":
+		return "text/html; charset=utf-8"
+	case ".js", ".mjs":
+		return "text/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".txt":
+		return "text/plain; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".json", ".map":
+		return "application/json"
+	case ".webmanifest":
+		return "application/manifest+json"
+	case ".xml":
+		return "application/xml"
+	case ".ico":
+		return "image/x-icon"
+	case ".png":
+		return "image/png"
+	case ".woff2":
+		return "font/woff2"
+	}
+	var sample [512]byte
+	read, _ := file.Read(sample[:])
+	_, _ = file.Seek(0, 0)
+	return http.DetectContentType(sample[:read])
 }
 
 func openStaticFile(root *os.Root, name string) (*os.File, os.FileInfo, bool) {

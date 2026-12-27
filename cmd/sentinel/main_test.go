@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -378,6 +379,151 @@ func TestProcessHandlerReservesEveryAPISlashPath(t *testing.T) {
 				t.Fatalf("GET /api = %d %q, want dashboard route", response.Code, response.Body.String())
 			}
 		})
+	}
+}
+
+func TestProcessHandlerResponseContract(t *testing.T) {
+	root := t.TempDir()
+	assets := map[string]struct {
+		body        []byte
+		contentType string
+	}{
+		"index.html":       {body: []byte("<!doctype html><title>dashboard</title>"), contentType: "text/html; charset=utf-8"},
+		"app.js":           {body: []byte("export {};"), contentType: "text/javascript; charset=utf-8"},
+		"module.mjs":       {body: []byte("export {};"), contentType: "text/javascript; charset=utf-8"},
+		"app.css":          {body: []byte("body{}"), contentType: "text/css; charset=utf-8"},
+		"notes.txt":        {body: []byte("notes"), contentType: "text/plain; charset=utf-8"},
+		"logo.svg":         {body: []byte("<svg></svg>"), contentType: "image/svg+xml"},
+		"data.json":        {body: []byte("{}"), contentType: "application/json"},
+		"site.webmanifest": {body: []byte("{}"), contentType: "application/manifest+json"},
+		"feed.xml":         {body: []byte("<feed></feed>"), contentType: "application/xml"},
+		"icon.ico":         {body: []byte{0, 0, 1, 0}, contentType: "image/x-icon"},
+		"image.png":        {body: []byte("not decoded by the handler"), contentType: "image/png"},
+		"font.woff2":       {body: []byte("font"), contentType: "font/woff2"},
+		"app.js.map":       {body: []byte("{}"), contentType: "application/json"},
+		"NOTICE":           {body: []byte("plain text"), contentType: "text/plain; charset=utf-8"},
+	}
+	for name, asset := range assets {
+		if err := os.WriteFile(filepath.Join(root, name), asset.body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pool, _ := testkit.NewDBURL(t)
+	t.Cleanup(pool.Close)
+	metrics := newSharedRegistry()
+	apiServer, err := api.New(pool, core.SystemClock{}, api.DefaultConfig(), metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(apiServer.Close)
+	configured := &config.Config{
+		HTTP: config.HTTPConfig{StaticDir: root, CORSOrigins: []string{"https://dashboard.invalid"}},
+		API:  config.APIConfig{QueryTimeout: time.Second},
+	}
+	var schemaVersion int
+	if err := pool.QueryRow(t.Context(), `SELECT max(version) FROM schema_migrations`).Scan(&schemaVersion); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := processHandler(configured, pool, schemaVersion, metrics, apiServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notReady, err := processHandler(configured, pool, schemaVersion+1, metrics, apiServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type testCase struct {
+		name, method, path string
+		handler            http.Handler
+		status             int
+		allow, contentType string
+		origin             string
+	}
+	tests := []testCase{
+		{name: "health get", method: http.MethodGet, path: "/healthz", status: http.StatusOK},
+		{name: "health head", method: http.MethodHead, path: "/healthz", status: http.StatusOK},
+		{name: "health post", method: http.MethodPost, path: "/healthz", status: http.StatusMethodNotAllowed, allow: "GET, HEAD"},
+		{name: "ready head", method: http.MethodHead, path: "/readyz", status: http.StatusOK},
+		{name: "ready unavailable", method: http.MethodGet, path: "/readyz", handler: notReady, status: http.StatusServiceUnavailable},
+		{name: "metrics get", method: http.MethodGet, path: "/metrics", status: http.StatusOK},
+		{name: "metrics head", method: http.MethodHead, path: "/metrics", status: http.StatusOK},
+		{name: "metrics post", method: http.MethodPost, path: "/metrics", status: http.StatusMethodNotAllowed, allow: "GET, HEAD"},
+		{name: "api bad request", method: http.MethodGet, path: "/api/v1/meta?unexpected=true", status: http.StatusBadRequest},
+		{name: "api not found", method: http.MethodGet, path: "/api/v1/not-an-operation", status: http.StatusNotFound},
+		{name: "api method", method: http.MethodPost, path: "/api/v1/meta", status: http.StatusMethodNotAllowed, allow: "GET, HEAD"},
+		{name: "event stream head", method: http.MethodHead, path: "/api/v1/stream", status: http.StatusOK},
+		{name: "reserved api path", method: http.MethodGet, path: "/api/private", status: http.StatusNotFound},
+		{name: "static missing", method: http.MethodGet, path: "/missing.js", status: http.StatusNotFound},
+		{name: "static fallback get", method: http.MethodGet, path: "/lanes/1/2", status: http.StatusOK, contentType: "text/html; charset=utf-8"},
+		{name: "static fallback head", method: http.MethodHead, path: "/lanes/1/2", status: http.StatusOK, contentType: "text/html; charset=utf-8"},
+		{name: "cors preflight", method: http.MethodOptions, path: "/api/v1/meta", status: http.StatusMethodNotAllowed,
+			allow: "GET, HEAD", origin: "https://dashboard.invalid"},
+	}
+	for name, asset := range assets {
+		tests = append(tests, testCase{name: "static " + name, method: http.MethodGet,
+			path: "/" + name, status: http.StatusOK, contentType: asset.contentType})
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			selected := test.handler
+			if selected == nil {
+				selected = handler
+			}
+			request := httptest.NewRequestWithContext(t.Context(), test.method, test.path, nil)
+			if test.origin != "" {
+				request.Header.Set("Origin", test.origin)
+			}
+			response := httptest.NewRecorder()
+			selected.ServeHTTP(response, request)
+			if response.Code != test.status {
+				t.Fatalf("%s %s = %d body %q, want %d", test.method, test.path,
+					response.Code, response.Body.String(), test.status)
+			}
+			for name, want := range map[string]string{
+				"X-Content-Type-Options":  "nosniff",
+				"X-Frame-Options":         "DENY",
+				"Content-Security-Policy": "frame-ancestors 'none'",
+				"Referrer-Policy":         "no-referrer",
+			} {
+				if got := response.Header().Get(name); got != want {
+					t.Errorf("%s = %q, want %q", name, got, want)
+				}
+			}
+			if response.Header().Get("X-Request-Id") == "" {
+				t.Error("X-Request-Id is empty")
+			}
+			if got := response.Header().Get("Allow"); got != test.allow {
+				t.Errorf("Allow = %q, want %q", got, test.allow)
+			}
+			if test.contentType != "" && response.Header().Get("Content-Type") != test.contentType {
+				t.Errorf("Content-Type = %q, want %q", response.Header().Get("Content-Type"), test.contentType)
+			}
+			if test.method == http.MethodHead && response.Body.Len() != 0 {
+				t.Errorf("HEAD body = %q, want empty", response.Body.String())
+			}
+			if test.origin != "" && response.Header().Get("Access-Control-Allow-Origin") != test.origin {
+				t.Errorf("Access-Control-Allow-Origin = %q, want %q",
+					response.Header().Get("Access-Control-Allow-Origin"), test.origin)
+			}
+		})
+	}
+}
+
+func TestSingleProviderWarningUsesResolvedProviders(t *testing.T) {
+	t.Parallel()
+	var output bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&output, nil))
+	warnSingleProviders(logger, &config.Config{Chains: []config.ChainConfig{
+		{Name: "one", Providers: []config.ProviderConfig{{Name: "only"}}},
+		{Name: "optional-missing", Providers: []config.ProviderConfig{{Name: "only"}, {Name: "missing", Excluded: true}}},
+		{Name: "two", Providers: []config.ProviderConfig{{Name: "first"}, {Name: "second"}}},
+	}})
+	logs := output.String()
+	if strings.Count(logs, "second reads go to the same provider") != 2 ||
+		!strings.Contains(logs, `"chain":"one"`) ||
+		!strings.Contains(logs, `"chain":"optional-missing"`) ||
+		strings.Contains(logs, `"chain":"two"`) {
+		t.Fatalf("warnings = %s", logs)
 	}
 }
 
