@@ -730,14 +730,18 @@ A stream halts for one of two reasons, and they end differently.
   re-activates the stream, which is enough when the cause was a provider that has since been removed or repaired. With
   `--rewind-to <block>` it first discards everything above that block, including blocks recorded as final: it runs the
   rollback of 7.4 with that block as the ancestor (taking the orphaned blocks from `raw_logs`, since the window no
-  longer holds them), calls `BlockWindowWriter.Rewind`, and sets the cursor to the block after it. That is the recovery
-  when the finality policy was wrong and has been corrected in the configuration. The block must be below the recorded
-  finalized block, which is the one in doubt. Naming it is the operator's statement that the chain up to and including
-  it is still final: what was derived at or below it stands, and the chain continues as one followed for the first
-  time from the next block. The recorded safe and finalized blocks are cleared until the next observation, so the first
-  position that reaches the sink after a rewind carries no previous finalized block; the sink keeps what it already
-  has (a fact it has recorded is never derived a second time). The verified height is lowered to that block if it was
-  above it, and reconciliation carries on from there: what it had already verified is not read again.
+  longer holds them), calls `BlockWindowWriter.Rewind`, and sets the cursor to the block after it. That is the
+  recovery when the finality policy was wrong and has been corrected in the configuration. The block is written in
+  decimal and must be below the recorded finalized block, which is the one in doubt. The stored record at and below it
+  must also be the chain the asked provider serves: the command asks the provider for the header at the height of the
+  highest block at or below it that holds a canonical row in `raw_logs`, and refuses when the hashes differ, because
+  what was derived at or below the block would then not stand; `chain inspect` names the highest block that passes.
+  Naming it is the operator's statement that the chain up to and including it is still final: what was derived at or
+  below it stands, and the chain continues as one followed for the first time from the next block. The recorded safe
+  and finalized blocks are cleared until the next observation, so the first position that reaches the sink after a
+  rewind carries no previous finalized block; the sink keeps what it already has (a fact it has recorded is never
+  derived a second time). The verified height is lowered to that block if it was above it, and reconciliation carries
+  on from there: what it had already verified is not read again.
 
   A rewind reaches the backfill streams too. One whose range ends above the block becomes active with
   `next_block = min(next_block, max(from_block, block + 1))`, takes the block time of the provider's head at that
@@ -747,10 +751,12 @@ A stream halts for one of two reasons, and they end differently.
   between is history that the backfill streams covering it read again.
 
   Choosing the block is the operator's decision, and `sentinel chain inspect --chain <name>` supplies the evidence for
-  it. The command changes nothing: it walks the block hashes stored for the chain (`raw_logs`) downward from the
-  recorded finalized block, asks a provider for the header at each height, and prints the highest stored block the
-  provider still serves with the same hash, together with the first one it does not. The former is the natural
-  argument for `--rewind-to`.
+  it. The command changes nothing: it walks the block hashes stored for the chain downward from the recorded finalized
+  block (that block's own recorded hash first, then the blocks that hold canonical rows in `raw_logs`), asks a
+  provider for the header at each height, and prints the highest stored block the provider still serves with the same
+  hash, together with the first one it does not. The former is the natural argument for `--rewind-to`. When it is the
+  recorded finalized block itself, the provider contradicts nothing that is stored, and what the evidence supports is
+  a resume without a rewind.
 
   Both commands ask one provider and no other: the one named with `--provider <name>`, or the first provider the
   configuration resolves for the chain (29) when the option is absent. `chain inspect` prints its name with the
@@ -759,13 +765,16 @@ A stream halts for one of two reasons, and they end differently.
   nothing about either. A provider that does not answer fails `chain resume`, which then changes nothing, and leaves
   `chain inspect` without a conclusion, which it says.
 
-`chain resume` acts on the live stream. It runs as one transaction that, in this order, calls `LeaseManager.Revoke`
-on the chain's lease, locks the cursor, refuses a stream that is not halted (rolling everything back, the revocation
+`chain resume` acts on the live stream. It runs as one transaction that, in this order, calls `LeaseManager.Revoke` on
+the chain's lease, locks the cursor, refuses a stream that is not halted (rolling everything back, the revocation
 included), makes its changes and resolves the chain's incident; a backfill stream halts only for a range that keeps
-failing, and resumes by itself. The lease row comes first because it is first in the lock order of 7.3: an engine holds it
-before it asks for the cursor, and a command that took them the other way round could deadlock with it. The revocation
-is what makes the command safe to run while engines are up: whichever process holds the lease fails its next fence
-check or renewal, drops what it has in memory, and the next holder starts from the stored state.
+failing, and resumes by itself. The lease row comes first because it is first in the lock order of 7.3: an engine
+holds it before it asks for the cursor, and a command that took them the other way round could deadlock with it. The
+revocation is what makes the command safe to run while engines are up: whichever process holds the lease fails its
+next fence check or renewal, drops what it has in memory, and the next holder starts from the stored state. A refusal,
+and a failure before the transaction, change nothing, and the command says so. When the command cannot learn whether
+its transaction was committed (the connection to the database is lost at that moment), it says that instead: the
+transaction is all or nothing, and the chain's status tells which.
 
 ## 8. Finality reconciliation
 

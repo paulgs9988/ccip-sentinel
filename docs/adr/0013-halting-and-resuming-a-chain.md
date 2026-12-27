@@ -86,6 +86,7 @@ Worse:
 
 - A permanent bug behind `range_failed` means an open incident and five-minute retries until it is fixed.
 - With a single provider, or none current besides the first, every contradiction halts.
-- `--rewind-to` trusts the operator: nothing at or below the named block is checked again, by observation or by
-  reconciliation, so a block named too high leaves wrong final data in place for good. The command is recorded only
-  through the incident it resolves.
+- `--rewind-to` trusts the operator, with one check: the command refuses a block when the highest block at or below it
+  that holds a stored log is not the one the asked provider serves (§7.7). Nothing else at or below the named block is
+  checked again, by observation or by reconciliation, so a block named too high for a reason that provider cannot show
+  leaves wrong final data in place for good. The command is recorded only through the incident it resolves.
