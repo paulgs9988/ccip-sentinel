@@ -96,10 +96,7 @@ func (r *delayedRule) Evaluate(ctx context.Context, tx pgx.Tx, at time.Time) ([]
 			for _, finding := range findings[:min(len(findings), r.cfg.EvidenceLimit)] {
 				ids = append(ids, finding.id)
 			}
-			countText := fmt.Sprintf("%d messages are overdue", len(findings))
-			if limitReached {
-				countText = fmt.Sprintf("at least %d messages are overdue", len(findings))
-			}
+			countText := overdueCountText(len(findings), limitReached)
 			incident := laneIncident(r.kind, item, severity, "Messages are overdue", countText,
 				messageEvidence(len(findings), limitReached, findings[0].readyHeadTime, ids), at)
 			results = append(results, Result{Key: item.key(), State: ResultFinding, Incident: incident})
@@ -125,6 +122,19 @@ func (r *delayedRule) Evaluate(ctx context.Context, tx pgx.Tx, at time.Time) ([]
 		results = append(results, result)
 	}
 	return appendMissingOpen(results, open), nil
+}
+
+func overdueCountText(count int, lowerBound bool) string {
+	if lowerBound {
+		if count == 1 {
+			return "at least 1 message is overdue"
+		}
+		return fmt.Sprintf("at least %d messages are overdue", count)
+	}
+	if count == 1 {
+		return "1 message is overdue"
+	}
+	return fmt.Sprintf("%d messages are overdue", count)
 }
 
 func emptyMessageResultState(catchingUp, limitReached bool) ResultState {
