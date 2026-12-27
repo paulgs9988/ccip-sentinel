@@ -221,12 +221,39 @@ execution-event log is quarantined, no message bound for that chain is judged la
 
 Two halts. A range that keeps failing (`range_failed`) halts after `PoisonAttempts` (5) counted failures, opens
 `chain_halted`, and is tried again every `HaltedRetryInterval` (5 minutes); the first success resumes it and resolves
-the incident. A finality violation stays halted until an operator resumes the chain. The specification gives that to
-`sentinel chain resume`, optionally with a rewind, with `sentinel chain inspect` supplying the evidence. Both commands
-are in progress: the binary accepts them and answers that the operation is not available yet. The engine never skips a
-range to get past an error
+the incident. A finality violation stays halted until an operator resumes the chain with `sentinel chain resume`,
+after `sentinel chain inspect` has supplied the evidence. The engine never skips a range to get past an error
 ([7.7](spec/ARCHITECTURE.md#77-status-halting-and-resuming)). While a chain is halted, messages bound for it are not
 judged (`destination_not_live`) and `head_stalled` is `unknown`.
+
+**What the operator does.** Both commands take `--config FILE --chain NAME` and can be run while the service runs.
+
+- `sentinel chain inspect` changes nothing. It asks one provider, the chain's first or the one named with
+  `--provider`, for the block hashes the service has stored, downward from the recorded finalized block. It prints
+  the highest block both agree on (`agreement_block`), the first stored block the provider does not serve
+  (`mismatch_block`), and one of three conclusions: the evidence supports `--rewind-to` the agreement block; it
+  supports a resume without a rewind, because the provider contradicts nothing that is stored; or it supports no
+  conclusion.
+- `sentinel chain resume` reactivates the chain in one transaction and revokes the chain's lease in it, so the
+  running service takes the chain up again by itself. Without `--rewind-to` the stored record stays as it is. That
+  is the recovery when the record was right and the contradiction came from elsewhere, for example from a provider
+  that has since been taken out of the configuration. Nothing checks that the cause is gone: if the record still
+  contradicts the chain, the chain halts again.
+- `sentinel chain resume --rewind-to BLOCK` first discards everything above that block, including blocks recorded
+  as final, and the service reads the chain again from the next block. The block is a decimal number below the
+  recorded finalized block. The command asks a provider (`--provider` as above) and refuses when the highest stored
+  block at or below the rewind block is not the block the provider serves; it reads the stored block a second time
+  inside its transaction, so a block stored in the meantime cannot slip past the check.
+
+A refusal, and a failure before the transaction, end with "nothing was changed". If the connection to the database
+is lost at the moment of the commit, the command says that the outcome is not known: the change was made in full or
+not at all, and the chain's status tells which. The exit status is 0 for success, 1 for a refusal or a failure, and 2
+for a usage error.
+
+The evidence is as good as the provider that gave it. A provider on a stale or wrong fork can agree with a wrong
+record or contradict a right one, and the commands do not compare providers. Before a rewind, run `chain inspect`
+against a second provider with `--provider`. A rewind to a lower block than needed discards a correct part of the
+record, which the service then reads again from the chain.
 
 ### An alert sink is down
 
@@ -292,6 +319,8 @@ PostgreSQL. The fault-injection suite beside it, run by the same target, has its
 | Reorganised send (built binary) | `test/integration/boot/boot_test.go` `TestUnfinalizedSendReorganisationBecomesOrphaned` | The message becomes `orphaned` |
 | Late message to alert (built binary) | `test/integration/boot/boot_test.go` `TestEvaluatorAndDeliverySendAlert` | A `messages_delayed` alert reaches a webhook; the test moves the stored readiness time back to pass the threshold |
 | Schema changes under a running process (built binary) | `test/integration/boot/boot_test.go` `TestReadinessTurnsUnavailableWhenSchemaChanges` | Readiness turns unavailable |
+| Halted chain inspected and rewound (built binary) | `test/integration/operator/operator_test.go` `TestFinalityViolationIsInspectedAndRewoundWhileServiceRuns` | With the service running, a replaced final block halts the chain; `chain inspect` prints the agreement and mismatch blocks; `chain resume --rewind-to` resumes the chain, the incident resolves, the replacing message is found and the message at the rewind block is unchanged |
+| Resume of a chain that is not halted (built binary) | `test/integration/operator/operator_test.go` `TestResumeActiveChainIsRefusedWithoutDisturbingService` | The command is refused with exit status 1 and "nothing was changed"; the service goes on and records the next message |
 
 ### Faults injected into the built binary
 
@@ -323,5 +352,6 @@ Not in the suite yet: overlapping backfill and live ranges, and an operator's re
 
 Scenarios with no automated test yet: a panic that ends the process; a database failover (the tests above inject
 errors, cut connections and make the database unreachable through a proxy; none stops or replaces PostgreSQL); a dead
-alert endpoint exercised through the running service; the operator commands `chain inspect`, `chain resume` and
-`decode retry`; `finality_stalled` and `head_stalled` against a live chain.
+alert endpoint exercised through the running service; what `decode retry` does to quarantined logs, at the level of
+the command (the fault-injection suite runs it only for the lease it revokes); `finality_stalled` and `head_stalled`
+against a live chain.

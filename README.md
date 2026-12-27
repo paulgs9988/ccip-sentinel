@@ -294,24 +294,26 @@ under test, not merged. "Planned" means not started or not yet verified.
 | Monitoring assets | Prometheus alert rules and five Grafana dashboards, checked by a test against the metric names of the specification | `deploy/` |
 | Chain presets | Ethereum, Arbitrum One, Base, OP Mainnet, Polygon PoS, Avalanche C-Chain, BNB Smart Chain; Sepolia testnets and Fuji; local development chains | `internal/config` |
 | Live check | `sentinel live-check` reads chain identity, head and finality, the Router's ramps and a short window of final blocks from the endpoints of a configuration, without a database. `config/live.example.yaml` names public endpoints for Ethereum and BNB Smart Chain; a run against both is [recorded with its date](docs/live-check.md) | `cmd/sentinel`, `config/` |
+| Operator commands | For a chain halted because a block recorded as final was replaced. `sentinel chain inspect` compares the block hashes the service has stored with a provider's and prints the highest block both agree on; `sentinel chain resume`, optionally with `--rewind-to`, reactivates the chain in one transaction. Both can be run while the service runs ([what the operator does](docs/failure-scenarios.md#a-chain-halts-and-resumes)) | `cmd/sentinel`, `internal/ingest` |
 
 ### In progress
 
-- **`sentinel chain inspect` and `sentinel chain resume`**, the operator commands for a chain halted on a finality
-  violation. The operations are in `internal/ingest`, with their tests; the binary accepts the commands and answers
-  that they are not available yet.
+- **End-to-end scenarios of the whole service** on two local chains: each message lifecycle driven through the
+  harness contracts and read back through the API, with its timeline and latencies. The simulator's own scenarios
+  already run on local chains (above).
+- **The benchmark harness** and the script that renders its results. No results exist yet.
 
 ### Planned
 
 - The rest of the fault-injection suite: overlapping back-fill and live ranges, and an operator's rewind. Its run
   with 100,000 events exists as an opt-in test (`SENTINEL_TEST_PLANS=1`) and has not been run yet.
-- A benchmark with its raw results committed.
+- Benchmark results: a run on an idle machine, with its raw output committed.
 - The whole service run against a live network. `sentinel live-check` has read both networks of the example
   configuration ([record](docs/live-check.md)); `sentinel run` has not yet followed one.
 - The Docker Compose stack in `deploy/`, verified end to end.
 - The dashboard verified against the running service in a browser. Today its tests run against the API's schema,
   and the running service serves it (`make demo`).
-- More documentation: database schema, threat model, API guide, benchmark results.
+- More documentation: known limitations, a development guide, benchmark results.
 
 ## Running the checks
 

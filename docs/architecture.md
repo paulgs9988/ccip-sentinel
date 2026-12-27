@@ -6,9 +6,7 @@ document and the specification differ, the specification wins. Section numbers i
 The database has its own document: [database.md](database.md).
 
 The [README status section](../README.md#status) says what is implemented today. This document describes the design as
-the specification gives it. One thing the specification describes is not wired into the binary yet: the commands
-`sentinel chain inspect` and `chain resume` (the operations behind them are in `internal/ingest`). It is named where
-it matters.
+the specification gives it.
 
 ## What the system is
 
@@ -230,11 +228,11 @@ README).
 
 ## The process model
 
-There is one binary, `sentinel`, with the subcommands `version`, `migrate up|status`, `config check`, `run`,
-`decode retry` and `live-check`, a read-only check against the configured endpoints that needs no database
-([live-check.md](live-check.md)). `chain inspect` and `chain resume` are accepted by the command line and answer that
-the operation is not available yet ([4](spec/ARCHITECTURE.md#4-process-model),
-[ADR 0011](adr/0011-one-binary-with-roles.md)).
+There is one binary, `sentinel`, with the subcommands `version`, `migrate up|status`, `config check`, `run`, the
+operator's commands `chain inspect`, `chain resume` and `decode retry`
+([failure-scenarios.md](failure-scenarios.md#a-chain-halts-and-resumes)), and `live-check`, a read-only check against
+the configured endpoints that needs no database ([live-check.md](live-check.md))
+([4](spec/ARCHITECTURE.md#4-process-model), [ADR 0011](adr/0011-one-binary-with-roles.md)).
 
 `sentinel run --config FILE --roles indexer,alerts,api` starts the roles named (all three by default). The roles are
 three kinds of work with different needs: indexing is bound by RPC budgets and database writes, alerting needs one

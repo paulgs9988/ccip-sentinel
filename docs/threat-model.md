@@ -99,7 +99,7 @@ What a provider can do and what a second one buys is specified in
 | A provider reports a **false final block**. | A final block that later differs gets a second opinion; if the record is contradicted and not supported, the chain halts and nothing is rewritten. | [7.4](spec/ARCHITECTURE.md#74-rollback); tests `TestIngestionModelDeepReorgHaltsAtFinality`, `TestSecondOpinion` | The finality position is taken from the provider in use. |
 | **Providers share one upstream**, so they fail or lie together. | None. | | Reconciliation then compares a source with itself. Nothing checks that providers are independent. |
 | **Only one provider** is configured. | None beyond the above. The configuration requires at least one, and `sentinel run` logs a warning for each chain that ends up with a single provider. | `internal/config/validate.go`; `warnSingleProviders` in `cmd/sentinel/run.go` | A second read is the same provider. It can only add logs that were missing. |
-| A **reorganisation beyond finality**. | The chain halts with an incident. | [ADR 0013](adr/0013-halting-and-resuming-a-chain.md) | The operator commands that resume such a chain are not implemented yet (README status). |
+| A **reorganisation beyond finality**. | The chain halts with an incident. | [ADR 0013](adr/0013-halting-and-resuming-a-chain.md) | Resuming is the operator's decision, on evidence from the one provider asked (section 5, item 9). |
 | **Look-alike events** from an attacker's contract. | Only addresses the configured Router names, plus the operator's `extraContracts`, and five event topics are read; an answer outside the filter is refused. | [21.2](spec/ARCHITECTURE.md#212-the-filter); `registry.Registry.Discover`; `rpc.Endpoint.Logs` | An `extraContracts` entry that fails validation is only warned about. The history of a newly followed address from before the Router named it is accepted ([21.1](spec/ARCHITECTURE.md#211-discovery)). |
 | **Malformed or hostile log data** reaches the decoder. | Strict decoding with bounds; a 2.0 message id is recomputed; a log that does not decode is quarantined with an incident. | `internal/ccip`; tests `TestStrictness`, `TestDecodeAllocationBound`; `TestProjectQuarantinesBadLogAndContinuesThenRevertClearsIt` in `internal/lifecycle` | Fuzz targets run on their seed corpus only in `make verify`. While an execution log is quarantined the lane is not judged late. |
 
@@ -202,7 +202,8 @@ An operator must cover these, or accept them.
 6. No check that providers are independent. A single provider is accepted, with a warning in the log.
 7. No second provider for contract calls: discovery, confirmation and lane status.
 8. With one or two providers, an invented log can survive the final-range check (section 4.1).
-9. No supported way yet to resume a chain halted by a finality violation.
+9. `chain inspect` and `chain resume` trust the one provider they ask and do not compare providers. A provider on a
+   stale or wrong fork gives wrong evidence, and a rewind chosen on it discards a correct record.
 10. No restriction on webhook addresses, and no requirement of HTTPS for webhooks or providers.
 11. No delivery id or nonce in the signed webhook body, and the `Idempotency-Key` header is not signed. A receiver can
     still refuse old alerts by the signed `transitionAt`.
