@@ -1,0 +1,56 @@
+# Public endpoints were probed without keys on 2026-12-11; see
+# docs/research/official-docs.md sections 7 and 8. Public endpoints and their
+# policies change, so run `sentinel live-check --config config/live.example.yaml`
+# before relying on this file.
+#
+# The probe saw no head-call rate limit on either endpoint. The providers do
+# not publish a durable anonymous rate guarantee, so the conservative rates
+# below are local limits, not promises by the providers. Ethereum served
+# 10,000-block log reads (and a 7,200-block query); BSC served 10,000-block
+# reads. No history-depth refusal was seen in those windows.
+#
+# Each chain currently has only one keyless endpoint that passed every probe.
+# With only one endpoint the service cannot obtain the independent second
+# opinion required before attributing a contradiction beyond finality to the
+# chain. Set the optional private provider environment variables to add that
+# second opinion without putting an endpoint, key, token, or credential here.
+
+database:
+  # live-check never opens this database. Override this local, credential-free
+  # URL for `sentinel run` in a deployment-specific configuration.
+  url: postgres://127.0.0.1/sentinel
+
+chains:
+  - preset: ethereum-mainnet
+    dataSource: live
+    start: finalized
+    providers:
+      - name: publicnode
+        url: https://ethereum-rpc.publicnode.com
+        ratePerSecond: 5
+        burst: 10
+        maxConcurrency: 2
+        maxRange: 10000
+      - name: private
+        urlEnv: ETHEREUM_RPC_URL
+        optional: true
+        ratePerSecond: 10
+        burst: 20
+        maxConcurrency: 4
+
+  - preset: bsc-mainnet
+    dataSource: live
+    start: finalized
+    providers:
+      - name: publicnode
+        url: https://bsc-rpc.publicnode.com
+        ratePerSecond: 5
+        burst: 10
+        maxConcurrency: 2
+        maxRange: 10000
+      - name: private
+        urlEnv: BSC_RPC_URL
+        optional: true
+        ratePerSecond: 10
+        burst: 20
+        maxConcurrency: 4

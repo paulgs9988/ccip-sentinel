@@ -111,6 +111,8 @@ func (a application) execute(ctx context.Context, args []string) error {
 		err = a.runChain(ctx, args[1:])
 	case "decode":
 		err = a.runDecode(ctx, args[1:])
+	case "live-check":
+		err = a.runLiveCheck(ctx, args[1:])
 	default:
 		return commandUsage(fmt.Errorf("unknown command %q", args[0]), globalUsage)
 	}
@@ -139,4 +141,5 @@ Commands:
   run
   chain inspect|resume
   decode retry
+  live-check
 `

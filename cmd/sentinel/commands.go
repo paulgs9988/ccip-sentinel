@@ -30,6 +30,18 @@ const (
 `
 	decodeUsage = `Usage: sentinel decode retry --config FILE --chain NAME
 `
+	liveCheckUsage = `Usage: sentinel live-check --config FILE [--blocks N] [--json]
+
+Reads only: no database is opened and no state is written. The command stops after
+five minutes and permits at most 1024 JSON-RPC calls per chain, including every
+attempt allowed by rpc.maxAttempts. With the example's four attempts, the call
+bound covers 256 logical calls; 1024 calls at 5 requests/second take 3m25s, leaving
+time for backoff inside the deadline. The short read permits at most 32 log-range
+reads. Reaching a bound is reported. An incomplete short read fails the chain and
+lists the block ranges not examined.
+A provider reporting another chain id fails its chain; an unreachable provider does
+not when another configured provider matches.
+`
 )
 
 func (a application) runVersion(args []string) error {
