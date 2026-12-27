@@ -749,6 +749,13 @@ A stream halts for one of two reasons, and they end differently.
   provider still serves with the same hash, together with the first one it does not. The former is the natural
   argument for `--rewind-to`.
 
+  Both commands ask one provider and no other: the one named with `--provider <name>`, or the first provider the
+  configuration resolves for the chain (29) when the option is absent. `chain inspect` prints its name with the
+  evidence, and `chain resume --rewind-to` takes its headers from it; `chain resume` without a rewind asks no
+  provider. Nothing fails over inside a command: evidence that could have come from either of two providers says
+  nothing about either. A provider that does not answer fails `chain resume`, which then changes nothing, and leaves
+  `chain inspect` without a conclusion, which it says.
+
 `chain resume` acts on the live stream. It runs as one transaction that, in this order, calls `LeaseManager.Revoke`
 on the chain's lease, locks the cursor, refuses a stream that is not halted (rolling everything back, the revocation
 included), makes its changes and resolves the chain's incident; a backfill stream halts only for a range that keeps
