@@ -88,6 +88,15 @@ type chainBlock struct {
 	transactions []core.Transaction
 }
 
+// ForkSnapshot is an opaque copy of one canonical branch. It is intended for
+// tests that need a chain to return to an earlier branch byte-for-byte.
+type ForkSnapshot struct {
+	chain  *Chain
+	blocks []chainBlock
+	final  uint64
+	safe   uint64
+}
+
 type transactionIndex struct {
 	mu            sync.RWMutex
 	byHash        map[core.Hash][]core.Transaction
@@ -158,6 +167,61 @@ func (c *Chain) Reorg(depth int, blocks ...[]LogSpec) []core.Header {
 // ReorgFinalized deliberately permits replacing a finalized block.
 func (c *Chain) ReorgFinalized(depth int, blocks ...[]LogSpec) []core.Header {
 	return c.reorg(depth, true, blocks...)
+}
+
+// SnapshotFork copies the current canonical branch for a later RestoreFork.
+func (c *Chain) SnapshotFork() *ForkSnapshot {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return &ForkSnapshot{chain: c, blocks: cloneBlocks(c.blocks), final: c.finalized, safe: c.safe}
+}
+
+// RestoreFork makes a previously captured branch canonical again. It refuses
+// to replace a block at or below the chain's current finalized height; callers
+// that need that fault must use ReorgFinalized explicitly. Current finalized
+// and safe tags are retained when the blocks they name are in the common
+// prefix, so restoring an ordinary fork never moves unchanged finality back.
+func (c *Chain) RestoreFork(snapshot *ForkSnapshot) []core.Header {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if snapshot == nil || snapshot.chain != c || len(snapshot.blocks) == 0 {
+		c.t.Errorf("testkit.Chain.RestoreFork: snapshot does not belong to this chain")
+		return nil
+	}
+	common := -1
+	for i := 0; i < min(len(c.blocks), len(snapshot.blocks)); i++ {
+		if c.blocks[i].header.Hash != snapshot.blocks[i].header.Hash {
+			break
+		}
+		common = i
+	}
+	firstReplaced := uint64(common + 1) // #nosec G115 -- common is at least genesis for a valid snapshot.
+	if common < 0 || firstReplaced <= c.finalized {
+		c.t.Errorf("testkit.Chain.RestoreFork: block %d is finalized at %d", firstReplaced, c.finalized)
+		return nil
+	}
+	finalized, safe := snapshot.final, snapshot.safe
+	commonHeight := uint64(common) // #nosec G115 -- common is non-negative after the guard above.
+	if c.finalized <= commonHeight {
+		finalized = c.finalized
+	}
+	if c.safe <= commonHeight {
+		safe = c.safe
+	}
+	if safe < finalized {
+		safe = finalized
+	}
+	c.blocks = cloneBlocks(snapshot.blocks)
+	c.finalized, c.safe = finalized, safe
+	c.finalizeBehind = nil
+	c.fork++
+	c.rebuildTransactionsLocked()
+	result := make([]core.Header, 0, len(c.blocks)-common-1)
+	for i := common + 1; i < len(c.blocks); i++ {
+		result = append(result, c.blocks[i].header)
+		c.headerNumbers[c.blocks[i].header.Hash] = c.blocks[i].header.Number
+	}
+	return result
 }
 
 func (c *Chain) reorg(depth int, allowFinalized bool, replacements ...[]LogSpec) []core.Header {
@@ -554,6 +618,19 @@ func cloneLogs(logs []core.Log) []core.Log {
 		out[i].Data = slices.Clone(log.Data)
 	}
 	return out
+}
+
+func cloneBlocks(blocks []chainBlock) []chainBlock {
+	result := make([]chainBlock, len(blocks))
+	for i, block := range blocks {
+		result[i].header = block.header
+		result[i].logs = cloneLogs(block.logs)
+		result[i].transactions = make([]core.Transaction, len(block.transactions))
+		for j, transaction := range block.transactions {
+			result[i].transactions[j] = cloneTransaction(transaction)
+		}
+	}
+	return result
 }
 
 func logsInBlocks(blocks []chainBlock, filter core.LogFilter, from, to uint64) []core.Log {

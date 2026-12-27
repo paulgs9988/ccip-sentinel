@@ -73,6 +73,42 @@ func TestChainReorgChangesForkOnly(t *testing.T) {
 	}
 }
 
+func TestChainCanRestoreCapturedForkWithOriginalIdentities(t *testing.T) {
+	chain := NewChain(t, 17, WithSeed("restore"))
+	address := sampleAddress(4)
+	wantHeader, wantLogs := chain.MineBlock(LogSpec{Address: address, Data: []byte("original"), Tx: "original"})
+	snapshot := chain.SnapshotFork()
+	chain.Reorg(1, []LogSpec{{Address: address, Data: []byte("replacement"), Tx: "replacement"}})
+	restored := chain.RestoreFork(snapshot)
+	gotLogs := chain.CanonicalLogs(core.LogFilter{Addresses: []core.Address{address}}, 1, 1)
+	if len(restored) != 1 || restored[0].Hash != wantHeader.Hash || len(gotLogs) != 1 ||
+		gotLogs[0].BlockHash != wantLogs[0].BlockHash || gotLogs[0].TxHash != wantLogs[0].TxHash {
+		t.Fatalf("restored headers/logs = %+v/%+v, want original %+v/%+v", restored, gotLogs, wantHeader, wantLogs)
+	}
+}
+
+func TestChainRestoreForkKeepsFinalityOnCommonBranch(t *testing.T) {
+	chain := NewChain(t, 17, WithSeed("restore-finality"))
+	chain.Mine(6)
+	chain.SetFinalized(2)
+	snapshot := chain.SnapshotFork()
+	chain.SetFinalized(5)
+	chain.Reorg(1)
+
+	restored := chain.RestoreFork(snapshot)
+	if len(restored) != 1 || restored[0].Number != 6 {
+		t.Fatalf("restored headers = %+v, want block 6", restored)
+	}
+	finalized, err := chain.Client().HeaderByTag(context.Background(), core.TagFinalized)
+	if err != nil || finalized.Number != 5 {
+		t.Fatalf("finalized after restoring fork = %+v, %v; want block 5", finalized, err)
+	}
+	safe, err := chain.Client().HeaderByTag(context.Background(), core.TagSafe)
+	if err != nil || safe.Number != 5 {
+		t.Fatalf("safe after restoring fork = %+v, %v; want block 5", safe, err)
+	}
+}
+
 func TestChainLogAndTransactionIndices(t *testing.T) {
 	chain := NewChain(t, 9)
 	header, logs := chain.MineBlock(sampleLogSpec(1), sampleLogSpec(2), sampleLogSpec(3))

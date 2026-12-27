@@ -63,6 +63,7 @@ type Fault struct {
 	bytes      int
 	body       string
 	hold       *Hold
+	logFrom    *uint64
 	persistent bool
 }
 
@@ -74,6 +75,7 @@ const (
 	faultTruncate
 	faultInvalidJSON
 	faultHold
+	faultHoldAnswer
 	faultOversized
 	faultDisconnect
 )
@@ -97,6 +99,18 @@ func JSONRPCError(code int, message string, data any) Fault {
 func TruncatedBody(after int) Fault { return Fault{kind: faultTruncate, bytes: after} }
 func InvalidJSON(body string) Fault { return Fault{kind: faultInvalidJSON, body: body} }
 func HeldResponse(hold *Hold) Fault { return Fault{kind: faultHold, hold: hold} }
+
+// HeldAnswer computes an answer immediately and holds it before writing it to
+// the client. Changes to the scripted upstream after Await returns cannot
+// change the held answer.
+func HeldAnswer(hold *Hold) Fault { return Fault{kind: faultHoldAnswer, hold: hold} }
+
+// HeldLogRangeAnswer holds a computed eth_getLogs answer only when the
+// request begins at from. Earlier requests do not consume the fault.
+func HeldLogRangeAnswer(hold *Hold, from uint64) Fault {
+	return Fault{kind: faultHoldAnswer, hold: hold, logFrom: &from}
+}
+
 func OversizedBody(bytes int) Fault { return Fault{kind: faultOversized, bytes: bytes} }
 func Disconnect() Fault             { return Fault{kind: faultDisconnect} }
 
@@ -144,18 +158,45 @@ func WithBatchMutation(mutation BatchMutation, times int) Option {
 }
 
 type Hold struct {
-	once        sync.Once
-	enteredOnce sync.Once
-	ch          chan struct{}
-	entered     chan struct{}
+	once         sync.Once
+	enteredOnce  sync.Once
+	canceledOnce sync.Once
+	answeredOnce sync.Once
+	ch           chan struct{}
+	entered      chan struct{}
+	canceled     chan struct{}
+	answered     chan struct{}
 }
 
-func NewHold() *Hold     { return &Hold{ch: make(chan struct{}), entered: make(chan struct{})} }
+func NewHold() *Hold {
+	return &Hold{ch: make(chan struct{}), entered: make(chan struct{}), canceled: make(chan struct{}), answered: make(chan struct{})}
+}
 func (h *Hold) Release() { h.once.Do(func() { close(h.ch) }) }
 
 func (h *Hold) Await(ctx context.Context) error {
 	select {
 	case <-h.entered:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// AwaitCanceled waits until the client abandons the held HTTP request.
+func (h *Hold) AwaitCanceled(ctx context.Context) error {
+	select {
+	case <-h.canceled:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// AwaitAnswered waits until the released response has been written by the
+// scripted server. It does not fire when the client cancels first.
+func (h *Hold) AwaitAnswered(ctx context.Context) error {
+	select {
+	case <-h.answered:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -170,6 +211,15 @@ type Request struct {
 	Batch      bool
 	BatchSize  int
 	Headers    http.Header
+	ArrivedAt  time.Time
+}
+
+// ServedFault records a scripted fault that was consumed by an HTTP request.
+type ServedFault struct {
+	Method     string
+	Status     int
+	RetryAfter string
+	ArrivedAt  time.Time
 }
 
 type Server struct {
@@ -187,6 +237,10 @@ type Server struct {
 	blockTimestamps bool
 	chainID         *core.ChainID
 	knownHashes     map[core.Hash]struct{}
+	repeatLogs      int
+	repeatedAnswers int
+	servedFaults    []ServedFault
+	unstatedRange   bool
 
 	lifeMu   sync.Mutex
 	server   *http.Server
@@ -302,7 +356,42 @@ func (s *Server) Requests() []Request {
 	return out
 }
 
+// ServedFaults returns scripted faults consumed since the server was created.
+func (s *Server) ServedFaults() []ServedFault {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.servedFaults)
+}
+
+// RepeatedLogAnswers returns how many eth_getLogs answers contained duplicate
+// log identities.
+func (s *Server) RepeatedLogAnswers() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.repeatedAnswers
+}
+
+// OmitRangeLimitInErrors makes range refusals omit the provider's numeric
+// limit. This models providers whose limit can change without being stated.
+func (s *Server) OmitRangeLimitInErrors() {
+	s.mu.Lock()
+	s.unstatedRange = true
+	s.mu.Unlock()
+}
+
 func (s *Server) Reset() { s.mu.Lock(); s.requests = nil; s.mu.Unlock() }
+
+// RepeatLogs duplicates every log in each of the next responses. It models a
+// provider that returns the same log identity more than once in one answer.
+func (s *Server) RepeatLogs(responses int) {
+	if responses <= 0 {
+		s.t.Errorf("rpcserver.RepeatLogs: responses must be positive")
+		return
+	}
+	s.mu.Lock()
+	s.repeatLogs += responses
+	s.mu.Unlock()
+}
 
 // Stop makes the address refuse connections and waits for every handler.
 func (s *Server) Stop() {
@@ -409,8 +498,11 @@ func validateFault(method string, fault Fault, times int) error {
 	if fault.kind < faultHTTP || fault.kind > faultDisconnect {
 		return fmt.Errorf("unknown fault")
 	}
-	if fault.kind == faultHold && fault.hold == nil {
-		return fmt.Errorf("HeldResponse requires a hold")
+	if (fault.kind == faultHold || fault.kind == faultHoldAnswer) && fault.hold == nil {
+		return fmt.Errorf("held response requires a hold")
+	}
+	if fault.logFrom != nil && (method != "eth_getLogs" || fault.kind != faultHoldAnswer) {
+		return fmt.Errorf("range-specific held answer requires eth_getLogs")
 	}
 	if fault.kind == faultHTTP && fault.status <= 0 {
 		return fmt.Errorf("HTTPStatus requires a positive status")
@@ -491,8 +583,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	selected, hasFault := s.takeFault(requests, batch)
+	var releasedHold *Hold
+	defer func() {
+		if releasedHold != nil && r.Context().Err() == nil {
+			releasedHold.answeredOnce.Do(func() { close(releasedHold.answered) })
+		}
+	}()
 	var postFault *Fault
+	var heldAnswer *Hold
 	if hasFault {
+		s.recordServedFault(requests, selected)
 		switch selected.fault.kind {
 		case faultRPC:
 			// Applied below so method-scoped batch faults replace only one item.
@@ -500,9 +600,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			selected.fault.hold.enteredOnce.Do(func() { close(selected.fault.hold.entered) })
 			select {
 			case <-selected.fault.hold.ch:
+				releasedHold = selected.fault.hold
 			case <-r.Context().Done():
+				selected.fault.hold.canceledOnce.Do(func() { close(selected.fault.hold.canceled) })
 				return
 			}
+		case faultHoldAnswer:
+			heldAnswer = selected.fault.hold
 		case faultTruncate:
 			postFault = &selected.fault
 		case faultHTTP, faultInvalidJSON, faultOversized, faultDisconnect:
@@ -545,6 +649,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	encoded, _ := json.Marshal(value)
 	encoded = append(encoded, '\n')
+	if heldAnswer != nil {
+		heldAnswer.enteredOnce.Do(func() { close(heldAnswer.entered) })
+		select {
+		case <-heldAnswer.ch:
+			releasedHold = heldAnswer
+		case <-r.Context().Done():
+			heldAnswer.canceledOnce.Do(func() { close(heldAnswer.canceled) })
+			return
+		}
+	}
 	if postFault != nil {
 		if postFault.bytes >= len(encoded) {
 			s.t.Errorf("rpcserver: TruncatedBody(%d) must be shorter than the %d-byte response", postFault.bytes, len(encoded))
@@ -575,9 +689,23 @@ func decodeRequests(body []byte, batch bool) ([]rpcRequest, bool) {
 func (s *Server) record(requests []rpcRequest, batch bool, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	arrivedAt := core.SystemClock{}.Now()
 	for _, request := range requests {
-		s.requests = append(s.requests, Request{HTTPMethod: r.Method, Path: r.URL.Path, Method: request.Method, Params: slices.Clone(request.Params), Batch: batch, BatchSize: len(requests), Headers: r.Header.Clone()})
+		s.requests = append(s.requests, Request{HTTPMethod: r.Method, Path: r.URL.Path, Method: request.Method, Params: slices.Clone(request.Params), Batch: batch, BatchSize: len(requests), Headers: r.Header.Clone(), ArrivedAt: arrivedAt})
 	}
+}
+
+func (s *Server) recordServedFault(requests []rpcRequest, selected selectedFault) {
+	method := BatchMethod
+	if !selected.whole && selected.index >= 0 && selected.index < len(requests) {
+		method = requests[selected.index].Method
+	}
+	s.mu.Lock()
+	s.servedFaults = append(s.servedFaults, ServedFault{
+		Method: method, Status: selected.fault.status, RetryAfter: selected.fault.retryAfter,
+		ArrivedAt: core.SystemClock{}.Now(),
+	})
+	s.mu.Unlock()
 }
 
 func (s *Server) answer(ctx context.Context, request rpcRequest) (rpcResponse, *httpFailure) {
@@ -738,6 +866,12 @@ func (s *Server) logs(ctx context.Context, raw json.RawMessage) (any, error) {
 			if limit == 0 {
 				limit = to - from + 1
 			}
+			s.mu.Lock()
+			unstated := s.unstatedRange
+			s.mu.Unlock()
+			if unstated {
+				return nil, &forcedRPCError{code: -32005, message: "block range too large"}
+			}
 			return nil, &forcedRPCError{code: -32602, message: fmt.Sprintf("eth_getLogs is limited to a %d range", limit)}
 		default:
 			return nil, err
@@ -755,7 +889,21 @@ func (s *Server) logs(ctx context.Context, raw json.RawMessage) (any, error) {
 			result[i]["blockTimestamp"] = quantity(uint64(header.Time.Unix()))
 		} // #nosec G115 -- EVM timestamps are non-negative.
 	}
+	if len(result) > 0 && s.takeRepeatLogs() {
+		result = append(result, slices.Clone(result)...)
+	}
 	return result, nil
+}
+
+func (s *Server) takeRepeatLogs() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.repeatLogs == 0 {
+		return false
+	}
+	s.repeatLogs--
+	s.repeatedAnswers++
+	return true
 }
 
 func parseFilter(rawAddress json.RawMessage, topics []json.RawMessage) (core.LogFilter, error) {
@@ -994,25 +1142,28 @@ func (s *Server) takeFault(requests []rpcRequest, batch bool) (selectedFault, bo
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if batch {
-		if fault, ok := takeScript(s.faults, BatchMethod); ok {
+		if fault, ok := takeScript(s.faults, BatchMethod, nil); ok {
 			return selectedFault{fault: fault, whole: true, index: -1}, true
 		}
 	}
 	for i, request := range requests {
-		if fault, ok := takeScript(s.faults, request.Method); ok {
+		if fault, ok := takeScript(s.faults, request.Method, &request); ok {
 			return selectedFault{fault: fault, index: i}, true
 		}
 	}
 	return selectedFault{}, false
 }
 
-func takeScript(scripts map[string][]scriptedFault, method string) (Fault, bool) {
+func takeScript(scripts map[string][]scriptedFault, method string, request *rpcRequest) (Fault, bool) {
 	queue := scripts[method]
 	if len(queue) == 0 {
 		return Fault{}, false
 	}
 	script := &queue[0]
 	fault := script.fault
+	if !faultMatchesRequest(fault, request) {
+		return Fault{}, false
+	}
 	if !fault.persistent {
 		script.left--
 		if script.left == 0 {
@@ -1021,6 +1172,23 @@ func takeScript(scripts map[string][]scriptedFault, method string) (Fault, bool)
 	}
 	scripts[method] = queue
 	return fault, true
+}
+
+func faultMatchesRequest(fault Fault, request *rpcRequest) bool {
+	if fault.logFrom == nil {
+		return true
+	}
+	if request == nil || request.Method != "eth_getLogs" {
+		return false
+	}
+	var params []struct {
+		FromBlock string `json:"fromBlock"`
+	}
+	if err := json.Unmarshal(request.Params, &params); err != nil || len(params) != 1 {
+		return false
+	}
+	from, err := parseQuantity(params[0].FromBlock)
+	return err == nil && from == *fault.logFrom
 }
 
 func (s *Server) applyImmediateFault(w http.ResponseWriter, fault Fault) bool {
@@ -1046,7 +1214,7 @@ func (s *Server) applyImmediateFault(w http.ResponseWriter, fault Fault) bool {
 	case faultDisconnect:
 		s.disconnect(w)
 		return true
-	case faultRPC, faultTruncate, faultHold:
+	case faultRPC, faultTruncate, faultHold, faultHoldAnswer:
 		return false
 	default:
 		return false

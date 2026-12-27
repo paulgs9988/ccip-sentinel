@@ -87,6 +87,7 @@ type Harness struct {
 
 	DB          *pgxpool.Pool
 	DatabaseURL string
+	Version     core.MessageVersion
 	Source      ScriptedChain
 	Destination ScriptedChain
 	ConfigPath  string
@@ -117,12 +118,27 @@ type Peer struct {
 	cancel context.CancelFunc
 }
 
+// CommandResult is the complete result of a one-off sentinel command.
+type CommandResult struct {
+	ExitCode int
+	Stdout   string
+	Stderr   string
+}
+
 // New constructs a two-chain deployment but does not start the binary.
 func New(t testing.TB) *Harness {
+	return NewVersion(t, core.Version20)
+}
+
+// NewVersion constructs a two-chain deployment for one CCIP contract family.
+func NewVersion(t testing.TB, version core.MessageVersion) *Harness {
 	t.Helper()
+	if version != core.Version16 && version != core.Version20 {
+		t.Fatalf("unsupported harness CCIP version %q", version)
+	}
 	pool, databaseURL := testkit.NewDBURL(t)
-	source := newScriptedChain(t, "source", 71001, 710001, address(1), address(2), true)
-	destination := newScriptedChain(t, "destination", 71002, 710002, address(3), address(4), false)
+	source := newScriptedChain(t, "source", 71001, 710001, address(1), address(2), true, version)
+	destination := newScriptedChain(t, "destination", 71002, 710002, address(3), address(4), false, version)
 	alertRequests := make(chan []byte, 64)
 	receiver := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		body, _ := io.ReadAll(io.LimitReader(request.Body, 1<<20))
@@ -137,17 +153,15 @@ func New(t testing.TB) *Harness {
 	directory := t.TempDir()
 	configPath := filepath.Join(directory, "sentinel.yaml")
 	h := &Harness{
-		t: t, DB: pool, DatabaseURL: databaseURL, Source: source, Destination: destination,
+		t: t, DB: pool, DatabaseURL: databaseURL, Version: version, Source: source, Destination: destination,
 		ConfigPath: configPath, clock: core.SystemClock{}, alertRequests: alertRequests, receiver: receiver,
 	}
 	h.writeConfig(h.ConfigPath, "127.0.0.1:0")
 	t.Cleanup(func() {
 		h.mu.Lock()
-		command := h.cmd
+		command, done, cancel := h.cmd, h.done, h.cancel
 		h.mu.Unlock()
-		if command != nil && command.Process != nil {
-			_ = command.Process.Kill()
-		}
+		cleanupProcess(command, done, cancel)
 	})
 	return h
 }
@@ -168,6 +182,7 @@ func (h *Harness) StartPeer(roles string, extraArgs ...string) *Peer {
 	arguments = append(arguments, extraArgs...)
 	childCtx, cancel := childContext(h.t)
 	peer.cancel = cancel
+	h.t.Cleanup(func() { cleanupProcess(peer.cmd, peer.done, peer.cancel) })
 	peer.cmd = exec.CommandContext(childCtx, binaryPath, arguments...) // #nosec G204 G702 -- the test runner supplies SENTINEL_BIN.
 	peer.cmd.Env = append(os.Environ(), "SENTINEL_DATABASE_URL="+h.DatabaseURL,
 		"SENTINEL_ALERT_URL="+h.receiver.URL, "SENTINEL_ALERT_SECRET=integration-secret")
@@ -185,15 +200,29 @@ func (h *Harness) StartPeer(roles string, extraArgs ...string) *Peer {
 		h.t.Fatalf("wait for peer listener: %v\nlogs:\n%s", err, peer.Logs())
 	}
 	peer.HTTPAddress = address
-	h.t.Cleanup(func() {
-		if peer.cmd != nil && peer.cmd.Process != nil {
-			_ = peer.cmd.Process.Kill()
-		}
-		if peer.cancel != nil {
-			peer.cancel()
-		}
-	})
 	return peer
+}
+
+func cleanupProcess(command *exec.Cmd, done <-chan error, cancel context.CancelFunc) {
+	if cancel != nil {
+		defer cancel()
+	}
+	if command == nil || command.Process == nil {
+		return
+	}
+	// A stopped process cannot observe CommandContext's cancellation or SIGKILL
+	// on every supported test platform until it is continued.
+	_ = command.Process.Signal(syscall.SIGCONT)
+	_ = command.Process.Kill()
+	if command.ProcessState != nil && command.ProcessState.Exited() {
+		return
+	}
+	if done != nil {
+		waitErr := <-done
+		if waitErr == nil {
+			return
+		}
+	}
 }
 
 func newScriptedChain(
@@ -204,10 +233,11 @@ func newScriptedChain(
 	router core.Address,
 	ramp core.Address,
 	onRamp bool,
+	version core.MessageVersion,
 ) ScriptedChain {
 	t.Helper()
 	chain := testkit.NewChain(t, id, testkit.WithSeed(name), testkit.WithBlockTime(time.Second))
-	installContracts(chain, selector, router, ramp, onRamp)
+	installContracts(chain, selector, router, ramp, onRamp, version)
 	upstream := chain.Client()
 	server := rpcserver.New(t, upstream, rpcserver.WithBlockTimestamps())
 	return ScriptedChain{
@@ -233,6 +263,7 @@ func installContracts(
 	router core.Address,
 	ramp core.Address,
 	onRamp bool,
+	version core.MessageVersion,
 ) {
 	chain.HandleCall(router, func(_ context.Context, data []byte, _ core.BlockRef) ([]byte, error) {
 		switch callSelector(data) {
@@ -250,9 +281,9 @@ func installContracts(
 		switch callSelector(data) {
 		case ccip.SelectorTypeAndVersion:
 			if onRamp {
-				return abiString("OnRamp 2.0.0"), nil
+				return abiString("OnRamp " + string(version) + ".0"), nil
 			}
-			return abiString("OffRamp 2.0.0"), nil
+			return abiString("OffRamp " + string(version) + ".0"), nil
 		case ccip.SelectorGetStaticConfig:
 			return abiStatic(selector, onRamp), nil
 		default:
@@ -283,6 +314,7 @@ func (h *Harness) Start(roles string, extraArgs ...string) {
 	command.Stdout = &h.logs
 	command.Stderr = &h.logs
 	if err := command.Start(); err != nil {
+		childCancel()
 		h.t.Fatalf("start sentinel: %v", err)
 	}
 	done := make(chan error, 1)
@@ -295,6 +327,33 @@ func (h *Harness) Start(roles string, extraArgs ...string) {
 		h.t.Fatalf("wait for sentinel listener: %v\nlogs:\n%s", err, h.Logs())
 	}
 	h.HTTPAddress = address
+}
+
+// RunCommand runs the configured sentinel binary as a one-off command against
+// this harness's database and configuration.
+func (h *Harness) RunCommand(ctx context.Context, arguments ...string) CommandResult {
+	binaryPath := os.Getenv("SENTINEL_BIN")
+	if binaryPath == "" {
+		return CommandResult{ExitCode: -1, Stderr: "SENTINEL_BIN is required"}
+	}
+	command := exec.CommandContext(ctx, binaryPath, arguments...) // #nosec G204 G702 -- the test runner supplies SENTINEL_BIN.
+	command.Env = append(os.Environ(), "SENTINEL_DATABASE_URL="+h.DatabaseURL,
+		"SENTINEL_ALERT_URL="+h.receiver.URL, "SENTINEL_ALERT_SECRET=integration-secret")
+	var stdout, stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	err := command.Run()
+	exitCode := 0
+	if err != nil {
+		exitCode = -1
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else if stderr.Len() == 0 {
+			_, _ = fmt.Fprint(&stderr, err)
+		}
+	}
+	return CommandResult{ExitCode: exitCode, Stdout: stdout.String(), Stderr: stderr.String()}
 }
 
 // WaitReady polls /readyz until it returns 200 or ctx ends.
@@ -440,6 +499,14 @@ func (p *Peer) Stop(ctx context.Context, signal os.Signal) error {
 	}
 }
 
+// Signal sends a signal to the peer without waiting for it to exit.
+func (p *Peer) Signal(signal os.Signal) error {
+	if p.cmd == nil || p.cmd.Process == nil {
+		return errors.New("peer sentinel process is not running")
+	}
+	return p.cmd.Process.Signal(signal)
+}
+
 // Signal sends a signal without waiting for the process to exit.
 func (h *Harness) Signal(signal os.Signal) error {
 	h.mu.Lock()
@@ -491,7 +558,7 @@ func (h *Harness) GenerateHistory(seed uint64) (synth.History, error) {
 			SourceSelector: h.Source.Selector, DestinationSelector: h.Destination.Selector,
 			OnRamp: h.Source.Ramp, OffRamp: h.Destination.Ramp,
 		},
-		Version: core.Version20, IncludeSuccess: true,
+		Version: h.Version, IncludeSuccess: true,
 	})
 }
 
@@ -549,10 +616,18 @@ rpc:
   ratePerSecond: 1000
   burst: 1000
   maxConcurrency: 16
+  openFor: 50ms
+  maxOpenFor: 200ms
+  failureThreshold: 2
   probeInterval: 20ms
+  methodFailureThreshold: 2
+  methodCooldown: 50ms
+  maxMethodCooldown: 200ms
   statusWindow: 1s
 ingest:
   reconcileInterval: 20ms
+  degradedAfter: 100ms
+  spanMemory: 1ms
 coord:
   leaseTTL: 1s
   standbyInterval: 20ms
@@ -598,7 +673,7 @@ chains:
     expectedFinality: 1s
     start: {block: 0}
     extraContracts:
-      - {address: %q, role: onramp, family: "2.0", remoteSelector: %q}
+      - {address: %q, role: onramp, family: %q, remoteSelector: %q}
     providers:
       - {name: scripted, url: %s}
   - name: %s
@@ -614,15 +689,47 @@ chains:
     expectedFinality: 1s
     start: {block: 0}
     extraContracts:
-      - {address: %q, role: offramp, family: "2.0", remoteSelector: %q}
+      - {address: %q, role: offramp, family: %q, remoteSelector: %q}
     providers:
       - {name: scripted, url: %s}
 `, httpAddress,
 		h.Source.Name, h.Source.ID, h.Source.Selector.String(), h.Source.Router.Hex(),
-		h.Source.Ramp.Hex(), h.Destination.Selector.String(), h.Source.RPC.URL(),
+		h.Source.Ramp.Hex(), string(h.Version), h.Destination.Selector.String(), h.Source.RPC.URL(),
 		h.Destination.Name, h.Destination.ID, h.Destination.Selector.String(), h.Destination.Router.Hex(),
-		h.Destination.Ramp.Hex(), h.Source.Selector.String(), h.Destination.RPC.URL())
+		h.Destination.Ramp.Hex(), string(h.Version), h.Source.Selector.String(), h.Destination.RPC.URL())
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		h.t.Fatalf("write configuration: %v", err)
+	}
+}
+
+// SetRegistryRefreshInterval changes the registry retry cadence before Start.
+func (h *Harness) SetRegistryRefreshInterval(interval time.Duration) {
+	h.t.Helper()
+	contents, err := os.ReadFile(h.ConfigPath)
+	if err != nil {
+		h.t.Fatalf("read configuration: %v", err)
+	}
+	updated := strings.Replace(string(contents), "  refreshInterval: 1h", "  refreshInterval: "+interval.String(), 1)
+	if updated == string(contents) {
+		h.t.Fatal("registry refresh interval was not present in configuration")
+	}
+	if err := os.WriteFile(h.ConfigPath, []byte(updated), 0o600); err != nil { // #nosec G703 -- ConfigPath is created by this harness in t.TempDir.
+		h.t.Fatalf("write configuration: %v", err)
+	}
+}
+
+// SetLeaseTTL changes the lease duration before Start.
+func (h *Harness) SetLeaseTTL(ttl time.Duration) {
+	h.t.Helper()
+	contents, err := os.ReadFile(h.ConfigPath)
+	if err != nil {
+		h.t.Fatalf("read configuration: %v", err)
+	}
+	updated := strings.Replace(string(contents), "  leaseTTL: 1s", "  leaseTTL: "+ttl.String(), 1)
+	if updated == string(contents) {
+		h.t.Fatal("lease TTL was not present in configuration")
+	}
+	if err := os.WriteFile(h.ConfigPath, []byte(updated), 0o600); err != nil { // #nosec G703 -- ConfigPath is created by this harness in t.TempDir.
 		h.t.Fatalf("write configuration: %v", err)
 	}
 }

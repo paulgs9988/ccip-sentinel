@@ -67,6 +67,29 @@ func TestServesScriptedChain(t *testing.T) {
 	}
 }
 
+func TestRepeatLogsDuplicatesOnlyRequestedResponses(t *testing.T) {
+	chain := testkit.NewChain(t, 112)
+	address := testAddress(1)
+	chain.MineBlock(testkit.LogSpec{Address: address, Tx: "repeated"})
+	server := New(t, chain.Client())
+	server.RepeatLogs(1)
+	client := newClient(t)
+	requestBody := request(1, "eth_getLogs", []any{map[string]any{
+		"fromBlock": "0x1", "toBlock": "0x1", "address": address.Hex(),
+	}})
+	for call, want := range []int{2, 1} {
+		response := rpc(t, client, server.URL(), requestBody)
+		var logs []map[string]any
+		decodeResult(t, response, &logs)
+		if len(logs) != want {
+			t.Fatalf("call %d logs = %d, want %d", call+1, len(logs), want)
+		}
+	}
+	if got := server.RepeatedLogAnswers(); got != 1 {
+		t.Fatalf("repeated answers = %d, want 1", got)
+	}
+}
+
 func TestLogsPastHeadReturnAvailableLogsAndNullAnchor(t *testing.T) {
 	chain := testkit.NewChain(t, 1)
 	address := testAddress(1)
@@ -181,6 +204,21 @@ func TestRangeLimitsStateLimit(t *testing.T) {
 				t.Fatalf("error = %+v", got.Error)
 			}
 		})
+	}
+}
+
+func TestRangeLimitCanBeUnstated(t *testing.T) {
+	chain := testkit.NewChain(t, 1)
+	chain.Mine(4)
+	upstream := chain.Client()
+	upstream.MaxRange(2)
+	server := New(t, upstream)
+	server.OmitRangeLimitInErrors()
+	got := rpc(t, newClient(t), server.URL(), request(1, "eth_getLogs", []any{map[string]any{
+		"fromBlock": "0x1", "toBlock": "0x4", "address": testAddress(1).Hex(),
+	}}))
+	if got.Error == nil || got.Error.Code != -32005 || got.Error.Message != "block range too large" {
+		t.Fatalf("error = %+v", got.Error)
 	}
 }
 
@@ -324,6 +362,11 @@ func TestHeldResponseEndsWhenClientLeaves(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
+	canceledCtx, canceledCancel := context.WithTimeout(context.Background(), time.Second)
+	defer canceledCancel()
+	if err := hold.AwaitCanceled(canceledCtx); err != nil {
+		t.Fatalf("wait for held request cancellation: %v", err)
+	}
 	if err := awaitError(t, done); !errors.Is(err, context.Canceled) {
 		t.Fatalf("request error = %v", err)
 	}
@@ -354,8 +397,77 @@ func TestHeldResponseCanBeReleased(t *testing.T) {
 	if err := awaitError(t, done); err != nil {
 		t.Fatal(err)
 	}
+	answeredCtx, answeredCancel := context.WithTimeout(context.Background(), time.Second)
+	defer answeredCancel()
+	if err := hold.AwaitAnswered(answeredCtx); err != nil {
+		t.Fatalf("wait for released answer: %v", err)
+	}
 	if len(server.upstream.Calls()) != 1 {
 		t.Fatalf("calls after release = %+v", server.upstream.Calls())
+	}
+}
+
+func TestHeldAnswerIsCapturedBeforeTheChainChanges(t *testing.T) {
+	chain := testkit.NewChain(t, 1)
+	want := chain.Mine(1)[0]
+	hold := NewHold()
+	server := New(t, chain.Client(), WithFault("eth_getBlockByNumber", HeldAnswer(hold), 1))
+	type result struct {
+		body []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	client := newClient(t)
+	go func() {
+		_, body, err := doRaw(context.Background(), client, server.URL(), request(1, "eth_getBlockByNumber", []any{"latest", false}))
+		done <- result{body: body, err: err}
+	}()
+	if err := awaitHold(hold); err != nil {
+		t.Fatal(err)
+	}
+	if len(server.upstream.Calls()) != 1 {
+		t.Fatalf("upstream calls while answer is held = %d, want 1", len(server.upstream.Calls()))
+	}
+	chain.Mine(1)
+	hold.Release()
+	completed := <-done
+	if completed.err != nil {
+		t.Fatal(completed.err)
+	}
+	var got response
+	if err := json.Unmarshal(completed.body, &got); err != nil {
+		t.Fatalf("decode held answer %q: %v", completed.body, err)
+	}
+	var block map[string]any
+	decodeResult(t, got, &block)
+	if block["hash"] != want.Hash.Hex() {
+		t.Fatalf("held block hash = %v, want captured %s", block["hash"], want.Hash)
+	}
+}
+
+func TestHeldLogRangeAnswerWaitsForMatchingStart(t *testing.T) {
+	chain := testkit.NewChain(t, 1)
+	chain.Mine(1)
+	hold := NewHold()
+	server := New(t, chain.Client(), WithFault("eth_getLogs", HeldLogRangeAnswer(hold, 1), 1))
+	client := newClient(t)
+	filter := func(from, to string) []any {
+		return []any{map[string]any{"fromBlock": from, "toBlock": to, "address": testAddress(1).Hex()}}
+	}
+	if got := rpc(t, client, server.URL(), request(1, "eth_getLogs", filter("0x0", "0x0"))); got.Error != nil {
+		t.Fatalf("nonmatching range = %+v", got)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := doRaw(context.Background(), client, server.URL(), request(2, "eth_getLogs", filter("0x1", "0x1")))
+		done <- err
+	}()
+	if err := awaitHold(hold); err != nil {
+		t.Fatal(err)
+	}
+	hold.Release()
+	if err := awaitError(t, done); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -682,12 +794,22 @@ func TestRecordsRequests(t *testing.T) {
 	endpoint := server.URL() + "/rpc/key"
 	_ = rpc(t, client, endpoint, request(1, "eth_chainId", []any{}))
 	requests := server.Requests()
-	if len(requests) != 1 || requests[0].HTTPMethod != http.MethodPost || requests[0].Path != "/rpc/key" {
+	if len(requests) != 1 || requests[0].HTTPMethod != http.MethodPost || requests[0].Path != "/rpc/key" || requests[0].ArrivedAt.IsZero() {
 		t.Fatalf("requests = %+v", requests)
 	}
 	server.Reset()
 	if len(server.Requests()) != 0 {
 		t.Fatal("Reset did not clear requests")
+	}
+}
+
+func TestRecordsServedHTTPFaults(t *testing.T) {
+	server := New(t, testkit.NewChain(t, 1).Client(), WithFault("eth_chainId", HTTPStatus(429, "3"), 1))
+	_, _, _ = rawRPC(context.Background(), newClient(t), server.URL(), request(1, "eth_chainId", []any{}))
+	faults := server.ServedFaults()
+	if len(faults) != 1 || faults[0].Method != "eth_chainId" || faults[0].Status != 429 ||
+		faults[0].RetryAfter != "3" || faults[0].ArrivedAt.IsZero() {
+		t.Fatalf("served faults = %+v", faults)
 	}
 }
 
