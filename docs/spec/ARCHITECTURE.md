@@ -976,7 +976,8 @@ interface; section 22 says how the message projector meets them.
 |---|---|---|
 | Process killed at any point | The open transaction rolls back. On restart the engine re-acquires the lease and re-reads from the cursor. | Cursor, logs and derived state commit together (7.3). |
 | A panic in the process | It is a defect and is not recovered: the process exits with a non-zero status. Its supervisor starts it again; until then its leases expire and another process takes over (section 4). A panic while serving one API request ends that request only. | As for a killed process: nothing is held in memory that the store does not hold. |
-| Same log delivered twice (replay, overlapping ranges, provider duplicates) | The insert conflicts on the log's identity; the sink sees it again. | Primary key `(chain_id, block_hash, log_index)`; idempotent sink. |
+| A stored log is written again (a range read again after a rollback orphaned blocks that are still canonical, after an operator's rewind, or where backfill and live ranges overlap) | The insert conflicts on the log's identity; the sink sees it again. | Primary key `(chain_id, block_hash, log_index)`; idempotent sink. |
+| A provider repeats a log within one answer | The client refuses the whole answer (`KindInconsistent`, 5.1): nothing of it is stored, and the range is read again, through another provider where there is one. The fault counts against the provider's circuit. While every provider of a chain repeats, the chain's cursor does not move. | An answer that contradicts itself is never stored (5.1). |
 | Events of one message arrive in any order across chains | Each is recorded when it arrives. | Derived state is a function of the set of canonical logs, not of arrival order (section 10). |
 | RPC timeout, connection error, 5xx | Retried with backoff and jitter, on another provider if there is one; repeated faults open the provider's circuit. | 5.2. |
 | Rate limited | Provider paused for the indicated delay; callers wait on the token bucket. | Classified separately from range limits (5.2). |
@@ -3308,7 +3309,7 @@ that every stored row is as it was before the replacement was seen.
 
 | Scenario | Fault injected |
 |---|---|
-| Duplicate events | The same range served twice; a provider that repeats logs; overlapping backfill and live ranges. |
+| Duplicate events | A stored range read and written again (a rollback that orphaned blocks which are still canonical, an operator's rewind); overlapping backfill and live ranges; a provider that repeats logs within an answer, which the client refuses (5.1), so that the range is read again. |
 | Out-of-order events | Executions readable before sends; commit roots before either; chains started in either order. |
 | Worker crash | The process is killed at random points while it ingests, several times. |
 | RPC timeouts and rate limits | Stalled responses, HTTP 429 with and without `Retry-After`, range limits that change. |
