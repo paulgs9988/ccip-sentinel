@@ -391,8 +391,10 @@ web/             the React dashboard
 - [Failure scenarios](docs/failure-scenarios.md): what can go wrong and what the service does.
 - [Architecture map](docs/architecture.md): the parts, the packages, where each pattern is implemented.
 - [Database](docs/database.md): every table, its keys, its indexes, who writes and reads it.
+- [Threat model](docs/threat-model.md): each threat, the control in the code, and what is not addressed.
 - [Architecture specification](docs/spec/ARCHITECTURE.md): the complete design.
 - [Decision records](docs/adr/README.md).
 - [Protocol research notes](docs/research/), with sources.
-- [HTTP API](api/openapi.yaml).
+- [HTTP API guide](docs/api.md): conventions, every operation with an example, the event stream, recipes. The
+  contract is the [OpenAPI document](api/openapi.yaml).
 - [Harness contracts](contracts/README.md) and [golden fixtures](fixtures/golden/README.md).
