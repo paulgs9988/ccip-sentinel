@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -38,13 +39,16 @@ type Dependencies struct {
 
 // Engine follows one chain under one fencing lease.
 type Engine struct {
-	chain   core.ChainID
-	config  Config
-	deps    Dependencies
-	pool    *pgxpool.Pool
-	metrics engineMetrics
-	rand    *rand.Rand
-	runMu   sync.Mutex
+	chain        core.ChainID
+	config       Config
+	deps         Dependencies
+	pool         *pgxpool.Pool
+	metrics      engineMetrics
+	rand         *rand.Rand
+	randMu       sync.Mutex
+	runMu        sync.Mutex
+	backfillMu   sync.Mutex
+	backfillWake chan struct{}
 }
 
 // NewEngine constructs an engine for one chain and registers its metrics.
@@ -97,16 +101,15 @@ func NewEngine(
 		metrics: metrics,
 		rand:    random,
 	}
-	engine.metrics.nextBlock.WithLabelValues(config.ChainName).Set(0)
-	engine.metrics.lagBlocks.WithLabelValues(config.ChainName).Set(0)
-	engine.metrics.lagSeconds.WithLabelValues(config.ChainName).Set(0)
-	engine.metrics.span.WithLabelValues(config.ChainName).Set(float64(config.InitialSpan))
 	engine.metrics.batches.WithLabelValues(config.ChainName, liveSourceLabel, "ok").Add(0)
+	engine.metrics.batches.WithLabelValues(config.ChainName, string(core.SourceBackfill), "ok").Add(0)
 	engine.metrics.logs.WithLabelValues(config.ChainName, liveSourceLabel).Add(0)
+	engine.metrics.logs.WithLabelValues(config.ChainName, string(core.SourceBackfill)).Add(0)
 	engine.metrics.duration.WithLabelValues(config.ChainName, liveSourceLabel, "fetch")
 	engine.metrics.duration.WithLabelValues(config.ChainName, liveSourceLabel, "write")
+	engine.metrics.duration.WithLabelValues(config.ChainName, string(core.SourceBackfill), "fetch")
+	engine.metrics.duration.WithLabelValues(config.ChainName, string(core.SourceBackfill), "write")
 	engine.metrics.logsOrphaned.WithLabelValues(config.ChainName).Add(0)
-	engine.metrics.backfillRemaining.WithLabelValues(config.ChainName).Set(0)
 	engine.metrics.batches.WithLabelValues(config.ChainName, string(core.SourceReconcile), "ok").Add(0)
 	engine.metrics.logs.WithLabelValues(config.ChainName, string(core.SourceReconcile)).Add(0)
 	for _, outcome := range []string{"match", "repaired", "inconclusive"} {
@@ -133,6 +136,8 @@ func (e *Engine) Run(ctx context.Context, lease core.Lease, filter core.LogFilte
 	if lease.Name != wantLease {
 		return core.Errorf(core.KindInvalidRequest, "ingest.run", "lease %q does not protect %q", lease.Name, wantLease)
 	}
+	e.startRunGauges()
+	defer e.removeRunGauges()
 	if err := e.prepareCursor(ctx, lease, filter); err != nil {
 		return err
 	}
@@ -141,7 +146,107 @@ func (e *Engine) Run(ctx context.Context, lease core.Lease, filter core.LogFilte
 			return err
 		}
 	}
-	return e.runLive(ctx, lease, filter)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	e.backfillMu.Lock()
+	e.backfillWake = make(chan struct{}, e.config.BackfillWorkers)
+	e.backfillMu.Unlock()
+	defer func() {
+		e.backfillMu.Lock()
+		e.backfillWake = nil
+		e.backfillMu.Unlock()
+	}()
+	workerErrors := make(chan error, e.config.BackfillWorkers)
+	var workers sync.WaitGroup
+	claims := newBackfillClaims()
+	for range e.config.BackfillWorkers {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			err := e.runBackfillWorker(runCtx, lease, claims)
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			select {
+			case workerErrors <- err:
+			default:
+			}
+			cancel()
+		}()
+	}
+	liveErr := e.runLive(runCtx, lease, filter)
+	cancel()
+	workers.Wait()
+	select {
+	case workerErr := <-workerErrors:
+		return workerErr
+	default:
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return liveErr
+}
+
+func (e *Engine) notifyBackfills() {
+	e.backfillMu.Lock()
+	wake := e.backfillWake
+	e.backfillMu.Unlock()
+	if wake == nil {
+		return
+	}
+	for range e.config.BackfillWorkers {
+		select {
+		case wake <- struct{}{}:
+		default:
+			return
+		}
+	}
+}
+
+func (e *Engine) waitForBackfill(ctx context.Context, retryAfter time.Duration) error {
+	e.backfillMu.Lock()
+	wake := e.backfillWake
+	e.backfillMu.Unlock()
+	if wake == nil {
+		return ctx.Err()
+	}
+	if retryAfter > 0 {
+		timer := e.deps.Clock.NewTimer(retryAfter)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wake:
+			return nil
+		case <-timer.C():
+			return nil
+		}
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-wake:
+		return nil
+	}
+}
+
+func (e *Engine) startRunGauges() {
+	chain := e.config.ChainName
+	e.metrics.nextBlock.WithLabelValues(chain).Set(0)
+	e.metrics.lagBlocks.WithLabelValues(chain).Set(0)
+	e.metrics.lagSeconds.WithLabelValues(chain).Set(0)
+	e.metrics.span.WithLabelValues(chain).Set(float64(e.config.InitialSpan))
+	e.metrics.backfillRemaining.WithLabelValues(chain).Set(0)
+}
+
+func (e *Engine) removeRunGauges() {
+	chain := e.config.ChainName
+	e.metrics.nextBlock.DeleteLabelValues(chain)
+	e.metrics.lagBlocks.DeleteLabelValues(chain)
+	e.metrics.lagSeconds.DeleteLabelValues(chain)
+	e.metrics.span.DeleteLabelValues(chain)
+	e.metrics.backfillRemaining.DeleteLabelValues(chain)
 }
 
 func terminalRunError(_ context.Context, err error) bool {
@@ -292,6 +397,8 @@ func (e *Engine) retryQuarantined(
 	retrier core.LogRetrier,
 ) error {
 	attempt := 0
+	countedFailures := 0
+	var failureSince time.Time
 	for {
 		more := false
 		err := store.InTx(ctx, e.pool, func(tx pgx.Tx) error {
@@ -324,6 +431,27 @@ func (e *Engine) retryQuarantined(
 			if terminalRunError(ctx, err) {
 				return err
 			}
+			if e.countsAgainstRange(failureRangeWrite, err) {
+				countedFailures++
+				if countedFailures >= e.config.PoisonAttempts {
+					slog.Error("quarantined log retry failed repeatedly; ingestion will continue",
+						"chain", e.config.ChainName, "chain_id", e.chain,
+						"attempts", countedFailures, "error", err)
+					return nil
+				}
+			} else {
+				now := e.deps.Clock.Now()
+				if failureSince.IsZero() {
+					failureSince = now
+				}
+				if now.Sub(failureSince) >= e.config.DegradedAfter {
+					if statusErr := e.markObservationDegraded(
+						ctx, lease, "quarantined log retry is failing", err,
+					); statusErr != nil && terminalRunError(ctx, statusErr) {
+						return statusErr
+					}
+				}
+			}
 			if sleepErr := e.sleepRetry(ctx, attempt); sleepErr != nil {
 				return sleepErr
 			}
@@ -331,6 +459,8 @@ func (e *Engine) retryQuarantined(
 			continue
 		}
 		attempt = 0
+		countedFailures = 0
+		failureSince = time.Time{}
 		if !more {
 			return nil
 		}
@@ -445,6 +575,7 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 	var lastObservationSuccess time.Time
 	var lastBackfillMetric time.Time
 	var providersDownSince time.Time
+	var providerReadFailureSince time.Time
 	providersIncidentResolved := false
 	observationHealthyAt := e.deps.Clock.Now()
 	var lastHead core.BlockRef
@@ -579,6 +710,20 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 			}
 			continue
 		}
+		if split, splitErr := e.splitBacklog(ctx, lease, filter, cursor, position, nil); splitErr != nil {
+			if failureErr := e.handleCycleFailure(
+				ctx, lease, filter, cursor.nextBlock, splitErr,
+				failureAuxiliary, &poison, &retryAttempt,
+			); failureErr != nil {
+				return failureErr
+			}
+			continue
+		} else if split {
+			e.notifyBackfills()
+			poison.clear()
+			retryAttempt = 0
+			continue
+		}
 		history := position.finalizedKnown && cursor.nextBlock <= position.finalized.Number
 		refreshHistory := history && (lastObservationSuccess.IsZero() ||
 			e.deps.Clock.Now().Sub(lastObservationSuccess) >= e.config.PollInterval)
@@ -631,7 +776,9 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 				forceObservation = true
 				now := e.deps.Clock.Now()
 				if now.Sub(observationHealthyAt) >= e.config.DegradedAfter {
-					if statusErr := e.markObservationDegraded(ctx, lease, observeErr); statusErr != nil &&
+					if statusErr := e.markObservationDegraded(
+						ctx, lease, "chain observation is failing", observeErr,
+					); statusErr != nil &&
 						terminalRunError(ctx, statusErr) {
 						return statusErr
 					}
@@ -659,7 +806,9 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 					if errors.Is(err, errSecondOpinionUnavailable) {
 						now := e.deps.Clock.Now()
 						if now.Sub(observationHealthyAt) >= e.config.DegradedAfter {
-							if statusErr := e.markObservationDegraded(ctx, lease, err); statusErr != nil {
+							if statusErr := e.markObservationDegraded(
+								ctx, lease, "second-opinion observation is failing", err,
+							); statusErr != nil {
 								if failureErr := e.handleCycleFailure(
 									ctx, lease, filter, cursor.nextBlock, statusErr,
 									failureAuxiliary, &poison, &retryAttempt,
@@ -690,6 +839,7 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 					statusErr := e.markObservationDegraded(
 						ctx,
 						lease,
+						"chain observation is stale",
 						core.Errorf(core.KindNotFound, "ingest.observe", "provider head is stale"),
 					)
 					if statusErr != nil && terminalRunError(ctx, statusErr) {
@@ -730,6 +880,22 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 				poison.clear()
 				continue
 			}
+			if split, splitErr := e.splitBacklog(
+				ctx, lease, filter, cursor, position, observation,
+			); splitErr != nil {
+				if failureErr := e.handleCycleFailure(
+					ctx, lease, filter, cursor.nextBlock, splitErr,
+					failureAuxiliary, &poison, &retryAttempt,
+				); failureErr != nil {
+					return failureErr
+				}
+				continue
+			} else if split {
+				e.notifyBackfills()
+				poison.clear()
+				retryAttempt = 0
+				continue
+			}
 		}
 
 		plannedSpan := span.current(e.deps.Clock.Now())
@@ -761,6 +927,7 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 			}
 			retryAttempt = 0
 			poison.clear()
+			e.notifyBackfills()
 			if reconcileErr := runReconciliation(); reconcileErr != nil {
 				return reconcileErr
 			}
@@ -805,6 +972,18 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 			}
 			if core.KindOf(fetchErr) == core.KindNotFound || core.KindOf(fetchErr) == core.KindInconsistent {
 				forceObservation = true
+				now := e.deps.Clock.Now()
+				if providerReadFailureSince.IsZero() {
+					providerReadFailureSince = now
+				}
+				if now.Sub(providerReadFailureSince) >= e.config.DegradedAfter {
+					if statusErr := e.markObservationDegraded(
+						ctx, lease, "provider range read is failing", fetchErr,
+					); statusErr != nil &&
+						terminalRunError(ctx, statusErr) {
+						return statusErr
+					}
+				}
 			}
 			if err := e.handleCycleFailure(
 				ctx, lease, filter, blockRange.From, fetchErr,
@@ -850,6 +1029,8 @@ func (e *Engine) runLive(ctx context.Context, lease core.Lease, filter core.LogF
 
 		e.metrics.batches.WithLabelValues(e.config.ChainName, liveSourceLabel, "ok").Inc()
 		e.metrics.logs.WithLabelValues(e.config.ChainName, liveSourceLabel).Add(float64(len(work.logs)))
+		providerReadFailureSince = time.Time{}
+		e.notifyBackfills()
 		e.metrics.nextBlock.WithLabelValues(e.config.ChainName).Set(float64(blockRange.To + 1))
 		span.succeeded(
 			blockRange.Len(), e.config.MaxSpan, blockRange.Len() == plannedSpan, e.deps.Clock.Now(),
@@ -886,7 +1067,7 @@ func (e *Engine) updateBackfillMetric(ctx context.Context, lastUpdated *time.Tim
 	var remaining float64
 	err := e.pool.QueryRow(ctx, `SELECT COALESCE(sum(to_block - next_block + 1), 0)::float8
 FROM ingest_cursors
-WHERE chain_id = $1 AND kind = 'backfill' AND status = 'active'`, e.chain).Scan(&remaining)
+WHERE chain_id = $1 AND kind = 'backfill' AND status <> 'complete'`, e.chain).Scan(&remaining)
 	if err == nil {
 		e.metrics.backfillRemaining.WithLabelValues(e.config.ChainName).Set(remaining)
 	}
@@ -948,11 +1129,16 @@ func (e *Engine) retryDelay(attempt int) time.Duration {
 	if capDelay <= 0 {
 		return 0
 	}
-	return time.Duration(e.rand.Int64N(int64(capDelay) + 1))
+	e.randMu.Lock()
+	delay := time.Duration(e.rand.Int64N(int64(capDelay) + 1))
+	e.randMu.Unlock()
+	return delay
 }
 
 func (e *Engine) sleepPoll(ctx context.Context) error {
+	e.randMu.Lock()
 	factor := 0.9 + e.rand.Float64()*0.2
+	e.randMu.Unlock()
 	return e.deps.Clock.Sleep(ctx, time.Duration(float64(e.config.PollInterval)*factor))
 }
 

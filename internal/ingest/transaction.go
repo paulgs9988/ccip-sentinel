@@ -807,9 +807,14 @@ func (e *Engine) resolveProvidersDown(ctx context.Context, lease core.Lease) err
 	})
 }
 
-func (e *Engine) markObservationDegraded(ctx context.Context, lease core.Lease, cause error) error {
+func (e *Engine) markObservationDegraded(
+	ctx context.Context,
+	lease core.Lease,
+	operation string,
+	cause error,
+) error {
 	now := e.deps.Clock.Now()
-	reason := "no current chain observation: " + cause.Error()
+	reason := operation + ": " + cause.Error()
 	return store.InTx(ctx, e.pool, func(tx pgx.Tx) error {
 		if err := e.deps.Leases.CheckFence(ctx, tx, lease); err != nil {
 			return err

@@ -300,6 +300,41 @@ FROM chain_state WHERE chain_id = $1`, testChainID).Scan(&verified); err != nil 
 	}
 }
 
+func TestReconciliationMovesPastCompletedBackfill(t *testing.T) {
+	prepared := prepareReconciliation(t, 6, 6, databaseSink{}, honestPair)
+	if _, err := prepared.h.pool.Exec(context.Background(), `INSERT INTO ingest_cursors (
+chain_id, stream, kind, filter_hash, filter, from_block, from_block_time,
+created_head_time, to_block, next_block, status, created_at, updated_at
+)
+SELECT chain_id, 'backfill/reconcile-bound', 'backfill', filter_hash, filter, from_block, NULL,
+created_head_time, 6, 4, 'active', created_at, updated_at
+FROM ingest_cursors WHERE chain_id = $1 AND stream = 'live'`, testChainID); err != nil {
+		t.Fatal(err)
+	}
+	runReconciliationPass(t, prepared, 6)
+	var verified uint64
+	if err := prepared.h.pool.QueryRow(context.Background(), `SELECT verified_number
+FROM chain_state WHERE chain_id = $1`, testChainID).Scan(&verified); err != nil {
+		t.Fatal(err)
+	}
+	if verified != 3 {
+		t.Fatalf("verified with unfinished backfill = %d, want 3", verified)
+	}
+	if _, err := prepared.h.pool.Exec(context.Background(), `UPDATE ingest_cursors
+SET next_block = 7, status = 'complete'
+WHERE chain_id = $1 AND stream = 'backfill/reconcile-bound'`, testChainID); err != nil {
+		t.Fatal(err)
+	}
+	runReconciliationPass(t, prepared, 6)
+	if err := prepared.h.pool.QueryRow(context.Background(), `SELECT verified_number
+FROM chain_state WHERE chain_id = $1`, testChainID).Scan(&verified); err != nil {
+		t.Fatal(err)
+	}
+	if verified != 6 {
+		t.Fatalf("verified after backfill completion = %d, want 6", verified)
+	}
+}
+
 func TestEngineRunsReconciliationBetweenBoundedLiveCycles(t *testing.T) {
 	h := newEngineHarness(t)
 	h.useTagFinality(t)

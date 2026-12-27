@@ -1,7 +1,6 @@
 // Package ingest follows the head of one chain and atomically records raw
-// logs, cursor progress, chain position and derived state. Filter changes
-// create backfill cursors here; the backfill streams are run by a separate
-// worker package.
+// logs, cursor progress, chain position and derived state. Its bounded worker
+// pool reads finalized-history backfill streams alongside the live stream.
 package ingest
 
 import (
