@@ -488,7 +488,9 @@ Progress is kept per chain in `ingest_cursors`.
 - Any number of **backfill** streams, each a bounded range of final history with its own cursor. They are created when
   an operator asks for history, when the live stream starts far behind the finalized block (the backlog is split into
   segments and the live cursor jumps to the finalized block, so that current data arrives first while history fills
-  in), and when the log filter gains addresses (7.5).
+  in), and when the log filter gains addresses (7.5). The first of the three is an operation of the engine
+  (`RequestHistory`) that no command of the binary calls yet: today the depth of history is the chain's configured
+  start, chosen before the first run.
 
 The backlog is split when a run of the engine finds more than `ingest.BackfillSegment` blocks between the live cursor
 and the recorded finalized block, at a first start or after a long stop. The blocks from the cursor up to the
@@ -1425,7 +1427,7 @@ against real transactions, which are kept as golden fixtures in `fixtures/golden
 |---|---|---|
 | CCIP 2.0 | Every lane between two EVM chains among the mainnets this project is configured for. One OnRamp and one OffRamp per chain serve all of that chain's lanes. | Indexed: sends and executions. |
 | CCIP 1.6 | Lanes between an EVM chain and a non-EVM chain (Solana, Aptos, TON). The service reads only the EVM side. | Indexed: sends, commit reports and executions, whichever of them happen on an indexed chain. |
-| CCIP 1.5 and earlier | A small and shrinking set of lanes. | Not indexed. A ramp of such a version is recorded as unsupported and raises an incident (section 21). |
+| CCIP 1.5 and earlier | A small and shrinking set of lanes. | Not indexed. A ramp of such a version is recorded as unsupported with the reason `older_version`; it is the expected case and raises no incident (21.1). |
 
 **What can be seen.** Five event types carry everything the service knows about a message (section 20).
 
@@ -3349,7 +3351,7 @@ that every stored row is as it was before the replacement was seen.
 `config/live.example.yaml` configures a small set of public networks with keyless public endpoints
 (`docs/research/official-docs.md` section 7). `sentinel run` with it observes real lanes and changes nothing anywhere.
 Because public endpoints limit history, the default start is the final block at first start; older history is an
-explicit choice.
+explicit choice, made with the chain's configured start before the first run (7.1).
 
 No test in `make verify`, `make integration` or `make e2e` touches the internet. `make live-check` is a separate,
 opt-in command (`sentinel live-check`) that runs discovery and a short read against the public endpoints, writes

@@ -140,7 +140,7 @@ follows the research notes in [docs/research](docs/research/official-docs.md).
 |---|---|---|
 | CCIP 2.0 | Lanes between two EVM chains | Sends and executions. There is no commit on chain. |
 | CCIP 1.6 | Lanes between an EVM chain and a non-EVM chain | The EVM side only: the send, or the commit reports and executions. |
-| CCIP 1.5 and earlier | A small and shrinking set of lanes | Not indexed. Such a contract is recorded as unsupported and raises an incident. |
+| CCIP 1.5 and earlier | A small and shrinking set of lanes | Not indexed. Such a contract is recorded as unsupported; it is the expected case and raises no incident. |
 
 A message has two sides, and the service may index one or both. With both indexed it shows the full lifecycle. With
 only the source indexed it follows the message up to source finality, labels the destination as unobserved, and
