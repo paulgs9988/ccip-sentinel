@@ -262,7 +262,7 @@ One of the two alerts, as the `log` channel wrote it to the service's log (some 
 ```
 
 The counts depend on the machine and on timing. The demo is the service's ordinary start with a generated
-configuration: `sentinel migrate up`, `sentinel config check`, then `sentinel run --config FILE`, with the database's
+configuration: `sentinel config check`, `sentinel migrate up`, then `sentinel run --config FILE`, with the database's
 address in the environment variable that the configuration names. [`config/simulated.yaml`](config/simulated.yaml) is
 the configuration it starts from, and [`tools/demo/local.sh`](tools/demo/local.sh) is the whole script.
 
@@ -313,7 +313,6 @@ under test, not merged. "Planned" means not started or not yet verified.
 - The Docker Compose stack in `deploy/`, verified end to end.
 - The dashboard verified against the running service in a browser. Today its tests run against the API's schema,
   and the running service serves it (`make demo`).
-- More documentation: known limitations, a development guide, benchmark results.
 
 ## Running the checks
 
@@ -387,6 +386,9 @@ web/             the React dashboard
 - The harness contracts in `contracts/` are stand-ins written for this repository. They produce the events the
   service reads; they are not Chainlink contracts and do not validate the behaviour of the live protocol.
 
+These are the limits of the approach. [Known limitations](docs/limitations.md) lists every limit of what exists
+today, with what an operator can do about each.
+
 ## Documentation
 
 - [Message lifecycle](docs/message-lifecycle.md): states, evidence, transitions, lateness flags.
@@ -395,6 +397,10 @@ web/             the React dashboard
 - [Database](docs/database.md): every table, its keys, its indexes, who writes and reads it.
 - [Threat model](docs/threat-model.md): each threat, the control in the code, and what is not addressed.
 - [Live check](docs/live-check.md): the read-only check against public networks, with the record of a run.
+- [Known limitations](docs/limitations.md): what the service is not, what is not verified yet, the limits of what
+  exists, and what could come next.
+- [Development](docs/development.md): prerequisites, the first ten minutes, running it locally, the layout, how
+  the tests are organised, the rules the linter enforces.
 - [Architecture specification](docs/spec/ARCHITECTURE.md): the complete design.
 - [Decision records](docs/adr/README.md).
 - [Protocol research notes](docs/research/), with sources.
